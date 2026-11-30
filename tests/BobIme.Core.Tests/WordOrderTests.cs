@@ -28,7 +28,7 @@ public class WordOrderTests
         new("想", "xiang", 7, 50),
         new("手机", "shouji", 8, 5));
 
-    /// <summary>拼音整列单字先出，gui 自己的字占前两席；更长编码的词组退到单字之后——真词库 gui 就是这样。</summary>
+    /// <summary>拼音整列常用字先出，gui 自己的字占前两席；更长编码的词组退到常用字之后——真词库 gui 就是这样。</summary>
     private static CodeTable GuiTable() => Pinyin(
         new("规范", "guifan", 1, 500),
         new("鬼", "gui", 2, 300),
@@ -127,7 +127,7 @@ public class WordOrderTests
     [Fact]
     public void RealDict_PromotesThePhraseBackAboveTheSingleChar()
     {
-        // 整列单字先出之后 qqqq 默认是「金」在前，登记过序的词要能再翻回「狗狗」。
+        // 整列常用字先出之后 qqqq 默认是「金」在前，登记过序的词要能再翻回「狗狗」。
         var table = CodeTableLoader.LoadFromFile(TestDict.DictPath("jidian86.tsv"));
         Assert.Equal(["金", "狗狗"], table.Query("qqqq").Select(c => c.Text).Take(2));
 
@@ -286,7 +286,7 @@ public class WordOrderTests
         };
         engine.WubiWordOrders = [];
 
-        // 五笔那套清空后退回码表本来的次序：单字先出，词组接在后面。
+        // 五笔那套清空后退回码表本来的次序：常用字先出、词组居中、生僻字垫底。
         Assert.Equal("金", engine.Peek("qqqq", CandidateSource.Wubi)[0].Text);
         Assert.Equal("时", engine.Peek("sh", CandidateSource.Pinyin)[0].Text);
     }
@@ -294,7 +294,7 @@ public class WordOrderTests
     [Fact]
     public void WubiRule_LeavesTheSamePinyinCodeAlone()
     {
-        // 两边都有 gui 这条码：五笔那套规则只挪五笔的词，拼音那边照单字先出，反过也一样。
+        // 两边都有 gui 这条码：五笔那套规则只挪五笔的词，拼音那边照常用字先出，反过也一样。
         var engine = new ImeEngine([WubiGuiTable(), GuiTable()])
         {
             WubiWordOrders = [new WordOrder("gui", ["工"])],

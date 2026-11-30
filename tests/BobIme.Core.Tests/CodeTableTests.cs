@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace BobIme.Core.Tests;
 
 public class CodeTableTests
@@ -35,22 +37,49 @@ public class CodeTableTests
     }
 
     [Fact]
-    public void Query_CountsAnAstralCharAsASingleChar()
+    public void Query_TreatsAnAstralCharAsASingleCharButRare()
     {
-        // 增补平面的字一个写成一对代理，长度是 2 却仍是单字，不能归到词组那一遍。
+        // 增补平面的字一个写成一对代理，长度是 2 却仍是单字；GB2312 之外的它归生僻段，排在词组后面。
         var astral = char.ConvertFromUtf32(0x20000);
         var table = WubiTable([new("中国", "aaaa", 1), new(astral, "aaab", 2)]);
 
-        Assert.Equal([astral, "中国"], table.Query("a").Select(c => c.Text));
+        Assert.Equal(["中国", astral], table.Query("a").Select(c => c.Text));
+    }
+
+    [Fact]
+    public void Query_PutsRareSingleCharsAfterPhrases()
+    {
+        // pwym 上「空调」是词组、「寯」是 GB2312 之外的生僻字：词组先出，用户真实反馈的那一例。
+        var table = WubiTable([new("空调", "pwym", 1), new("寯", "pwym", 2)]);
+
+        Assert.Equal(["空调", "寯"], table.Query("pwym").Select(c => c.Text));
+    }
+
+    [Fact]
+    public void Query_PutsIconsEvenAfterRareSingleChars()
+    {
+        // 词库表尾挂着 emoji：同码时常用单字、词组、生僻字全走完，才轮到它。
+        var table = WubiTable([new("考虑", "ftha", 1), new("老虎", "ftha", 2), new("寯", "ftha", 3), new("🐯", "ftha", 4)]);
+
+        Assert.Equal(["考虑", "老虎", "寯", "🐯"], table.Query("ftha").Select(c => c.Text));
+    }
+
+    [Fact]
+    public void Query_TreatsACharacterOutsideHanBlocksAsAnIcon()
+    {
+        // 西里尔字母、÷ 这类也在词库表尾，和 emoji 一样算图标垫底，不占生僻字的席位。
+        var table = WubiTable([new("Д", "aaaa", 1), new("÷", "aaaa", 2), new("工", "aaaa", 3)]);
+
+        Assert.Equal(["工", "Д", "÷"], table.Query("aaaa").Select(c => c.Text));
     }
 
     [Fact]
     public void Query_LimitCutsInsideTheSingleCharPass()
     {
-        // 取一页就只从单字里取，词组不会因为原本排在前面而占掉席位。
-        var table = WubiTable([new("狗狗", "qqqq", 1), new("金", "qqqq", 2), new("淾", "qqqq", 3)]);
+        // 取一页就只从常用单字里取，词组不会因为原本排在前面而占掉席位。
+        var table = WubiTable([new("狗狗", "qqqq", 1), new("金", "qqqq", 2), new("鑫", "qqqq", 3)]);
 
-        Assert.Equal(["金", "淾"], table.Query("qqqq", 2).Select(c => c.Text));
+        Assert.Equal(["金", "鑫"], table.Query("qqqq", 2).Select(c => c.Text));
     }
 
     [Fact]
@@ -128,6 +157,29 @@ public class CodeTableTests
         Assert.Equal("手机", table.Query("shou").Select(c => c.Text).SingleOrDefault());
     }
 
+    [Fact]
+    public void PinyinQuery_PutsRareSingleCharsAfterPhrases()
+    {
+        // 玥 不在 GB2312：哪怕词频 900 压过词组，也排在词组后面。
+        var table = PinyinTable(
+            new("约会", "yuehui", 1, 50),
+            new("玥", "yue", 2, 900));
+
+        Assert.Equal(["约会", "玥"], table.Query("yue").Select(c => c.Text));
+    }
+
+    [Fact]
+    public void PinyinQuery_PutsIconsEvenAfterRareSingleChars()
+    {
+        // 桶内预排也是四段：词频再高的 emoji 也排在生僻字后面。
+        var table = PinyinTable(
+            new("约会", "yuehui", 1, 50),
+            new("玥", "yue", 2, 900),
+            new("🐯", "yue", 3, 999));
+
+        Assert.Equal(["约会", "玥", "🐯"], table.Query("yue").Select(c => c.Text));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("1")]
@@ -147,25 +199,67 @@ public class CodeTableTests
     public void RealPinyin_HighestWeightComesFirst() => Assert.Equal("的", TestDict.Pinyin.Query("de")[0].Text);
 
     [Fact]
-    public void RealPinyin_SingleCharsLeadEveryPhraseOfAPrefix()
+    public void RealPinyin_OrderGoesCommonSinglesThenPhrasesThenRareSingles()
     {
-        // 真表里 gui 的头席原本是词频最高的 规范，现在要让单字先走完一整遍。
+        // 真表 gui：常用单字在前（头席是词频最高的 鬼），788 个词组居中，188 个 GB2312 外的生僻字垫底。
         var hits = TestDict.Pinyin.Query("gui");
 
         Assert.NotEmpty(hits);
-        Assert.False(IsPhrase(hits[0]));
-        Assert.All(hits.SkipWhile(c => !IsPhrase(c)), c => Assert.True(IsPhrase(c)));
+        Assert.Equal("鬼", hits[0].Text);
+        AssertKindsAscending(hits);
     }
 
     [Fact]
-    public void RealDict_SingleCharsLeadEveryPhraseOfAPrefix()
+    public void RealDict_OrderGoesCommonSinglesThenPhrasesThenRareSingles()
     {
+        // 真表 qqq：常用单字在前，词组居中，夠、鉹 这两个生僻字垫底。
         var hits = TestDict.Table.Query("qqq");
 
         Assert.NotEmpty(hits);
         Assert.False(IsPhrase(hits[0]));
-        Assert.All(hits.SkipWhile(c => !IsPhrase(c)), c => Assert.True(IsPhrase(c)));
+        AssertKindsAscending(hits);
     }
+
+    [Fact]
+    public void RealDict_PutsThePhraseAheadOfTheRareChar() =>
+        // 用户反馈的那一码：极点原表里 空调 在 寯 前面，1.1.10 的单字先出颠倒过，现在排回来。
+        Assert.Equal(["空调", "寯"], TestDict.Table.Query("pwym").Select(c => c.Text).Take(2));
+
+    [Fact]
+    public void RealDict_PutsTheIconAfterPhrasesAndRareChars()
+    {
+        // 用户反馈的那一码：ftha 在表尾 emoji 区还挂着一只 🐯，它得排在最后。
+        var hits = TestDict.Table.Query("ftha");
+
+        Assert.Equal(["考虑", "老虎", "🐯"], hits.Select(c => c.Text).Take(3));
+        AssertKindsAscending(hits);
+    }
+
+    /// <summary>四段序：常用单字（0）→ 词组（1）→ 生僻单字（2）→ 图标（3），只许单调不减。</summary>
+    private static void AssertKindsAscending(IReadOnlyList<Candidate> hits)
+    {
+        var last = 0;
+        foreach (var candidate in hits)
+        {
+            var kind = Kind(candidate);
+            if (kind < last)
+            {
+                Assert.Fail($"「{candidate.Text}」({candidate.Code}) 落在第 {kind} 段，排在了第 {last} 段后面");
+            }
+
+            last = kind;
+        }
+    }
+
+    private static int Kind(Candidate candidate) =>
+        IsPhrase(candidate) ? 1 : !IsHan(candidate) ? 3 : IsCommonSingle(candidate) ? 0 : 2;
+
+    private static bool IsHan(Candidate candidate) => Rune.GetRuneAt(candidate.Text, 0).Value is
+        (>= 0x4E00 and <= 0x9FFF) or (>= 0x3400 and <= 0x4DBF) or (>= 0xF900 and <= 0xFAFF)
+        or (>= 0x20000 and <= 0x2FA1F) or (>= 0x30000 and <= 0x323AF);
+
+    private static bool IsCommonSingle(Candidate candidate) =>
+        candidate.Text.Length == 1 && CommonChars.Contains(candidate.Text[0]);
 
     /// <summary>码表意义上的词组：不止一个字符。增补平面的字写成一代理对，这里算一个字符。</summary>
     private static bool IsPhrase(Candidate candidate) => candidate.Text.EnumerateRunes().Count() > 1;
