@@ -55,6 +55,9 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly bool _hasPinyin;
     private string _trayText = "";
 
+    /// <summary>队列里已经排着一条候选窗刷新；快打时中间那几码的刷新靠它合并掉。</summary>
+    private bool _refreshPending;
+
     public ImeApplicationContext(IReadOnlyList<CodeTable> tables, AppSettings settings)
     {
         _settings = settings.Normalized();
@@ -187,6 +190,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         }
 
         _lastUserForeground = hwnd;
+        _candidates.RequestRelocate();
         var rule = WindowRule.Find(_settings.WindowRules, WindowInfo.ExeName(hwnd));
 
         // 勾了整窗放行的窗口：键一个不碰，档位也不替他顶，手上那半截编码先丢掉，
@@ -348,16 +352,35 @@ internal sealed class ImeApplicationContext : ApplicationContext
             TextInserter.SendText(text);
         }
 
-        if (decision.Composing)
+        RequestRefresh();
+    }
+
+    /// <summary>
+    /// 快打时消息队列里会压着一串刷新，每条都跑一遍测宽、定位、重绘就全堆在主线程上。
+    /// 队列里已经有一条就不再加，执行时现读最新状态，中间那几码的刷新直接合并掉。
+    /// </summary>
+    private void RequestRefresh()
+    {
+        if (_refreshPending)
         {
-            ShowCandidates();
-        }
-        else
-        {
-            _candidates.HideComposition();
+            return;
         }
 
-        SyncStatus();
+        _refreshPending = true;
+        Post(() =>
+        {
+            _refreshPending = false;
+            if (_controller.IsComposing)
+            {
+                ShowCandidates();
+            }
+            else
+            {
+                _candidates.HideComposition();
+            }
+
+            SyncStatus();
+        });
     }
 
     private void ShowCandidates() =>

@@ -49,6 +49,7 @@ internal sealed class CandidateForm : FloatingForm
     private bool _canNext;
     private int _hover;
     private int _arrowBoxHeight;
+    private bool _relocateRequested;
 
     /// <summary>鼠标点了翻页箭头，参数是往后还是往前。</summary>
     public event Action<bool>? PageRequested;
@@ -64,10 +65,18 @@ internal sealed class CandidateForm : FloatingForm
         DoubleBuffered = true;
     }
 
+    /// <summary>
+    /// 前台换了程序：窗口里还留着半截编码、窗却停在旧程序那边，下一次刷新按新光标重定位一次。
+    /// 不直接在这儿定位，是因为换前台的这一刻不一定有新编码要显示。
+    /// </summary>
+    public void RequestRelocate() => _relocateRequested = true;
+
     public void ShowComposition(string buffer, IReadOnlyList<Candidate> candidates, int page, int pages)
     {
-        // 只有起新编码或窗口还没露出来才重新定位；翻页不改编码，窗体就该钉在原地。
-        var relocate = !Visible || buffer != _buffer;
+        // 只有窗口还没露出来（或前台换过）才按光标定位：同一条编码往下打光标不动，
+        // 每键重定位只会把跨进程问 UIA 的钱堆到主线程上，快打时就是候选窗滞后的来源。
+        var relocate = _relocateRequested || !Visible;
+        _relocateRequested = false;
         _buffer = buffer;
         Format(candidates);
         // 只有一页就不标页码也不画箭头，白占一块地方。
