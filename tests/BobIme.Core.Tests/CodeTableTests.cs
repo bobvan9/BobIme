@@ -126,6 +126,29 @@ public class CodeTableTests
     }
 
     [Fact]
+    public void PinyinQuery_PutsTheExactCodeAheadOfLongerCodes()
+    {
+        // 用户反馈：打 pi 时排前面的是 平（ping）、片（pian），而 pi 码最高频的 皮 被压到后面。
+        var table = PinyinTable(
+            new("平", "ping", 1, 1_400_000),
+            new("片", "pian", 2, 860_000),
+            new("皮", "pi", 3, 488_000));
+
+        Assert.Equal(["皮", "平", "片"], table.Query("pi").Select(c => c.Text));
+    }
+
+    [Fact]
+    public void PinyinQuery_LongerCodesStillFollowWeightOrderAfterTheExactCode()
+    {
+        // 敲满的那一码走完，更长的码仍按词频：ping 码的字在 pian 前面，因为 平 比 片 高频。
+        var table = PinyinTable(
+            new("片", "pian", 1, 860_000),
+            new("平", "ping", 2, 1_400_000));
+
+        Assert.Equal(["平", "片"], table.Query("pi").Select(c => c.Text));
+    }
+
+    [Fact]
     public void PinyinQuery_KeepsWeightOrderWithinThePhrasePass() =>
         Assert.Equal(["鬼", "规范", "规定"], PinyinTable([
             new("规定", "guiding", 1, 200), new("规范", "guifan", 2, 500), new("鬼", "gui", 3, 300),
@@ -197,6 +220,19 @@ public class CodeTableTests
 
     [Fact]
     public void RealPinyin_HighestWeightComesFirst() => Assert.Equal("的", TestDict.Pinyin.Query("de")[0].Text);
+
+    [Fact]
+    public void RealPinyin_PutsTheExactCodeAheadOfLongerCodes()
+    {
+        // 用户反馈的那一码：pi 码最高频的 皮 被 平（ping）、片（pian）挤到第四，
+        // 现在先出 pi 码整组，平、片要打全 ping、pian 才靠前。
+        var hits = TestDict.Pinyin.Query("pi");
+
+        Assert.Equal("皮", hits[0].Text);
+        Assert.All(hits.Take(5), c => Assert.Equal("pi", c.Code));
+        var texts = hits.Select(c => c.Text).ToList();
+        Assert.True(texts.IndexOf("皮") < texts.IndexOf("平"));
+    }
 
     [Fact]
     public void RealPinyin_OrderGoesCommonSinglesThenPhrasesThenRareSingles()

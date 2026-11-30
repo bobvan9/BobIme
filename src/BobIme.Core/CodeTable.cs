@@ -22,8 +22,14 @@ public sealed record CodeTableFormat(int MaxCodeLength, CandidateSource Source, 
 /// </summary>
 public sealed class CodeTable
 {
+    /// <summary>拼音桶里四段的数目：常用单字、词组、生僻单字、图标。</summary>
+    private const int Segments = 4;
+
     private readonly Candidate[][] _bands;
     private readonly Candidate[][] _byHead;
+
+    /// <summary>每个拼音桶四段的分界：五个下标，第 n 段是 [n] 到 [n+1]。</summary>
+    private readonly int[][] _headBounds;
 
     public CodeTable(IReadOnlyList<Candidate> entries, CodeTableFormat? format = null)
     {
@@ -50,11 +56,14 @@ public sealed class CodeTable
                 heads[e.Code[0] - 'a'].Add(e);
             }
 
-            _byHead = [.. heads.Select(h => Arrange(h))];
+            var arranged = heads.Select(Arrange).ToArray();
+            _byHead = [.. arranged.Select(a => a.Items)];
+            _headBounds = [.. arranged.Select(a => a.Bounds)];
         }
         else
         {
             _byHead = [];
+            _headBounds = [];
             _bands = new Candidate[MaxCodeLength + 1][];
             for (var len = 1; len <= MaxCodeLength; len++)
             {
@@ -128,7 +137,11 @@ public sealed class CodeTable
         return Merge(common, phrases, rare, icons, limit);
     }
 
-    /// <summary>按词频查：只扫前缀首字母那一桶，桶内已在加载时分好四段，顺序扫到够数就停。</summary>
+    /// <summary>
+    /// 按词频查：只扫前缀首字母那一桶，桶内已在加载时分好四段。
+    /// 每段里先给「码正好敲满」的一组（打 pi 先出 皮、批、匹），再按词频接更长的码
+    /// （平 ping、片 pian 这时才轮到）；段与段的先后不变，凑够数就停。
+    /// </summary>
     private IReadOnlyList<Candidate> QueryByWeight(string prefix, int limit)
     {
         // 加载器把编码统一成小写字母，所以非小写开头的前缀必然没有命中。
@@ -138,26 +151,52 @@ public sealed class CodeTable
         }
 
         var bucket = _byHead[prefix[0] - 'a'];
+        var bounds = _headBounds[prefix[0] - 'a'];
         var result = new List<Candidate>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var candidate in bucket)
+        for (var seg = 0; seg < Segments; seg++)
         {
-            if (result.Count >= limit)
+            var from = bounds[seg];
+            var to = bounds[seg + 1];
+
+            // 敲满这一码：同码的字都在同一段里按词频原序，一遍扫完。
+            for (var i = from; i < to; i++)
             {
-                break;
+                var candidate = bucket[i];
+                if (candidate.Code == prefix && seen.Add(candidate.Text))
+                {
+                    result.Add(candidate);
+                    if (result.Count >= limit)
+                    {
+                        return result;
+                    }
+                }
             }
 
-            if (candidate.Code.StartsWith(prefix, StringComparison.Ordinal) && seen.Add(candidate.Text))
+            for (var i = from; i < to; i++)
             {
-                result.Add(candidate);
+                var candidate = bucket[i];
+                if (candidate.Code.Length > prefix.Length
+                    && candidate.Code.StartsWith(prefix, StringComparison.Ordinal)
+                    && seen.Add(candidate.Text))
+                {
+                    result.Add(candidate);
+                    if (result.Count >= limit)
+                    {
+                        return result;
+                    }
+                }
             }
         }
 
         return result;
     }
 
-    /// <summary>把一个桶按常用单字、词组、生僻单字、图标四段重排，段内保持原次序（词频降序）。</summary>
-    private static Candidate[] Arrange(List<Candidate> bucket)
+    /// <summary>
+    /// 把一个桶按常用单字、词组、生僻单字、图标四段重排，段内保持原次序（词频降序），
+    /// 同时记下四段的分界给查询用。
+    /// </summary>
+    private static (Candidate[] Items, int[] Bounds) Arrange(List<Candidate> bucket)
     {
         var common = new List<Candidate>(bucket.Count);
         var phrases = new List<Candidate>(bucket.Count);
@@ -168,7 +207,21 @@ public sealed class CodeTable
             Collect(candidate, common, phrases, rare, icons);
         }
 
-        return [.. common, .. phrases, .. rare, .. icons];
+        var items = new Candidate[bucket.Count];
+        var at = 0;
+        common.CopyTo(items, at);
+        at += common.Count;
+        var bounds = new int[Segments + 1];
+        bounds[1] = at;
+        phrases.CopyTo(items, at);
+        at += phrases.Count;
+        bounds[2] = at;
+        rare.CopyTo(items, at);
+        at += rare.Count;
+        bounds[3] = at;
+        icons.CopyTo(items, at);
+        bounds[Segments] = bucket.Count;
+        return (items, bounds);
     }
 
     private static void Collect(
