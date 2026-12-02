@@ -112,7 +112,7 @@ public class MixedEngineTests
     }
 
     [Fact]
-    public void EachPageKeepsTheWubiAndPinyinSplit()
+    public void WubiStopsAfterFiveAndPinyinTakesEveryLaterPage()
     {
         var wubi = new CodeTable([.. Enumerable.Range(0, 12).Select(i => new Candidate($"五{i}", "n", i + 1))]);
         var pinyin = new CodeTable(
@@ -121,15 +121,27 @@ public class MixedEngineTests
         var engine = new ImeEngine([wubi, pinyin]) { PageSize = 9 };
         engine.Press('n');
 
-        // 翻页不能把配比翻没：每页还是五笔 5 条、拼音 4 条，各表接着上次的次序往下取。
-        Assert.Equal(3, engine.Pages);
+        // 五笔只出第一页那 5 个，用光封顶；往后整列都是拼音，五笔深处的候选不再翻出来。
+        Assert.Equal(2, engine.Pages);
         Assert.Equal(["五0", "五1", "五2", "五3", "五4", "拼0", "拼1", "拼2", "拼3"], Texts(engine));
 
         Assert.True(engine.NextPage());
-        Assert.Equal(["五5", "五6", "五7", "五8", "五9", "拼4", "拼5", "拼6", "拼7"], Texts(engine));
+        Assert.Equal(["拼4", "拼5", "拼6", "拼7", "拼8", "拼9", "拼10", "拼11"], Texts(engine));
+        Assert.False(engine.NextPage());
+    }
 
-        Assert.True(engine.NextPage());
-        Assert.Equal(["五10", "五11", "拼8", "拼9", "拼10", "拼11"], Texts(engine));
+    [Fact]
+    public void WubiStaysCappedAtFiveEvenWhenPinyinHasNothing()
+    {
+        var wubi = new CodeTable([.. Enumerable.Range(0, 12).Select(i => new Candidate($"五{i}", "n", i + 1))]);
+        var pinyin = new CodeTable(
+            [new Candidate("可", "ke", 1, 900_000, CandidateSource.Pinyin)], CodeTableFormat.Pinyin);
+        var engine = new ImeEngine([wubi, pinyin]) { PageSize = 9 };
+        engine.Press('n');
+
+        // 拼音没有 n 开头的码也不放开：混输就是五笔 5 个封顶。
+        Assert.Equal(["五0", "五1", "五2", "五3", "五4"], Texts(engine));
+        Assert.Equal(1, engine.Pages);
     }
 
     [Fact]

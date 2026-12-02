@@ -247,17 +247,18 @@ public class ImeEngineTests
     }
 
     [Fact]
-    public void Query_CachesOnlyFivePages()
+    public void Query_CachesAtLeastAHundredCandidates()
     {
         var engine = new ImeEngine(TestDict.Table) { PageSize = 9 };
         engine.Press('k');
 
-        // k 这个前缀在词库里能命中上千条，一次只留五页，翻到第五页就到头。
-        Assert.Equal(5, engine.Pages);
-        Assert.True(engine.NextPage());
-        Assert.True(engine.NextPage());
-        Assert.True(engine.NextPage());
-        Assert.True(engine.NextPage());
+        // k 这个前缀在词库里能命中上千条，一次缓存一百条取整成十二页，翻到最后一页就到头。
+        Assert.Equal(12, engine.Pages);
+        for (var i = 0; i < 11; i++)
+        {
+            Assert.True(engine.NextPage());
+        }
+
         Assert.Equal(9, engine.Candidates.Count);
         Assert.False(engine.NextPage());
     }

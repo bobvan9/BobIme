@@ -9,8 +9,11 @@ public sealed class ImeEngine
     /// <summary>自动上屏只到三码为止，四码要等空格。</summary>
     private const int AutoCommitCodeLimit = 4;
 
-    /// <summary>一次缓存几页候选。<c>a</c>、<c>zhong</c> 这类前缀能命中上千条，全存下来不值当。</summary>
-    private const int PageLimit = 5;
+    /// <summary>
+    /// 一次至少缓存这么多条候选：<c>a</c>、<c>zhong</c> 这类前缀能命中上千条，全存下来不值当；
+    /// 但缓存太浅深处就翻不到，按条数封顶再取整到整页，页大小调小了条数也不缩水。
+    /// </summary>
+    private const int MinCachedCandidates = 100;
 
     private readonly CodeTable[] _tables;
     private CodeTable[] _active;
@@ -234,9 +237,10 @@ public sealed class ImeEngine
     }
 
     /// <summary>
-    /// 按码表顺序取候选，同一词条只留第一次出现。名额是按页分的：每套码表每页先保底分到
-    /// 半页，没用完的顺延给后面的表，翻页时各表接着上次的次序往下取。所以缓存五页也不会让
-    /// 第一页被五笔的上千条同前缀词条占满、把拼音挤没。
+    /// 按码表顺序取候选，同一词条只留第一次出现。混输时前面的码表只出第一页那半页
+    /// （9 条一页时五笔 5 条），用光就封顶，之后整列都是拼音——用户原话是
+    /// 「五笔只做 5 个候选，往后全是拼音」；纯档只挂一套表，全量往下翻。
+    /// 第一页没占满的名额顺延给后面的表，所以第一页不会被五笔的上千条同前缀词条占满。
     /// </summary>
     private IReadOnlyList<Candidate> Query(string prefix, CodeTable[] tables)
     {
@@ -245,14 +249,18 @@ public sealed class ImeEngine
             return [];
         }
 
-        var budget = PageSize * PageLimit;
+        // 至少一百条，取整到整页：页大小调小时页数多几页，能翻到的条数不缩水。
+        var budget = (MinCachedCandidates + PageSize - 1) / PageSize * PageSize;
         var streams = new IReadOnlyList<Candidate>[tables.Length];
         for (var t = 0; t < tables.Length; t++)
         {
             streams[t] = tables[t].Query(prefix, budget);
         }
 
+        // 第一页保底半页给前面的码表（9 条一页时五笔 5 条），整次查询就这么多，用光封顶；
+        // 最后一套码表拿走每页剩下的名额，所以第 2 页起全是拼音。
         var quota = Math.Max(1, (PageSize + tables.Length - 1) / tables.Length);
+        var served = new int[tables.Length];
         var cursor = new int[tables.Length];
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var result = new List<Candidate>(budget);
@@ -262,18 +270,20 @@ public sealed class ImeEngine
             var before = result.Count;
             for (var t = 0; t < tables.Length && result.Count - before < PageSize; t++)
             {
-                // 最后一套码表可以把这一页剩下的名额都拿走。
-                var room = t == tables.Length - 1
-                    ? PageSize - (result.Count - before)
-                    : Math.Min(quota, PageSize - (result.Count - before));
-                var taken = 0;
-                while (taken < room && cursor[t] < streams[t].Count)
+                var room = PageSize - (result.Count - before);
+                if (t < tables.Length - 1)
+                {
+                    room = Math.Min(room, quota - served[t]);
+                }
+
+                while (room > 0 && cursor[t] < streams[t].Count)
                 {
                     var candidate = streams[t][cursor[t]++];
                     if (seen.Add(candidate.Text))
                     {
                         result.Add(candidate);
-                        taken++;
+                        served[t]++;
+                        room--;
                     }
                 }
             }
