@@ -6,7 +6,7 @@
 ## 目录
 
 - `src/BobIme.Core` 码表加载、前缀查询、组码状态机、词序规则（`WordOrder`）。不碰窗口也不碰键盘，可以单测。
-- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是「关于」里那条链接的动作）、托盘常驻（右键菜单：符号输入、标点档二选一、输入档四选一、设置、说明、关于、退出）。
+- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是「关于」里那条链接的动作、`UpdateNotice` 是启动后的自动检查与气泡提示）、托盘常驻（右键菜单：符号输入、启用输入法、标点档二选一、输入档四选一、设置、说明、关于、退出）。
 - `tests/BobIme.Core.Tests` 单测。它同时引用 Core 和 Shell，两边都不走接口，所以被单测摸到的逻辑一律得是 `public`。
 - `tools/BobIme.Probe` 命令行敲码工具，调编码、看候选顺序用。
 - `tools/BobIme.Icons` 从源图生成 `assets\*.ico`，带水印裁剪和徽章包围盒测量。
@@ -103,7 +103,7 @@
   候选名额分配和码长上限都跟着挂上的表走——纯五笔四位顶满，纯拼音能连写到 16 个字母。
 - 换档会丢掉手上半截编码：编码规则变了，留着只会拼错。
 - 点档位顺手把总开关开回来，免得点完打字没反应像是坏了；「启用/停用输入法」热键（默认 `Ctrl+Space`）
-  还是启停开关，菜单上不再有「启用」那一项。
+  和菜单顶部的「启用输入法」勾选项改的是同一个 `ImeController.Enabled`，勾选状态在 `SyncStatus` 里跟着同步。
 - 圆点不另外记账，只看控制器现在的 `ChineseMode` 和 `ActiveSource`，所以不会出现
   按了 Shift 而菜单还亮着旧档的情况。
 - 没找到拼音码表时，拼音输入和混合输入两项置灰不可选，启动时直接停在五笔输入档。
@@ -245,7 +245,8 @@
 - 托盘菜单的「英文输入」和中文三档走的是同一个 `SetChineseMode`，所以键盘切完菜单亮英文、
   菜单点回中文档，两边不会各记一套状态。
 - 托盘图标跟着换：中文是蓝底「五」(`app.ico`)，英文是琥珀底「A」(`app-en.ico`)，
-  停用和英文是两回事，停用时仍显示「五」，只在文字上标「（已停用）」。
+  停用和英文是两回事：停用时显示 `app.ico` 去色后的灰色「五」（`Grayscale` 启动时按 `SM_CXSMICON` 现算一份，
+  不另存图标文件），提示文字同时标「（已停用）」；「启用输入法」菜单项也不打勾。
 
 ## 设置
 
@@ -414,7 +415,7 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
 
 ## 检查更新
 
-「关于」窗口里版本号后面的那条「检查更新」是整个程序唯一的一处联网：点一下才发一次请求，读 GitHub 上最新一版的标签，跟上面那行版本号比一下。
+联网只为看有没有新版本：启动 30 秒后自动查一次、之后每 12 小时一次（`UpdateNotice`），「关于」窗口里版本号后面的「检查更新」随时可手动查（`UpdateFlow`）。两处都只读 GitHub 上最新一版的标签，跟本机版本号比一下。
 
 - 解析和比法在 `BobIme.Core.ReleaseInfo`：`FromJson` 只取 `tag_name` 和 `html_url`，缺字段、类型不对、整份不是 JSON 对象
   一律返回 null；`NormalizeTag` 去掉标签开头的 `v`（后面紧跟数字才算前缀，`version-2` 那种不动）；
@@ -424,9 +425,15 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
 - 网络那层在 `BobIme.Shell.UpdateChecker`：一个静态 `HttpClient`、超时 8 秒、请求头只带 `User-Agent` 和 `Accept`
   （GitHub API 没 UA 直接拒），返回 `UpToDate` / `Newer` / `Failed` 三态，异常一律折成 `Failed` 里那句 `Detail`，
   不把堆栈甩给用户。当前版本号取 `AssemblyInformationalVersion` 的 '+' 之前那段，跟托盘「关于」显示的是同一个来源。
+- 自动提示在 `BobIme.Shell.UpdateNotice`：`ImeApplicationContext` 建好托盘后 new 出来，内部一个 WinForms `Timer`，
+  先等 `FirstDelayMs`（30 秒）再查第一次，之后每 `IntervalMs`（12 小时）一次。查到 `Newer` 且比上次提示过的版本新
+  （`ShouldNotify`），先记下标签再 `NotifyIcon.ShowBalloonTip` 弹气泡；点气泡（`BalloonTipClicked`）用
+  `UpdateFlow.OpenInBrowser` 开下载页。提示过的标签存在 `%APPDATA%\BobIme\update-notified.txt`（纯文本一行，
+  跟 `settings.json` 分开，不进导出/导入），同一版只弹一次；`Failed` / `UpToDate` 不吭声，自动检查里任何异常都吞掉，
+  不能带崩常驻进程。系统把通知关了或开着勿扰时气泡不弹，只能靠「关于」里的手动检查；「说明」的联网范围里写明了这一点。
 - **查到的地址只认 `https://github.com/` 前缀**：那个字符串最后要交给 `Process.Start(UseShellExecute = true)` 开浏览器，
   不能是响应里塞进来的别的协议或别的域名；前缀不对就当读不出来。
-- 不下载、不校验、不自动装——查到新版只问一句要不要打开下载页，覆盖安装仍旧是人自己点的。这条是刻意的：
+- 不下载、不校验、不自动装——查到新版只给出下载页（手动检查先问一句，自动提示点气泡才开），覆盖安装仍旧是人自己点的。这条是刻意的：
   自动装要提权，还会把「装上就不用管」变成「装上了它自己会动」。
 - 入口是「关于」窗口里版本号后面那条链接，动作收在 `UpdateFlow`：`TrayDialogs.ShowAbout` 把 `TextDialog.OnLink` 指到它，
   链接文字就是分发依据（`UpdateFlow.CheckLabel`）。同一个 `OnLink` 现在还要认第二条链接「打开主页」：不是 `CheckLabel`

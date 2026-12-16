@@ -12,7 +12,8 @@ public enum UpdateState
 }
 
 /// <summary>
-/// 整个程序唯一的一处联网：读 GitHub Releases 的 latest 标签，跟本机这份的版本号比一下。
+/// 程序里唯一会联网的地方，自动查（<see cref="UpdateNotice"/>）和「关于」里的手动查（<see cref="UpdateFlow"/>）都走它：
+/// 读 GitHub Releases 的 latest 标签，跟本机这份的版本号比一下。
 /// 不上报、不下载、不装——查到新版也只是给出下载页地址，开不开由人点。
 /// </summary>
 internal static class UpdateChecker

@@ -1,3 +1,4 @@
+using System.Drawing.Imaging;
 using BobIme.Core;
 using BobIme.Shell.Interop;
 
@@ -30,6 +31,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly QuitWatcher _quit;
     private readonly ToolStripMenuItem[] _punctItems;
     private readonly ToolStripMenuItem[] _modeItems;
+    private readonly ToolStripMenuItem _enabledItem;
+    private readonly UpdateNotice _updateNotice;
     private readonly ImeController _controller;
     private AppSettings _settings;
 
@@ -52,6 +55,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private SettingsForm? _settingsForm;
     private readonly Icon _iconChinese;
     private readonly Icon _iconEnglish;
+    private readonly Icon _iconDisabled;
     private readonly bool _hasPinyin;
     private string _trayText = "";
 
@@ -87,6 +91,10 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _menu = new ContextMenuStrip();
         _menu.Items.Add(new ToolStripMenuItem("符号输入", null, (_, _) => ShowSymbols()));
         _menu.Items.Add(new ToolStripSeparator());
+        _enabledItem = new ToolStripMenuItem("启用输入法") { ImageScaling = ToolStripItemImageScaling.None };
+        _enabledItem.Click += (_, _) => ToggleEnabled();
+        _menu.Items.Add(_enabledItem);
+        _menu.Items.Add(new ToolStripSeparator());
         _punctItems = [PunctItem("英文标点", false), PunctItem("中文标点", true)];
         _modeItems = [ModeItem("英文输入", InputMode.English), ModeItem("五笔输入", InputMode.Wubi),
             ModeItem("拼音输入", InputMode.Pinyin), ModeItem("混合输入", InputMode.Mixed)];
@@ -100,6 +108,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _iconChinese = LoadIcon("app.ico") ?? SystemIcons.Application;
         _iconEnglish = LoadIcon("app-en.ico") ?? _iconChinese;
+        _iconDisabled = Grayscale(_iconChinese);
 
         _tray = new NotifyIcon
         {
@@ -118,6 +127,9 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         // 安装程序和注销关机都会请我们退出，得有人答这一声；不走托盘菜单那条路，退不干净。
         _quit = new QuitWatcher(() => Post(ExitThread));
+
+        // 自动查更新：启动一会儿后查第一次，之后定时查；查到没提示过的新版才弹气泡。
+        _updateNotice = new UpdateNotice(_tray, _candidates);
 
         // 启动档要在菜单和托盘都建好之后再挑，SyncStatus 才有东西可以点亮。
         ApplyStartupMode(_settings.StartupMode);
@@ -276,6 +288,13 @@ internal sealed class ImeApplicationContext : ApplicationContext
         SyncStatus();
     }
 
+    /// <summary>托盘菜单「启用输入法」和 Ctrl+Space 热键改的是同一个开关，收尾一律走 SyncStatus。</summary>
+    private void ToggleEnabled()
+    {
+        _controller.Enabled = !_controller.Enabled;
+        SyncStatus();
+    }
+
     private InputMode CurrentMode => !_controller.ChineseMode ? InputMode.English : ChineseMode;
 
     private static Bitmap Bullet(bool on)
@@ -305,6 +324,39 @@ internal sealed class ImeApplicationContext : ApplicationContext
     {
         var path = Path.Combine(AppContext.BaseDirectory, file);
         return File.Exists(path) ? new Icon(path, SystemInformation.SmallIconSize) : null;
+    }
+
+    // 停用时的图标：把中文档那张去色，16 像素的托盘上也一眼看得出灰了，不用再往仓库里塞一份图标文件。
+    private static Icon Grayscale(Icon source)
+    {
+        using var colored = source.ToBitmap();
+        using var gray = new Bitmap(colored.Width, colored.Height);
+        using (var g = Graphics.FromImage(gray))
+        using (var attributes = new ImageAttributes())
+        {
+            attributes.SetColorMatrix(new ColorMatrix(
+            [
+                [0.299f, 0.299f, 0.299f, 0f, 0f],
+                [0.587f, 0.587f, 0.587f, 0f, 0f],
+                [0.114f, 0.114f, 0.114f, 0f, 0f],
+                [0f, 0f, 0f, 1f, 0f],
+                [0f, 0f, 0f, 0f, 1f],
+            ]));
+            g.DrawImage(colored, new Rectangle(0, 0, colored.Width, colored.Height), 0, 0,
+                colored.Width, colored.Height, GraphicsUnit.Pixel, attributes);
+        }
+
+        // GetHicon 给的句柄归我们所有，从它克隆出托管的 Icon 之后要还给系统。
+        var handle = gray.GetHicon();
+        try
+        {
+            using var borrowed = Icon.FromHandle(handle);
+            return (Icon)borrowed.Clone();
+        }
+        finally
+        {
+            Native.DestroyIcon(handle);
+        }
     }
 
     private void OnTapKey()
@@ -471,6 +523,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
             item.Image = (bool)item.Tag! == _controller.ChinesePunctuation ? RadioOn : RadioOff;
         }
 
+        _enabledItem.Checked = _controller.Enabled;
+
         var trayText = !_controller.Enabled
             ? "Bob 五笔（已停用）"
             : _controller.ChineseMode ? "Bob 五笔" : "Bob 五笔（英文）";
@@ -481,7 +535,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _trayText = trayText;
         _tray.Text = trayText;
-        _tray.Icon = _controller.Enabled && !_controller.ChineseMode ? _iconEnglish : _iconChinese;
+        _tray.Icon = !_controller.Enabled ? _iconDisabled
+            : _controller.ChineseMode ? _iconChinese : _iconEnglish;
         if (!_controller.Enabled)
         {
             _controller.Reset();
@@ -493,6 +548,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     {
         if (disposing)
         {
+            _updateNotice.Dispose();
             _hook.Dispose();
             _focus.Dispose();
             _tray.Dispose();
