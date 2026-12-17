@@ -26,6 +26,12 @@ internal sealed class LowLevelKeyboardHook : IDisposable
     /// <summary>单敲判定要等抬起，所以单独给一条回调，用来切中/英。</summary>
     public Action? OnTap { get; init; }
 
+    /// <summary>
+    /// 抬起回调，给语音的「按住说话」判松手。吞过 keydown 的键也照样回调（放在吞 keyup 的早退之前），
+    /// 否则一个被我们吃掉的触发键抬起时，按住说话就等不到结束信号了。
+    /// </summary>
+    public Action<KeyEvent>? OnKeyUp { get; init; }
+
     /// <summary>要监听单敲的修饰键 VK；置 0 就不监听。设置界面里改。</summary>
     public uint TapKey
     {
@@ -88,6 +94,9 @@ internal sealed class LowLevelKeyboardHook : IDisposable
             else if (isUp)
             {
                 _downModifiers.Remove(raw.vkCode);
+                OnKeyUp?.Invoke(new KeyEvent(
+                    raw.vkCode, raw.scanCode, CtrlDown, (raw.flags & Native.LLKHF_ALTDOWN) != 0,
+                    ShiftDown, CapsLockOn));
 
                 // 吞过 keydown 的键要把 keyup 一起吞掉，免得目标程序收到孤立的抬起。
                 if (_swallowed.Remove(raw.vkCode))

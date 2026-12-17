@@ -1,4 +1,5 @@
 using BobIme.Core;
+using BobIme.Shell.Speech;
 
 namespace BobIme.Shell;
 
@@ -22,9 +23,13 @@ internal sealed class SettingsForm : Form
     private readonly Font _bodyFont = new("Microsoft YaHei UI", 9.75f);
     private readonly Font _boldFont = new("Microsoft YaHei UI", 9.75f, FontStyle.Bold);
     private readonly bool _hasPinyin;
-    private readonly TableLayoutPanel _outer;
+    private readonly TabControl _tabs = new();
+    private readonly List<TableLayoutPanel> _pageGrids = [];
 
-    /// <summary>攒着还没摆进外层的区域，<see cref="Flush"/> 把它们并排成一行。</summary>
+    /// <summary>当前那一页的表格；<see cref="BeginPage"/> 换页时整个换掉。</summary>
+    private TableLayoutPanel _outer = PageGrid();
+
+    /// <summary>攒着还没摆进外层那行的区域，<see cref="Flush"/> 把它们并排成一行。</summary>
     private readonly List<TableLayoutPanel> _pending = [];
 
     /// <summary>当前正在往里加行的那一块。</summary>
@@ -32,6 +37,21 @@ internal sealed class SettingsForm : Form
 
     private int _noteWrap = BlockNoteWrap;
     private int _row;
+
+    /// <summary>一页的内层表格：和原来整张窗口那层一样两列，块的并排、单块跨两列的排法都不变。</summary>
+    private static TableLayoutPanel PageGrid()
+    {
+        var grid = new TableLayoutPanel
+        {
+            AutoSize = true,
+            ColumnCount = 2,
+            BackColor = PanelColor,
+            Padding = new Padding(12, 10, 12, 8),
+        };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        return grid;
+    }
 
     /// <summary>一块区域自己的表：左标签、右控件两列，行高随内容。</summary>
     private static TableLayoutPanel BlockPanel()
@@ -58,6 +78,21 @@ internal sealed class SettingsForm : Form
     private readonly KeyBox _englishKey = new();
     private readonly KeyBox _punctKey = new();
     private readonly KeyBox _enableKey = new();
+    private readonly KeyBox _voiceKey = new(anyKey: true);
+    private readonly CheckBox _voiceEnabled = new() { Text = "启用语音输入", AutoSize = true };
+    private readonly RadioButton _voiceHold = new() { Text = "按住说话，松开结束", AutoSize = true, Tag = VoiceTriggerMode.Hold };
+    private readonly RadioButton _voiceToggle = new() { Text = "按一下开始，再按一下结束", AutoSize = true, Tag = VoiceTriggerMode.Toggle };
+    private readonly RadioButton _voiceWhole = new() { Text = "说完后整句出字", AutoSize = true, Tag = VoiceOutputMode.Whole };
+    private readonly RadioButton _voiceLive = new() { Text = "边说边出字", AutoSize = true, Tag = VoiceOutputMode.Live };
+    private readonly CheckBox _voiceSmooth = new() { Text = "自动去掉语气词、停顿词和重复词", AutoSize = true };
+    private readonly TextBox _voiceApiKey = new()
+    {
+        UseSystemPasswordChar = true,
+        Width = 360,
+        PlaceholderText = "粘贴豆包语音控制台的 API Key",
+        Margin = new Padding(0, 2, 0, 2),
+    };
+    private readonly TextBox _voiceResource = new() { Width = 360, Margin = new Padding(0, 2, 0, 2) };
     private readonly NumericUpDown _pageSize = new()
     {
         Minimum = 3,
@@ -160,7 +195,8 @@ internal sealed class SettingsForm : Form
 
     /// <param name="lastForegroundExe">打开设置之前那个在前台程序的文件名，给「填成一条规则」按钮用；读不到就是 null。</param>
     /// <param name="candidateLookup">按编码和来源查当前候选，给「五笔词序」「拼音词序」两块各列自己那一侧的次序。</param>
-    public SettingsForm(AppSettings settings, bool hasPinyin, string? lastForegroundExe, Func<string, CandidateSource, IReadOnlyList<Candidate>> candidateLookup)
+    /// <param name="apiKey">本机存的豆包语音 API Key；它只跟着这台机器走，恢复默认、导入配置都不动它。</param>
+    public SettingsForm(AppSettings settings, bool hasPinyin, string? lastForegroundExe, Func<string, CandidateSource, IReadOnlyList<Candidate>> candidateLookup, string apiKey)
     {
         _hasPinyin = hasPinyin;
         _candidateLookup = candidateLookup;
@@ -178,63 +214,20 @@ internal sealed class SettingsForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
-        _outer = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            ColumnCount = 2,
-            BackColor = PanelColor,
-            Padding = new Padding(12, 10, 12, 8),
-        };
-        _outer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        _outer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
+        // 设置项多了，一页铺不下，分成五页：常规、候选、词序、按程序定档、语音。
+        // 每页里还是原来那套排法：BeginBlock/Flush 把两块并排成一行，只攒一块就跨两列。
+        BeginPage("常规");
         BeginBlock(BlockNoteWrap, "启动档位");
         AddRow("输入档", ModePanel());
         AddRow("标点档", PunctPanel());
         AddRow("", _commitCode);
         AddRow("", Note("前两档在下次启动程序时生效，当前档位随时能在托盘菜单里切；切英文上屏这条保存后当场生效。"));
 
-        BeginBlock(BlockNoteWrap, "按程序定档");
-        AddRow("规则表", _rules);
-        AddRow("", ForegroundRow(lastForegroundExe));
-        AddRow("", Note(
-            "表内的程序获得焦点时先切到它那一档，离开时还回原来那档；在其中手动切过档位则以手动那次为准。"
-            + "中文档只把中文模式打开，码表档仍旧用当前那一档。"
-            + "勾选「整窗放行」的行不参与切档：该程序在前台时键盘钩子不介入任何按键，切换快捷键全部交还给它。"
-            + $"程序名只认文件名，最多 {WindowRule.Max} 条；选中一行点「删除一行」，按 Del 也一样。"));
-        Flush();
-
         BeginBlock(BlockNoteWrap, "快捷键");
         AddRow("切换中英输入", KeyPanel(_englishKey));
         AddRow("切换中英标点", KeyPanel(_punctKey));
         AddRow("启用/停用输入法", KeyPanel(_enableKey));
         AddRow("", Note("在框里按下组合键即可记下；单按 Ctrl、Alt、Shift 记成「单敲」，Esc 取消。"));
-
-        BeginBlock(BlockNoteWrap, "候选");
-        AddRow("每页候选数", _pageSize);
-        AddRow("翻页键", _pageKeys);
-        AddRow("候选窗位置", _candidatePlacement);
-        AddRow("", Note("跟光标时，浏览器、Electron 这类不建系统光标的程序改从无障碍接口取位置；两处都取不到才退回鼠标。"));
-        Flush();
-
-        BeginBlock(WideNoteWrap, "五笔词序");
-        _wubiOrders = new WordOrderPanel(CandidateSource.Wubi, _candidateLookup);
-        AddRow("规则", _wubiOrders);
-        AddRow("", Note(
-            "填一个五笔编码，下面列出它当前的候选；选中一项用上移、下移调次序，调好的次序就是这条编码的规则。"
-            + "编码敲满时它名下的词整组提到最前，组内按登记的次序排；编码没敲满时只在原本占的席位里换位，常用字先出、生僻字垫底、图标最后、简码先出不变。"
-            + $"没登记规则的编码照词库原本的次序出。最多 {WordOrder.Max} 条，每条 {WordOrder.MaxWords} 个词。"));
-        Flush();
-
-        BeginBlock(WideNoteWrap, "拼音词序");
-        _pinyinOrders = new WordOrderPanel(CandidateSource.Pinyin, _candidateLookup) { Enabled = _hasPinyin };
-        AddRow("规则", _pinyinOrders);
-        AddRow("", Note(_hasPinyin
-            ? "拼音这一套和五笔那一套各记各的：同一个编码两边分开排，改一边不动另一边。"
-            + "填一个拼音编码，例如 gui，把想要的词上移到顶，敲满这个码时它就排第一；编码没敲满时照词库原本的次序（常用字先出、生僻字垫底、图标最后）出，码正好敲满的那一组先出，其余按词频，调过的只在原本占的席位里换位。"
-            + $"最多 {WordOrder.Max} 条，每条 {WordOrder.MaxWords} 个词。"
-            : "没有可用的拼音词库，这一套暂不可用。"));
         Flush();
 
         BeginBlock(BlockNoteWrap, "符号面板");
@@ -257,12 +250,73 @@ internal sealed class SettingsForm : Form
         AddRow("", _fileHint);
         Flush();
 
+        BeginPage("候选");
+        BeginBlock(WideNoteWrap, "候选");
+        AddRow("每页候选数", _pageSize);
+        AddRow("翻页键", _pageKeys);
+        AddRow("候选窗位置", _candidatePlacement);
+        AddRow("", Note("跟光标时，浏览器、Electron 这类不建系统光标的程序改从无障碍接口取位置；两处都取不到才退回鼠标。"));
+        Flush();
+
+        BeginPage("词序");
+        BeginBlock(WideNoteWrap, "五笔词序");
+        _wubiOrders = new WordOrderPanel(CandidateSource.Wubi, _candidateLookup);
+        AddRow("规则", _wubiOrders);
+        AddRow("", Note(
+            "填一个五笔编码，下面列出它当前的候选；选中一项用上移、下移调次序，调好的次序就是这条编码的规则。"
+            + "编码敲满时它名下的词整组提到最前，组内按登记的次序排；编码没敲满时只在原本占的席位里换位，常用字先出、生僻字垫底、图标最后、简码先出不变。"
+            + $"没登记规则的编码照词库原本的次序出。最多 {WordOrder.Max} 条，每条 {WordOrder.MaxWords} 个词。"));
+        Flush();
+
+        BeginBlock(WideNoteWrap, "拼音词序");
+        _pinyinOrders = new WordOrderPanel(CandidateSource.Pinyin, _candidateLookup) { Enabled = _hasPinyin };
+        AddRow("规则", _pinyinOrders);
+        AddRow("", Note(_hasPinyin
+            ? "拼音这一套和五笔那一套各记各的：同一个编码两边分开排，改一边不动另一边。"
+            + "填一个拼音编码，例如 gui，把想要的词上移到顶，敲满这个码时它就排第一；编码没敲满时照词库原本的次序（常用字先出、生僻字垫底、图标最后）出，码正好敲满的那一组先出，其余按词频，调过的只在原本占的席位里换位。"
+            + $"最多 {WordOrder.Max} 条，每条 {WordOrder.MaxWords} 个词。"
+            : "没有可用的拼音词库，这一套暂不可用。"));
+        Flush();
+
+        BeginPage("按程序定档");
+        BeginBlock(BlockNoteWrap, "按程序定档");
+        AddRow("规则表", _rules);
+        AddRow("", ForegroundRow(lastForegroundExe));
+        AddRow("", Note(
+            "表内的程序获得焦点时先切到它那一档，离开时还回原来那档；在其中手动切过档位则以手动那次为准。"
+            + "中文档只把中文模式打开，码表档仍旧用当前那一档。"
+            + "勾选「整窗放行」的行不参与切档：该程序在前台时键盘钩子不介入任何按键，切换快捷键全部交还给它。"
+            + $"程序名只认文件名，最多 {WindowRule.Max} 条；选中一行点「删除一行」，按 Del 也一样。"));
+        Flush();
+
+        BeginPage("语音");
+        BeginBlock(BlockNoteWrap, "语音输入");
+        AddRow("", _voiceEnabled);
+        AddRow("触发键", KeyPanel(_voiceKey));
+        AddRow("触发方式", Flow(_voiceHold, _voiceToggle));
+        AddRow("出字方式", Flow(_voiceWhole, _voiceLive));
+        AddRow("语义顺滑", _voiceSmooth);
+        AddRow("", Note(
+            "触发键可以是任意单键或组合键，单按 Ctrl、Alt、Shift 记成「单敲」；启用后这个键归语音用，打字时不再输入它。"
+            + "按住说话档下，单敲修饰键是按住它说话、松开结束，期间按了别的键照常组成组合键并取消这次录音；其余触发键是按下开始、松开结束。"
+            + "按一下开始档是每按一次切换。录音途中按 Esc 取消。"));
+
+        BeginBlock(BlockNoteWrap, "豆包语音识别");
+        AddRow("API Key", _voiceApiKey);
+        AddRow("资源 ID", _voiceResource);
+        AddRow("", Note(
+            "语音识别由豆包（火山引擎）云端完成：说话时麦克风录下的音频会发给豆包语音服务并返回文字。"
+            + $"API Key 由每个人用自己的豆包语音账号申请，只保存在本机 {VoiceCredential.FilePath}，不写进配置、不随导出配置带走。"));
+        AddRow("", Note(
+            $"资源 ID 默认 {AppSettings.DefaultVoiceResourceId}（豆包流式语音识别 2.0 小时版）；开了并发版就填 volc.seedasr.sauc.concurrent。"));
+        Flush();
+
         var buttons = new FlowLayoutPanel
         {
             AutoSize = true,
             FlowDirection = FlowDirection.RightToLeft,
             Anchor = AnchorStyles.Right,
-            Margin = new Padding(0, 14, 0, 0),
+            Margin = new Padding(0, 10, 0, 0),
         };
         var restore = new Button { Text = "恢复默认", AutoSize = true };
         var ok = new Button { Text = "保存", AutoSize = true };
@@ -270,29 +324,66 @@ internal sealed class SettingsForm : Form
         restore.Click += (_, _) => WriteControls(new AppSettings());
         ok.Click += (_, _) => Save();
         buttons.Controls.AddRange([ok, cancel, restore]);
-        AddWideRow(buttons);
 
-        Controls.Add(_outer);
+        // 页签在上、保存取消在下：按钮不跟着页面滚，切到哪一页都够得着。
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            ColumnCount = 1,
+            BackColor = PanelColor,
+            Padding = new Padding(12, 10, 12, 8),
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.Controls.Add(_tabs, 0, 0);
+        root.Controls.Add(buttons, 0, 1);
+        Controls.Add(root);
         AcceptButton = ok;
         CancelButton = cancel;
 
         FillPageKeys();
         FillPlacements();
         WriteControls(Settings);
+        _voiceApiKey.Text = apiKey;
 
-        // 说明和区域都并排紧了之后仍旧可能比屏幕高：按内容算一次高度，装不进工作区就夹住，让最下面滚得出来。
-        var wanted = _outer.PreferredSize;
+        // 每页按内容量一次，宽高都取最大的那页：所有页同一个尺寸，切页时窗口不跳、按钮不动。
+        var pageW = 0;
+        var pageH = 0;
+        foreach (var grid in _pageGrids)
+        {
+            var size = grid.PreferredSize;
+            pageW = Math.Max(pageW, size.Width);
+            pageH = Math.Max(pageH, size.Height);
+        }
+
+        // TabControl 的边框和页签条固定吃掉多少宽高：给一个宽到不折行的尺寸量一次差值。
+        _tabs.Size = new Size(1200, 200);
+        var chrome = new Size(_tabs.Width - _tabs.DisplayRectangle.Width, _tabs.Height - _tabs.DisplayRectangle.Height);
+
+        // 真正排版后的表格比量出来的 PreferredSize 会多出几个像素（跟着字体走的说明标签），
+        // 留一点余量，免得内容正好贴着边冒出一条没用的滚动条。
+        const int PageSlack = 12;
+
+        // 装不进工作区就夹住页签区的高度，让页自己滚（TabPage.AutoScroll），窗口别顶出屏幕。
         var cap = Screen.FromControl(this).WorkingArea.Height - 40;
-        var scroll = wanted.Height > cap;
+        var pageCap = Math.Max(cap - root.Padding.Vertical - buttons.Margin.Vertical - buttons.PreferredSize.Height - chrome.Height, 120);
+        _tabs.Size = new Size(
+            pageW + PageSlack + chrome.Width,
+            Math.Min(pageH + PageSlack, pageCap) + chrome.Height);
+
+        var wanted = root.PreferredSize;
         AutoSize = false;
-        _outer.AutoSize = false;
-        _outer.AutoScroll = scroll;
-        var width = wanted.Width + (scroll ? SystemInformation.VerticalScrollBarWidth : 0);
-        ClientSize = new Size(width, Math.Min(wanted.Height, cap));
+        root.AutoSize = false;
+        ClientSize = wanted;
     }
 
     /// <summary>点保存时定稿的那份；对话框没走完就用原值。</summary>
     public AppSettings Settings { get; private set; }
+
+    /// <summary>界面上填的豆包语音 API Key；点保存才算数，单独存文件，不进配置。</summary>
+    public string ApiKey => _voiceApiKey.Text.Trim();
 
     private static RadioButton Mode(string label, InputMode mode) =>
         new() { Text = label, AutoSize = true, Tag = mode };
@@ -462,6 +553,22 @@ internal sealed class SettingsForm : Form
         _pending.Add(_grid);
     }
 
+    /// <summary>开一个分页：之后的 <see cref="BeginBlock"/> / <see cref="Flush"/> 都排进这一页。</summary>
+    private void BeginPage(string title)
+    {
+        var page = new TabPage(title)
+        {
+            BackColor = PanelColor,
+            UseVisualStyleBackColor = false,
+            AutoScroll = true,
+        };
+        _outer = PageGrid();
+        page.Controls.Add(_outer);
+        _tabs.TabPages.Add(page);
+        _pageGrids.Add(_outer);
+        _pending.Clear();
+    }
+
     /// <summary>把攒下的块并排摆到外层一行；只攒了一块就让它跨两列。</summary>
     private void Flush()
     {
@@ -477,13 +584,6 @@ internal sealed class SettingsForm : Form
         }
 
         _pending.Clear();
-    }
-
-    /// <summary>外层独占一行、跨两列的一个控件。</summary>
-    private void AddWideRow(Control control)
-    {
-        _outer.Controls.Add(control, 0, NewOuterRow());
-        _outer.SetColumnSpan(control, 2);
     }
 
     private int NewOuterRow()
@@ -564,6 +664,14 @@ internal sealed class SettingsForm : Form
         _englishKey.Binding = settings.EnglishToggle;
         _punctKey.Binding = settings.PunctuationToggle;
         _enableKey.Binding = settings.EnabledToggle;
+        _voiceEnabled.Checked = settings.VoiceEnabled;
+        _voiceKey.Binding = settings.VoiceTrigger;
+        _voiceHold.Checked = settings.VoiceTriggerMode == VoiceTriggerMode.Hold;
+        _voiceToggle.Checked = settings.VoiceTriggerMode == VoiceTriggerMode.Toggle;
+        _voiceWhole.Checked = settings.VoiceOutputMode == VoiceOutputMode.Whole;
+        _voiceLive.Checked = settings.VoiceOutputMode == VoiceOutputMode.Live;
+        _voiceSmooth.Checked = settings.VoiceSmooth;
+        _voiceResource.Text = settings.VoiceResourceId;
         _pageSize.Value = settings.PageSize;
         Select(_pageKeys, settings.PageKeys);
         Select(_candidatePlacement, settings.CandidatePlacement);
@@ -681,6 +789,12 @@ internal sealed class SettingsForm : Form
         draft.EnglishToggle = _englishKey.Binding;
         draft.PunctuationToggle = _punctKey.Binding;
         draft.EnabledToggle = _enableKey.Binding;
+        draft.VoiceEnabled = _voiceEnabled.Checked;
+        draft.VoiceTrigger = _voiceKey.Binding;
+        draft.VoiceTriggerMode = _voiceHold.Checked ? VoiceTriggerMode.Hold : VoiceTriggerMode.Toggle;
+        draft.VoiceOutputMode = _voiceWhole.Checked ? VoiceOutputMode.Whole : VoiceOutputMode.Live;
+        draft.VoiceSmooth = _voiceSmooth.Checked;
+        draft.VoiceResourceId = _voiceResource.Text.Trim();
         draft.PageSize = (int)_pageSize.Value;
         draft.PageKeys = (PageKeySet)((Option)_pageKeys.SelectedItem!).Value;
         draft.CandidatePlacement = (CandidatePlacement)((Option)_candidatePlacement.SelectedItem!).Value;
@@ -712,14 +826,17 @@ internal sealed class SettingsForm : Form
     /// <summary>
     /// 按键录入框：按下组合键当场记下；单按一个修饰键要等它抬起，
     /// 中间碰过别的键就不算单敲，跟钩子里那套判定一致。
+    /// 语音触发键那个框打开 <c>anyKey</c>，F2、K 这类不带修饰键的单键也能记。
     /// </summary>
     private sealed class KeyBox : TextBox
     {
+        private readonly bool _anyKey;
         private KeyBinding _binding = KeyBinding.None;
         private uint _pending;
 
-        public KeyBox()
+        public KeyBox(bool anyKey = false)
         {
+            _anyKey = anyKey;
             ReadOnly = true;
             TabStop = false;
             Width = 170;
@@ -765,13 +882,20 @@ internal sealed class SettingsForm : Form
             }
 
             _pending = 0;
-            if (KeyBinding.FromKeyData(e.KeyData) is not { } combo)
+            if (KeyBinding.FromKeyData(e.KeyData) is { } combo)
             {
-                Text = "要带 Ctrl / Alt / Shift";
+                Binding = combo;
                 return;
             }
 
-            Binding = combo;
+            if (_anyKey)
+            {
+                // 语音触发键不限于组合键：F2、K 这类单键也能当触发键。
+                Binding = KeyBinding.Combo(vk);
+                return;
+            }
+
+            Text = "要带 Ctrl / Alt / Shift";
         }
 
         private void OnBoxKeyUp(object? sender, KeyEventArgs e)

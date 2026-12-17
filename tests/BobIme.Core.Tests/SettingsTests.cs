@@ -57,11 +57,142 @@ public class SettingsTests
 
     [Theory]
     [InlineData("ctrl")]
-    [InlineData("f1")]
     [InlineData("ctrl+bogus")]
     [InlineData("ctrl+meta+p")]
     [InlineData("tap:space")]
     public void UnusableToken_IsRejected(string token) => Assert.False(KeyBinding.TryParse(token, out _));
+
+    [Theory]
+    [InlineData("f1", 0x70, "f1", "F1")]
+    [InlineData("k", 0x4B, "k", "K")]
+    public void BareKeyToken_IsAComboWithoutModifiers(string token, uint vk, string expectedToken, string expectedDisplay)
+    {
+        // 语音触发键才用裸单键：解析成不带修饰键的组合键，写回去还是同一个记号。
+        Assert.True(KeyBinding.TryParse(token, out var parsed));
+        Assert.Equal(KeyBinding.Combo(vk), parsed);
+        Assert.True(parsed.IsCombo);
+        Assert.Equal(expectedToken, parsed.Token);
+        Assert.Equal(expectedDisplay, parsed.Display);
+        Assert.True(parsed.Matches(vk, ctrl: false, alt: false, shift: false));
+        Assert.False(parsed.Matches(vk, ctrl: true, alt: false, shift: false));
+    }
+
+    [Fact]
+    public void VoiceSettings_DefaultToOffWithCtrlTapWholeSentence()
+    {
+        var settings = new AppSettings();
+
+        Assert.False(settings.VoiceEnabled);
+        Assert.Equal(KeyBinding.TapOf(0xA2), settings.VoiceTrigger);
+        Assert.Equal(VoiceTriggerMode.Hold, settings.VoiceTriggerMode);
+        Assert.Equal(VoiceOutputMode.Whole, settings.VoiceOutputMode);
+        Assert.False(settings.VoiceSmooth);
+        Assert.Equal(AppSettings.DefaultVoiceResourceId, settings.VoiceResourceId);
+    }
+
+    [Fact]
+    public void VoiceSettings_SurviveAFileRoundTripWithoutTheKey()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bobime-voice-{Guid.NewGuid():N}.json");
+        try
+        {
+            var settings = new AppSettings
+            {
+                VoiceEnabled = true,
+                VoiceTrigger = KeyBinding.Combo(0x4B),
+                VoiceTriggerMode = VoiceTriggerMode.Toggle,
+                VoiceOutputMode = VoiceOutputMode.Live,
+                VoiceSmooth = true,
+                VoiceResourceId = "volc.seedasr.sauc.concurrent",
+            };
+
+            settings.Save(path);
+            var loaded = AppSettings.Load(path);
+            var text = File.ReadAllText(path);
+
+            Assert.True(loaded.VoiceEnabled);
+            Assert.Equal(settings.VoiceTrigger, loaded.VoiceTrigger);
+            Assert.Equal(VoiceTriggerMode.Toggle, loaded.VoiceTriggerMode);
+            Assert.Equal(VoiceOutputMode.Live, loaded.VoiceOutputMode);
+            Assert.True(loaded.VoiceSmooth);
+            Assert.Equal("volc.seedasr.sauc.concurrent", loaded.VoiceResourceId);
+
+            // API Key 不在配置模型里，导出的文件里自然也没有它。
+            Assert.DoesNotContain("apiKey", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("voiceKey", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("voice-key", text, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void VoiceSettings_HandEditedJunk_FallsBackToDefaults()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bobime-voice-junk-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(path, """
+                {"voiceEnabled": true, "voiceTrigger": "f2", "voiceTriggerMode": 99, "voiceOutputMode": 99, "voiceResourceId": "   "}
+                """);
+            var loaded = AppSettings.Load(path);
+
+            Assert.True(loaded.VoiceEnabled);
+            Assert.Equal(KeyBinding.Combo(0x71), loaded.VoiceTrigger);
+            Assert.Equal(VoiceTriggerMode.Hold, loaded.VoiceTriggerMode);
+            Assert.Equal(VoiceOutputMode.Whole, loaded.VoiceOutputMode);
+            Assert.Equal(AppSettings.DefaultVoiceResourceId, loaded.VoiceResourceId);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void VoiceTrigger_CountsAsConflictOnlyWhenEnabled()
+    {
+        var settings = new AppSettings
+        {
+            EnabledToggle = KeyBinding.Combo(0x4B),
+            VoiceTrigger = KeyBinding.Combo(0x4B),
+        };
+
+        // 语音没启用，触发键不占键；启用后跟停用热键撞车要报出来。
+        Assert.False(settings.VoiceEnabled);
+        Assert.Null(settings.FindToggleConflict());
+
+        settings.VoiceEnabled = true;
+        Assert.Equal(("启用/停用输入法", "语音输入"), settings.FindToggleConflict());
+
+        // 语音不绑键时启用也不会撞。
+        settings.VoiceTrigger = KeyBinding.None;
+        Assert.Null(settings.FindToggleConflict());
+    }
+
+    [Fact]
+    public void Clone_CopiesTheVoiceSettings()
+    {
+        var live = new AppSettings
+        {
+            VoiceEnabled = true,
+            VoiceTrigger = KeyBinding.Combo(0x4B),
+            VoiceTriggerMode = VoiceTriggerMode.Toggle,
+            VoiceOutputMode = VoiceOutputMode.Live,
+            VoiceSmooth = true,
+        };
+        var draft = live.Clone();
+        draft.VoiceSmooth = false;
+        draft.VoiceTriggerMode = VoiceTriggerMode.Hold;
+
+        Assert.True(live.VoiceSmooth);
+        Assert.Equal(VoiceTriggerMode.Toggle, live.VoiceTriggerMode);
+        Assert.Equal(KeyBinding.Combo(0x4B), draft.VoiceTrigger);
+        Assert.Equal(VoiceOutputMode.Live, draft.VoiceOutputMode);
+        Assert.True(draft.VoiceEnabled);
+    }
 
     [Fact]
     public void Settings_SurviveAFileRoundTrip()

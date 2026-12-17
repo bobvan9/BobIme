@@ -6,7 +6,7 @@
 ## 目录
 
 - `src/BobIme.Core` 码表加载、前缀查询、组码状态机、词序规则（`WordOrder`）。不碰窗口也不碰键盘，可以单测。
-- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是「关于」里那条链接的动作、`UpdateNotice` 是启动后的自动检查与气泡提示）、托盘常驻（右键菜单：符号输入、启用输入法、标点档二选一、输入档四选一、设置、说明、关于、退出）。
+- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是「关于」里那条链接的动作、`UpdateNotice` 是启动后的自动检查与气泡提示）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、浮层，见「语音输入」）、托盘常驻（右键菜单：符号输入、启用输入法、语音输入、标点档二选一、输入档四选一、设置、说明、关于、退出）。
 - `tests/BobIme.Core.Tests` 单测。它同时引用 Core 和 Shell，两边都不走接口，所以被单测摸到的逻辑一律得是 `public`。
 - `tools/BobIme.Probe` 命令行敲码工具，调编码、看候选顺序用。
 - `tools/BobIme.Icons` 从源图生成 `assets\*.ico`，带水印裁剪和徽章包围盒测量。
@@ -254,11 +254,15 @@
 
 - 界面拿到的是 `Clone()` 出来的副本：「保存」才回写并落盘，「取消」或直接关窗口就丢掉；
   「恢复默认」只是把控件填成 `new AppSettings()`，还得再点一次保存。
-- 排版是一张外层两列表 `_outer`：`BeginBlock(折行宽度, 标题)` 开一块（块内仍旧是左标签、右控件两列），
-  `Flush()` 把攒下的块并排摆成外层一行，只攒了一块就跨两列，`AddWideRow` 放独占一行的控件（按钮排）。
-  现在并排的是「启动档位 | 按程序定档」「快捷键 | 候选」「符号面板 | 配置文件」，两块词序各占一整行。
-  说明文字按所在那一档折行宽度封顶（`BlockNoteWrap` 560 / `WideNoteWrap` 1160），窗口宽度由宽的那几块管着，
-  不会跟着最长的一句往宽里撑；构造末尾按内容算一次高度，装不进工作区就夹住高度、让 `_outer` 自己滚。
+- 界面分五页（`TabControl`：常规 / 候选 / 词序 / 按程序定档 / 语音）。`BeginPage(标题)` 开一页、挂一个
+  `TabPage` 并换上一张新的两列表 `_outer`；`BeginBlock(折行宽度, 标题)` 开一块（块内仍旧是左标签、右控件两列），
+  `Flush()` 把攒下的块并排摆成一行，只攒了一块就跨两列。各页并排的是常规页的「启动档位 | 快捷键」「符号面板 | 配置文件」
+  和语音页的「语音输入 | 豆包语音识别」；候选、词序、按程序定档三页的块各占一整行。
+  「保存 / 取消 / 恢复默认」排在页签外面下方的 `root` 里，不跟着页面滚。说明文字按所在那一档折行宽度封顶
+  （`BlockNoteWrap` 560 / `WideNoteWrap` 1160），窗口宽度由宽的那几块管着，不会跟着最长的一句往宽里撑。
+  构造末尾对每页各量一次 `PreferredSize`，宽高取最大那页再加 `PageSlack`（12 像素：实际排版比量出来的会多几像素，
+  贴着边会冒出一条没用的滚动条）；`TabControl` 边框和页签条吃掉多少宽高靠一次临时尺寸量差值，所有页同一个尺寸，
+  切页时窗口不跳。装不进工作区就夹住页签区高度、让 `TabPage.AutoScroll` 自己滚。
 - 导出走 `Save(path)`，写的是 `ReadDraft()`，也就是界面上这一份，没点保存的改动一起带走；
   导入走 `TryLoadFrom(path)`，值先 `WriteControls` 铺到控件上，仍要点「保存」才落盘。
   读文件有两条路，别混：`Load` 是给常驻进程兜底的，坏文件静默回默认值；
@@ -271,9 +275,16 @@
 - 设置窗口开着期间 `LowLevelKeyboardHook.CaptureOwner` 填成那个对话框的句柄，钩子照挂，但只有它确实是
   前台窗口时才一律放行。不这么做的话，录入框要接的那个键会先被钩子吃掉，切中英、切标点档顺手就触发了。
 - 键位是 `KeyBinding`（VK + Ctrl/Alt/Shift + 是不是单敲），存成 `ctrl+.`、`tap:lshift` 这种 token。
-  裸键不算绑定；单敲只认左右 Ctrl/Alt/Shift 这六个 VK，跟钩子里那套判定共用
+  组合键、单敲、以及语音触发键才用的裸单键（`k`、`f1`）三种形态；`TryParse` 单段 token 就当裸键，
+  `IsModifierKey` 仍拦住「只写一个修饰键」的 token。单敲只认左右 Ctrl/Alt/Shift 这六个 VK，跟钩子里那套判定共用
   `KeyBinding.IsModifierKey` / `KeyBinding.FromKeyData`，录入框和实际按键行为不会各记一套规则。
-- 两个功能绑到同一个键时 `FindToggleConflict()` 拦下保存：中英切换和停用热键撞车，一个键就同时做两件事。
+  `SettingsForm.KeyBox` 只有语音触发键那个框传 `anyKey: true` 才收裸键，其余三个录入框还是要求带修饰键或单敲。
+- 两个功能绑到同一个键时 `FindToggleConflict()` 拦下保存：中英切换、标点切换、停用热键和启用中的语音触发键撞车，一个键就同时做两件事。
+  语音没启用时它的触发键不参与查重。
+- 「语音」页的「语音输入」「豆包语音识别」两块：开关、触发键、触发方式（按住 / 按一下）、出字方式（整句 / 边说边出）、语义顺滑、API Key、资源 ID。
+  API Key 框不归 `WriteControls` 管：构造末尾单独填一次，「恢复默认」「导入配置」都不动它；
+  点「保存」后由 `Program` 比较新旧值，变了才写 `VoiceCredential.FilePath`（`%APPDATA%\BobIme\voice-key.txt`），
+  写失败弹框说明本次改动只在当前运行里有效。这个字段不在 `AppSettings` 里，所以导出配置和安装包都带不走它。
 - 翻页键四组可选（`PageKeySet`：`[ ]`、`- =`、`PgUp/PgDn`、`← →`），`Prev()` / `Next()` 给出 VK，
   控制器按键比对；符号面板位置（`PanelPlacement`）决定 `SymbolForm.ShowAt` 走 `Center` 还是 `Locate`；
   托盘双击开面板由 `TrayDoubleClickOpensSymbols` 把关，默认关。
@@ -295,8 +306,8 @@
   候选次序列表（上移 / 下移 / 清除规则）。两块只差一个 `CandidateSource`，各查各的码表、各存各的规则；
   编码框改动重列候选，选一览里的一行把它的编码填进框里。草稿分别攒在两个面板里，
   「保存」由 `ReadDraft` 带回 `WordOrders` 和 `PinyinWordOrders`，判定和生效见「词序调整」。
-  一览与「编码 / 次序」并排放是为了少长一屏高；两块各占一整行，整张窗口的高度靠上面那几组并排压下来，
-  仍旧装不进小屏时按「设置」开头那条夹高度滚动。没有拼音词库时拼音那一块整块置灰。
+  一览与「编码 / 次序」并排放是为了少长一屏高；两块在「词序」页里上下叠着、各占一整行，
+  这一页也是五页里最高的那一页，窗口高度由它定。没有拼音词库时拼音那一块整块置灰。
 - 读文件容错到底：缺文件、坏 JSON、枚举写了不认得的值，一律回默认，`Normalized()` 再夹一遍范围。
   配置文件被手改坏了也只是回到默认档，不会启动失败。
 
@@ -333,6 +344,83 @@
   之后的 `SendInput` 全落进自己窗口里，字就没了。这两条都在基类里，别在子类各写一遍。
 - 符号面板因此只用鼠标：分组标签换类、格子直接上屏、× 关闭，标题栏可以拖着走。
   它不接收键盘，键盘仍旧归正在打的那个程序，输入法钩子照常工作。
+- 语音浮层（`VoiceOverlayForm`）也是同一个基类：不进任务栏、不抢焦点，贴在当前屏幕工作区底部正中，只画不点。
+
+## 语音输入
+
+2026-12-17 接入豆包（火山引擎）流式语音识别 2.0。默认关闭：`VoiceEnabled` 关着时钩子不吞任何键、不联网、不碰麦克风。
+触发键、触发方式、出字方式、语义顺滑全由用户在设置里自己定（`AppSettings`）：
+`VoiceTrigger`（`KeyBinding`，任意单键或组合键、单敲修饰键也行，默认单敲左 Ctrl）、
+`VoiceTriggerMode`（`Hold` 按住说话 / `Toggle` 按一下开始，默认 Hold）、
+`VoiceOutputMode`（`Whole` 说完整句出字 / `Live` 边说边出字，默认 Whole）、
+`VoiceSmooth`（请求里的 `enable_ddc`）、`VoiceResourceId`（默认 `volc.seedasr.sauc.duration`）。
+
+- **钩子**：`LowLevelKeyboardHook` 多了 `OnKeyUp`（先清 `_downModifiers`、再回调、再查 `_swallowed` 决定吞不吞），
+  抬起要通知到「按住说话」，所以 keyup 在吞掉的分支之前回调。`Program.OnKeyDown` 在 `_bypass` 之后、给 `ImeController` 之前问
+  `_voice.OnKeyDown(key)`，返回 true 这个 keydown 就到此为止；`OnKeyUp` 无条件转给 `_voice.OnKeyUp`。
+- **状态机** `Speech/VoiceHotkey.cs`（纯逻辑；钩子线程喂事件，界面线程 `Cancel`/`Configure` 复位，内部一把 `_gate` 锁）：
+  - 单敲修饰键（`IsTap`）Hold 档：keydown 放行 Ctrl/Shift（`IsHarmlessModifier`）、吞掉 Alt（会去激活菜单栏），开始录音；
+    期间敲别的键 → `Cancel` 且那个键放行（修饰键照常拼成 Ctrl+C）；触发键自动连发放行不算；keyup 输出 `Stop`。
+    Toggle 档：按下记 `_armed`、keyup 才切换开停（按住不放的连发不算新的一下）。
+  - 裸键/组合键：Hold 档 keydown 吞掉并 `Start`，连发吞掉（`Holding` 期间同 vk 返回 `(true, None)`）；敲别的键 `Cancel` 放行；keyup `Stop`。
+    Toggle 档每按一下切换，用 `_repeatVk` 认出连发。
+  - 录音途中（`Holding`/`Active`）按 Esc → `Cancel` 并吞掉，除非触发键本身就是 Esc。
+  - 取消/超时后 `_ignoreUntilUp` 记住还按着的触发键：连发吃掉（非 tap）或放行（tap），直到 keyup 清零，免得下一次连发又开一段。
+  - `Abort()`（切前台、打开设置、停用、退出、到点自动收尾）复位但记住 `_ignoreUntilUp`；`Reset()`（设置改了）清零全部。
+- **调度** `Speech/VoiceInputManager.cs`：钩子线程只调 `VoiceHotkey` 并把动作 `_post` 回界面线程（`Program.Post` 走 `BeginInvoke`）；
+  开麦、连豆包、上屏全在界面线程。`Configure(settings, apiKey)` 在启动和每次保存设置后调用；关掉开关就 `CancelSession`。
+  一次说话是一个 `Session`：构造时快照 ApiKey/ResourceId/模式/请求 JSON，带 `Cts`、`StopSignal`(TCS)、`Mic` 和音频通道。
+  `CancelSession` 先把 `_session` 置空再取消，紧接着的新一段不用等旧会话收尾。
+- **采集** `Speech/MicrophoneCapture.cs`：winmm `waveIn*` P/Invoke，直接要 16 kHz / 16 bit / 单声道 PCM（豆包要求的格式），
+  六个 50 ms 缓冲（1600 字节），后台线程 `Pump` 每 8 ms 扫 `WHDR_DONE`，交出去再 `WaveInAddBuffer`；
+  停采 `WaveInStop` + `WaveInReset` 后把余下的 done 缓冲交完才 `_stopped.Set()`。`Data` 回调复用同一块 `_copy`，订阅方同步拷走。
+  错误码翻成中文：2/6 没有麦克风、3/4 被占用或系统不让用、32 不支持格式。
+- **协议** `Speech/AsrProtocol.cs`（全 `public`，可单测）：
+  - 帧头 4 字节：`0x11`（protocol 1 | header size 1×4）、`(type<<4)|flags`、`(serialization<<4)|compression`、0，整数全大端；
+    客户端 JSON 和音频帧都 gzip（`compression=1`），服务端响应按压缩位判断解不解 gzip。
+  - 类型：`0b0001` full client request（JSON）、`0b0010` audio-only、`0b1001` 服务端响应、`0b1111` 错误帧（header + 4B code + 4B size + UTF-8 消息，无 seq）。
+    flags：`0000` 无序号、`0001` 正序号、`0010` 末包无序号、`0011` 末包负数序号；带序号时 header 后跟 4B seq，再 4B payload size。
+  - `BuildFullClientRequest(json, seq)`、`BuildAudioPacket(pcm, seq, last)`、`BuildRequestJson(live, smooth)`、`Parse(frame)`。
+    请求体：`user.uid="bobime"`、`audio{format:"pcm",codec:"raw",rate:16000,bits:16,channel:1}`、
+    `request{model_name:"bigmodel",enable_itn:true,enable_punc:true,enable_ddc:smooth,show_utterances:true}`；
+    实时档再加 `enable_nonstream:true,result_type:"full"`。
+  - 响应解析：`code != 0` 或错误帧 → `AsrException(code, AsrErrors.Describe(code, detail))`；`is_last_package` 决定 `IsLast`；
+    `payload_msg.result` 可能是对象或数组，取 `text` 和 `utterances[{definite,text}]`。
+    `AsrErrors.Describe` 翻中文：45000001 参数、45000002 空音频、45000081 等包超时、45000151 格式、55000031 繁忙、550xxxxx 服务内部；
+    `DescribeConnectStatus`：401/403 → API Key 不对或没开通、404、429、其他 HTTP 状态，0 → 连不上。
+- **连接** `Speech/DoubaoAsrSession.cs`：`ClientWebSocket`，`KeepAliveInterval = 20s`；开 `Options.CollectHttpResponseDetails` 才拿得到握手状态码，
+  连接失败时 `HttpStatusCode` 交给 `AsrErrors.DescribeConnectStatus` 翻成中文。三个头 `X-Api-Key`、`X-Api-Resource-Id`、`X-Api-Request-Id`（新 GUID）。
+  - 一句话：`wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream`（`WholeEndpoint`）；
+    实时：`wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async`（`LiveEndpoint`）。
+  - `SendAudioAsync` / `ReceiveAsync` 用 `.AsMemory()` + `.AsTask()` 绑 Memory 重载（ArraySegment 那组已过时）；
+    接收端按 `EndOfMessage` 攒一整帧再 `Parse`。`DisposeAsync` 发 Close 最多等 800 ms，然后 `_ws.Dispose()`。
+- **整句（Whole）**：`RunWholeAsync` 等 `StopSignal` 或 60 s 上限（到点先 `_hotkey.Abort()`，免得状态机还停在 Holding）。
+  `Mic.Stop()` 后整段 PCM（`Recorded`，锁着拷）不足 3200 字节（100 ms）提示「说话时间太短，没有录到声音」。
+  `RecognizeWholeAsync` 连上后把 PCM 按 6400 字节（200 ms）切片发，最后一片 `last=true`，同时收响应直到 `is_last_package`；
+  整体 20 s 超时（`CancelAfter`）折成 `AsrException(0, "识别超时了…")`。发送放 `Task.Run` 里，接收断了就 `timeout.Cancel()` 并用 `Observe` 看住发送任务。
+- **边说边出（Live）**：`RunLiveAsync` 先用 10 s 上限的连接 CTS 连上；接收入站在后台 `Task.Run` 里循环 `ReceiveAsync`，
+  解出的 `AsrUpdate` 写进无界 `Channel`，收尾（或出错时 `TryComplete(ex)`）结束；界面线程 `PumpLiveAsync` 用 `ReadAllAsync(Cts.Token).ConfigureAwait(true)` 消费。
+  `SendLiveAsync` 把 50 ms 采集块攒成 200 ms 一包送，通道收完把半包当末包送出。
+  `ApplyLiveUpdate`：数出前导 `definite` 句数（`Definites`），新增的定稿句追加进 `Pending` 并 `TryFlush`；
+  其余拼成 `Draft`（`result_type:"full"` 每帧都是「定稿前缀 + 当前草稿」，所以按定稿句数切片）；服务端没给 utterances 就退回 `update.Text` 存 `Fallback`。
+  Hold 档在 `StopRequested` 之前 `TryFlush` 不送字（触发键还按着，送了会拼成组合键），浮层显示 `Pending + Draft`，松手后一次送出；
+  Toggle 档定稿即送，浮层只留 `Draft`。收尾时浮层改「正在识别…」、关麦，等发送最多 5 s（卡住就掐接收），等 `pump` 最多 10 s，
+  超时取消接收、已定稿的照样上屏；`FinishLive` 把 `Draft`（或没有 utterances 时的 `Fallback`）一起送掉。出错时 `FlushBeforeError` 只送已定稿的。
+- **上屏** `Commit` / `FlushCommit`：修饰键（VK 0x10/0x11/0x12/0x5B/0x5C，`GetAsyncKeyState`）还物理按着就用 30 ms 的 WinForms `Timer` 等，
+  最多 80 次（约 2.4 s）后硬送；否则 `TextInserter.SendText(text)`。按住说话松开后送字不会跟还没抬起的 Ctrl 拼成快捷键。
+- **浮层** `Speech/VoiceOverlayForm.cs`：`Screen.FromHandle(GetForegroundWindow()).WorkingArea` 底部正中、离底 56 px，`SetWindowPos(HWND_TOPMOST, SWP_NOSIZE|SWP_NOACTIVATE)`。
+  `ShowListening`（红点「正在听…」+ 提示）、`ShowWorking`（蓝点「正在识别…」）、`ShowNotice`（红字原因，4.5 s 自动收）、`SetText`（只换正文）。
+  正文先按单行量：≤ 520 px 按实际宽度收窄，超了固定 520 px 再按 `WordBreak` 量高——量画同一宽度，换行位置才对得上。
+- **API Key** `Speech/VoiceCredential.cs`：`%APPDATA%\BobIme\voice-key.txt`（纯文本一行、UTF-8 无 BOM），空串就删文件。
+  `settings.json` 里没有这个字段、`AppSettings` 没有这个属性，所以导出配置、恢复默认、安装包都带不走它。
+- **取消与边界**：切前台（`OnForegroundChanged` 首行）、打开设置、停用输入法、退出（`Dispose`）都调 `_voice.Cancel()`（`Abort` + `CancelSession`）。
+  `BeginSession` 发现没填 API Key 只弹「还没填 API Key：托盘右键 → 设置… → 语音输入」。
+  后台 Task 不裸奔，异常用 `Observe` 看住（`ContinueWith(OnlyOnFaulted|ExecuteSynchronously)` 里读 `t.Exception`）。
+- **托盘的「语音输入」勾选项**：和设置里的「启用语音输入」是同一个 `_settings.VoiceEnabled`，`ImeApplicationContext.ToggleVoice`
+  翻转后写 `settings.json`（写失败弹框说明只在本次运行有效），再 `_voice.Configure(_settings, _voiceKey)` 接上新状态并 `SyncStatus()` 刷勾；
+  `SyncStatus` 里跟着 `_settings.VoiceEnabled` 同步勾选，圆点那套不受影响。触发键仍然只在输入法启用（`_controller.Enabled`）时接管按键。
+- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写）；
+  麦克风、WebSocket 实连和浮层外观没有真机冒烟。
 
 ## 退出这条路上谁在问
 
@@ -415,7 +503,8 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
 
 ## 检查更新
 
-联网只为看有没有新版本：启动 30 秒后自动查一次、之后每 12 小时一次（`UpdateNotice`），「关于」窗口里版本号后面的「检查更新」随时可手动查（`UpdateFlow`）。两处都只读 GitHub 上最新一版的标签，跟本机版本号比一下。
+打字过程一个网络调用都没有。常驻程序自己发起的固定联网只有查更新（见下），另一处是默认关闭的可选语音输入（见「语音输入」一节）。
+查更新：启动 30 秒后自动查一次、之后每 12 小时一次（`UpdateNotice`），「关于」窗口里版本号后面的「检查更新」随时可手动查（`UpdateFlow`）。两处都只读 GitHub 上最新一版的标签，跟本机版本号比一下。
 
 - 解析和比法在 `BobIme.Core.ReleaseInfo`：`FromJson` 只取 `tag_name` 和 `html_url`，缺字段、类型不对、整份不是 JSON 对象
   一律返回 null；`NormalizeTag` 去掉标签开头的 `v`（后面紧跟数字才算前缀，`version-2` 那种不动）；

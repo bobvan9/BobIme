@@ -160,6 +160,10 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern short GetKeyState(int nVirtKey);
 
+    // 高位表示此刻是否按着：上屏前拿它等修饰键都松开，免得送出的字符跟 Ctrl 拼成快捷键。
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     public static extern nint GetModuleHandleW(string? lpModuleName);
 

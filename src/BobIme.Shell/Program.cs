@@ -1,6 +1,7 @@
 using System.Drawing.Imaging;
 using BobIme.Core;
 using BobIme.Shell.Interop;
+using BobIme.Shell.Speech;
 
 namespace BobIme.Shell;
 
@@ -32,9 +33,12 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem[] _punctItems;
     private readonly ToolStripMenuItem[] _modeItems;
     private readonly ToolStripMenuItem _enabledItem;
+    private readonly ToolStripMenuItem _voiceItem;
     private readonly UpdateNotice _updateNotice;
     private readonly ImeController _controller;
+    private readonly VoiceInputManager _voice;
     private AppSettings _settings;
+    private string _voiceKey = "";
 
     /// <summary>
     /// 进表时记下的那一档（离开时还回去）、我们顶上来的那一档、以及顶那一档的是哪个窗口。
@@ -93,7 +97,10 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
         _enabledItem = new ToolStripMenuItem("启用输入法") { ImageScaling = ToolStripItemImageScaling.None };
         _enabledItem.Click += (_, _) => ToggleEnabled();
+        _voiceItem = new ToolStripMenuItem("语音输入") { ImageScaling = ToolStripItemImageScaling.None };
+        _voiceItem.Click += (_, _) => ToggleVoice();
         _menu.Items.Add(_enabledItem);
+        _menu.Items.Add(_voiceItem);
         _menu.Items.Add(new ToolStripSeparator());
         _punctItems = [PunctItem("英文标点", false), PunctItem("中文标点", true)];
         _modeItems = [ModeItem("英文输入", InputMode.English), ModeItem("五笔输入", InputMode.Wubi),
@@ -131,10 +138,15 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 自动查更新：启动一会儿后查第一次，之后定时查；查到没提示过的新版才弹气泡。
         _updateNotice = new UpdateNotice(_tray, _candidates);
 
+        // 语音输入：API Key 单独存一个文件，不跟配置一起导出；没填 Key 时触发只会在浮层上提示。
+        _voiceKey = VoiceCredential.Load();
+        _voice = new VoiceInputManager(Post, text => TextInserter.SendText(text));
+        _voice.Configure(_settings, _voiceKey);
+
         // 启动档要在菜单和托盘都建好之后再挑，SyncStatus 才有东西可以点亮。
         ApplyStartupMode(_settings.StartupMode);
 
-        _hook = new LowLevelKeyboardHook { OnKeyDown = OnKeyDown, OnTap = OnTapKey };
+        _hook = new LowLevelKeyboardHook { OnKeyDown = OnKeyDown, OnKeyUp = OnKeyUp, OnTap = OnTapKey };
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
         _hook.Install();
 
@@ -193,6 +205,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
     /// </summary>
     private void OnForegroundChanged(nint hwnd)
     {
+        // 录音途中切走窗口（包括弹出自家设置、点任务栏）：说的字不知道该落哪，直接取消。
+        _voice.Cancel();
         if (hwnd == 0 || WindowInfo.IsOwnProcess(hwnd) || WindowInfo.IsShellWindow(hwnd))
         {
             // 档位的事不参与，但整窗放行的闸门要松开：在游戏里打开设置界面，
@@ -295,6 +309,25 @@ internal sealed class ImeApplicationContext : ApplicationContext
         SyncStatus();
     }
 
+    /// <summary>托盘菜单「语音输入」和设置里的「启用语音输入」是同一个开关；从托盘改完立刻生效并写回配置。</summary>
+    private void ToggleVoice()
+    {
+        _settings.VoiceEnabled = !_settings.VoiceEnabled;
+        try
+        {
+            _settings.Save();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                $"设置没能写入 {AppSettings.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
+                "Bob 五笔");
+        }
+
+        _voice.Configure(_settings, _voiceKey);
+        SyncStatus();
+    }
+
     private InputMode CurrentMode => !_controller.ChineseMode ? InputMode.English : ChineseMode;
 
     private static Bitmap Bullet(bool on)
@@ -392,10 +425,19 @@ internal sealed class ImeApplicationContext : ApplicationContext
             return false;
         }
 
+        // 语音触发键排在最前面：语音启用时这个键归语音用，不再落到输入法那边。
+        if (_controller.Enabled && _voice.OnKeyDown(key))
+        {
+            return true;
+        }
+
         var decision = _controller.OnKeyDown(key);
         Post(() => Apply(decision));
         return decision.Consume;
     }
+
+    // 抬起只给语音的「按住说话」用：吞不吞 keyup 由钩子按 keydown 有没有被吞自己决定。
+    private void OnKeyUp(KeyEvent key) => _voice.OnKeyUp(key);
 
     private void Apply(KeyDecision decision)
     {
@@ -461,10 +503,11 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _candidates.HideComposition();
         _symbols?.Hide();
+        _voice.Cancel();
         try
         {
             using var dialog = new SettingsForm(
-                _settings, _hasPinyin, WindowInfo.ExeName(_lastUserForeground), _controller.Peek);
+                _settings, _hasPinyin, WindowInfo.ExeName(_lastUserForeground), _controller.Peek, _voiceKey);
             _settingsForm = dialog;
             _hook.CaptureOwner = dialog.Handle;
             if (dialog.ShowDialog() != DialogResult.OK)
@@ -485,6 +528,23 @@ internal sealed class ImeApplicationContext : ApplicationContext
                     "Bob 五笔");
             }
 
+            var key = dialog.ApiKey;
+            if (key != _voiceKey)
+            {
+                _voiceKey = key;
+                try
+                {
+                    VoiceCredential.Save(key);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    MessageBox.Show(
+                        dialog,
+                        $"API Key 没能写入 {VoiceCredential.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
+                        "Bob 五笔");
+                }
+            }
+
             ApplySettings();
         }
         finally
@@ -503,6 +563,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _controller.PinyinWordOrders = _settings.PinyinWordOrders;
         _candidates.Placement = _settings.CandidatePlacement;
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
+        _voice.Configure(_settings, _voiceKey);
         // 规则表刚改完就得对得上：刚切回来的那个程序可能正是这轮加进表里或从表里删掉的那个。
         // 拿真正的前台窗口重算，别替已经切走的窗口扳闸门。
         OnForegroundChanged(Native.GetForegroundWindow());
@@ -524,6 +585,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         }
 
         _enabledItem.Checked = _controller.Enabled;
+        _voiceItem.Checked = _settings.VoiceEnabled;
 
         var trayText = !_controller.Enabled
             ? "Bob 五笔（已停用）"
@@ -541,6 +603,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         {
             _controller.Reset();
             _candidates.HideComposition();
+            _voice.Cancel();
         }
     }
 
@@ -550,6 +613,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         {
             _updateNotice.Dispose();
             _hook.Dispose();
+            _voice.Dispose();
             _focus.Dispose();
             _tray.Dispose();
             _menu.Dispose();

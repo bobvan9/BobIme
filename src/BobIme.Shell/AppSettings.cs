@@ -61,9 +61,24 @@ public static class PageKeySetInfo
     };
 }
 
+/// <summary>语音输入按一下触发键之后怎么走：按住说话松开结束，还是按一下开始、再按一下结束。</summary>
+public enum VoiceTriggerMode
+{
+    Hold,
+    Toggle,
+}
+
+/// <summary>语音识别结果什么时候上屏：说完一整句再送，还是边说边把已经定稿的句子送出去。</summary>
+public enum VoiceOutputMode
+{
+    Whole,
+    Live,
+}
+
 /// <summary>
-/// 一个可绑定的按键。两种形态：带修饰键的组合（<c>Ctrl+.</c>）和单敲一个修饰键
-/// （按住期间没碰过别的键才算，用来承接原来「左 Shift 单敲切中英」）。
+/// 一个可绑定的按键。三种形态：带修饰键的组合（<c>Ctrl+.</c>）、单敲一个修饰键
+/// （按住期间没碰过别的键才算，用来承接原来「左 Shift 单敲切中英」），
+/// 还有不带修饰键的单键（<c>K</c>、<c>F2</c>，语音输入的触发键常这么绑）。
 /// </summary>
 public readonly record struct KeyBinding
 {
@@ -166,13 +181,14 @@ public readonly record struct KeyBinding
         }
 
         var parts = value.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length < 2)
+        if (parts.Length == 0)
         {
             return false;
         }
 
         var vk = KeyFromToken(parts[^1]);
-        if (vk is null || IsModifierKey(vk.Value))
+        // 修饰键只认左右分开的那六个（能作单敲），通用的 Shift/Ctrl/Alt 键码和纯修饰键一样不收。
+        if (vk is null || IsModifierKey(vk.Value) || vk.Value is 0x10 or 0x11 or 0x12)
         {
             return false;
         }
@@ -356,6 +372,26 @@ public sealed class AppSettings
     /// <summary>启用/停用整个输入法，默认 Ctrl+Space。</summary>
     public KeyBinding EnabledToggle { get; set; } = KeyBinding.Combo(0x20, ctrl: true);
 
+    /// <summary>语音输入总开关，默认关着：开了还得自己填 API Key 才能用，不认识的人不会误触。</summary>
+    public bool VoiceEnabled { get; set; }
+
+    /// <summary>语音输入的触发键，默认左 Ctrl 单敲（按住左 Ctrl 说话）。</summary>
+    public KeyBinding VoiceTrigger { get; set; } = KeyBinding.TapOf(0xA2);
+
+    /// <summary>按住说话还是按一下切换，默认按住。</summary>
+    public VoiceTriggerMode VoiceTriggerMode { get; set; } = VoiceTriggerMode.Hold;
+
+    /// <summary>整句出字还是边说边出，默认整句。</summary>
+    public VoiceOutputMode VoiceOutputMode { get; set; } = VoiceOutputMode.Whole;
+
+    /// <summary>语义顺滑（豆包参数 <c>enable_ddc</c>）：去掉语气词、停顿词和重复词，默认关。</summary>
+    public bool VoiceSmooth { get; set; }
+
+    /// <summary>豆包语音的资源 ID，跟着控制台里开通的那档走。</summary>
+    public string VoiceResourceId { get; set; } = AppSettings.DefaultVoiceResourceId;
+
+    public const string DefaultVoiceResourceId = "volc.seedasr.sauc.duration";
+
     /// <summary>候选窗每页几条，1–9 的数字键按这个数选词。</summary>
     public int PageSize { get; set; } = 9;
 
@@ -403,6 +439,12 @@ public sealed class AppSettings
         EnglishToggle = EnglishToggle,
         PunctuationToggle = PunctuationToggle,
         EnabledToggle = EnabledToggle,
+        VoiceEnabled = VoiceEnabled,
+        VoiceTrigger = VoiceTrigger,
+        VoiceTriggerMode = VoiceTriggerMode,
+        VoiceOutputMode = VoiceOutputMode,
+        VoiceSmooth = VoiceSmooth,
+        VoiceResourceId = VoiceResourceId,
         PageSize = PageSize,
         PageKeys = PageKeys,
         CandidatePlacement = CandidatePlacement,
@@ -500,25 +542,43 @@ public sealed class AppSettings
             SymbolPanelPlacement = PanelPlacement.Center;
         }
 
+        if (!Enum.IsDefined(VoiceTriggerMode))
+        {
+            VoiceTriggerMode = VoiceTriggerMode.Hold;
+        }
+
+        if (!Enum.IsDefined(VoiceOutputMode))
+        {
+            VoiceOutputMode = VoiceOutputMode.Whole;
+        }
+
+        VoiceResourceId = string.IsNullOrWhiteSpace(VoiceResourceId)
+            ? DefaultVoiceResourceId
+            : VoiceResourceId.Trim();
+
         WindowRules = [.. WindowRule.Normalize(WindowRules)];
         WordOrders = [.. WordOrder.Normalize(WordOrders)];
         PinyinWordOrders = [.. WordOrder.Normalize(PinyinWordOrders)];
         return this;
     }
 
-    /// <summary>三处快捷键里有没有撞车，撞了返回那两名的中文名，给设置界面提示。</summary>
+    /// <summary>快捷键里有没有撞车，撞了返回那两名的中文名，给设置界面提示。语音输入开着才算占键。</summary>
     public (string First, string Second)? FindToggleConflict()
     {
-        var all = new (string Name, KeyBinding Binding)[]
+        var all = new List<(string Name, KeyBinding Binding)>
         {
             ("切换中英输入", EnglishToggle),
             ("切换中英标点", PunctuationToggle),
             ("启用/停用输入法", EnabledToggle),
         };
-
-        for (var i = 0; i < all.Length; i++)
+        if (VoiceEnabled)
         {
-            for (var j = i + 1; j < all.Length; j++)
+            all.Add(("语音输入", VoiceTrigger));
+        }
+
+        for (var i = 0; i < all.Count; i++)
+        {
+            for (var j = i + 1; j < all.Count; j++)
             {
                 if (!all[i].Binding.IsNone && all[i].Binding == all[j].Binding)
                 {
