@@ -206,7 +206,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private void OnForegroundChanged(nint hwnd)
     {
         // 录音途中切走窗口（包括弹出自家设置、点任务栏）：说的字不知道该落哪，直接取消。
-        _voice.Cancel();
+        _voice.Cancel("前台窗口变了");
         if (hwnd == 0 || WindowInfo.IsOwnProcess(hwnd) || WindowInfo.IsShellWindow(hwnd))
         {
             // 档位的事不参与，但整窗放行的闸门要松开：在游戏里打开设置界面，
@@ -514,7 +514,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _candidates.HideComposition();
         _symbols?.Hide();
-        _voice.Cancel();
+        _voice.Cancel("打开设置");
         try
         {
             using var dialog = new SettingsForm(
@@ -614,7 +614,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         {
             _controller.Reset();
             _candidates.HideComposition();
-            _voice.Cancel();
+            _voice.Cancel("停用输入法");
         }
     }
 

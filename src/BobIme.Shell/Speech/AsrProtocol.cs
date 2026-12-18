@@ -33,6 +33,7 @@ public static class AsrProtocol
     private const byte ErrorResponse = 0b1111;
 
     private const byte FlagPositiveSequence = 0b0001;
+    private const byte FlagLast = 0b0010;
     private const byte FlagLastSequence = 0b0011;
 
     private const byte SerializationJson = 0b0001;
@@ -117,10 +118,13 @@ public static class AsrProtocol
         }
 
         // 0b0001 / 0b0011 带 4 字节序号（最后一包写负数）；0b0000 / 0b0010 不带。
-        if ((flags & 0b0001) != 0)
+        if ((flags & FlagPositiveSequence) != 0)
         {
             ReadInt32(frame, ref offset);
         }
+
+        // 是不是最后一包看帧头 flags 的 0b0010 位：负载 JSON 里没有这个标志。
+        var isLast = (flags & FlagLast) != 0;
 
         var payloadSize = ReadLength(frame, ref offset);
         var payload = ExtractPayload(frame, offset, payloadSize);
@@ -129,7 +133,7 @@ public static class AsrProtocol
             payload = Gunzip(payload);
         }
 
-        return ParsePayload(payload);
+        return ParsePayload(payload, isLast);
     }
 
     private static byte[] BuildFrame(byte messageType, byte flags, byte serialization, byte compression, int sequence, byte[] payload)
@@ -145,7 +149,7 @@ public static class AsrProtocol
         return frame;
     }
 
-    private static AsrUpdate ParsePayload(byte[] payload)
+    private static AsrUpdate ParsePayload(byte[] payload, bool isLast)
     {
         try
         {
@@ -153,7 +157,7 @@ public static class AsrProtocol
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
-                return new AsrUpdate("", [], false);
+                return new AsrUpdate("", [], isLast);
             }
 
             var code = ReadInt(root, "code", 0);
@@ -163,11 +167,10 @@ public static class AsrProtocol
                 throw new AsrException(code, AsrErrors.Describe(code, detail));
             }
 
-            var isLast = ReadBool(root, "is_last_package");
+            // 负载 JSON 的根就是 {"audio_info":…, "result":…}，result 可能是对象或数组。
             var text = new StringBuilder();
             var utterances = new List<AsrUtterance>();
-            if (root.TryGetProperty("payload_msg", out var payloadMsg) && payloadMsg.ValueKind == JsonValueKind.Object
-                && payloadMsg.TryGetProperty("result", out var result))
+            if (root.TryGetProperty("result", out var result))
             {
                 if (result.ValueKind == JsonValueKind.Array)
                 {

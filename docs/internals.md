@@ -416,8 +416,10 @@
     请求体：`user.uid="bobime"`、`audio{format:"pcm",codec:"raw",rate:16000,bits:16,channel:1}`、
     `request{model_name:"bigmodel",enable_itn:true,enable_punc:true,enable_ddc:smooth,show_utterances:true}`；
     实时档再加 `enable_nonstream:true,result_type:"full"`。
-  - 响应解析：`code != 0` 或错误帧 → `AsrException(code, AsrErrors.Describe(code, detail))`；`is_last_package` 决定 `IsLast`；
-    `payload_msg.result` 可能是对象或数组，取 `text` 和 `utterances[{definite,text}]`。
+  - 响应解析：`code != 0` 或错误帧 → `AsrException(code, AsrErrors.Describe(code, detail))`；
+    负载 JSON 的根就是 `{"audio_info":…, "result":…}`（`result` 可能是对象或数组，取 `text` 和 `utterances[{definite,text}]`）；
+    是不是最后一包看帧头 flags 的 `0b0010` 位（`0010` / `0011`），负载 JSON 里没有这个标志。
+    官方 demo「输出示例」里的 `payload_msg` / `is_last_package` 是 Python `Response` 对象的字段（`to_dict()` 的输出），不是线上 JSON。
     `AsrErrors.Describe` 翻中文：45000001 参数、45000002 空音频、45000081 等包超时、45000151 格式、55000031 繁忙、550xxxxx 服务内部；
     `DescribeConnectStatus`：401/403 → API Key 不对或没开通、404、429、其他 HTTP 状态，0 → 连不上。
 - **连接** `Speech/DoubaoAsrSession.cs`：`ClientWebSocket`，`KeepAliveInterval = 20s`；开 `Options.CollectHttpResponseDetails` 才拿得到握手状态码，
@@ -428,7 +430,7 @@
     接收端按 `EndOfMessage` 攒一整帧再 `Parse`。`DisposeAsync` 发 Close 最多等 800 ms，然后 `_ws.Dispose()`。
 - **整句（Whole）**：`RunWholeAsync` 等 `StopSignal` 或 60 s 上限（到点先 `_hotkey.Abort()`，免得状态机还停在 Holding）。
   `Mic.Stop()` 后整段 PCM（`Recorded`，锁着拷）不足 3200 字节（100 ms）提示「说话时间太短，没有录到声音」。
-  `RecognizeWholeAsync` 连上后把 PCM 按 6400 字节（200 ms）切片发，最后一片 `last=true`，同时收响应直到 `is_last_package`；
+  `RecognizeWholeAsync` 连上后把 PCM 按 6400 字节（200 ms）切片发，最后一片 `last=true`，同时收响应直到帧头标了最后一包；
   整体 20 s 超时（`CancelAfter`）折成 `AsrException(0, "识别超时了…")`。发送放 `Task.Run` 里，接收断了就 `timeout.Cancel()` 并用 `Observe` 看住发送任务。
 - **边说边出（Live）**：`RunLiveAsync` 先用 10 s 上限的连接 CTS 连上；接收入站在后台 `Task.Run` 里循环 `ReceiveAsync`，
   解出的 `AsrUpdate` 写进无界 `Channel`，收尾（或出错时 `TryComplete(ex)`）结束；界面线程 `PumpLiveAsync` 用 `ReadAllAsync(Cts.Token).ConfigureAwait(true)` 消费。
@@ -451,16 +453,24 @@
   正文先按单行量：≤ 520 px 按实际宽度收窄，超了固定 520 px 再按 `WordBreak` 量高——量画同一宽度，换行位置才对得上。
 - **API Key** `Speech/VoiceCredential.cs`：`%APPDATA%\BobIme\voice-key.txt`（纯文本一行、UTF-8 无 BOM），空串就删文件。
   `settings.json` 里没有这个字段、`AppSettings` 没有这个属性，所以导出配置、恢复默认、安装包都带不走它。
-- **取消与边界**：切前台（`OnForegroundChanged` 首行）、打开设置、停用输入法、退出（`Dispose`）都调 `_voice.Cancel()`（`Abort` + `CancelSession`）。
+- **取消与边界**：切前台（`OnForegroundChanged` 首行）、打开设置、停用输入法、退出（`Dispose`）都调 `_voice.Cancel(reason)`（`Abort` + `CancelSession`，`reason` 只进日志）。
   `BeginSession` 发现没填 API Key 只弹浮层提示「还没填 API Key：托盘右键 → 设置… →「语音」页填写」。
   后台 Task 不裸奔，异常用 `Observe` 看住（`ContinueWith(OnlyOnFaulted|ExecuteSynchronously)` 里读 `t.Exception`）。
+- **日志** `Speech/VoiceLog.cs`：`%APPDATA%\BobIme\voice.log`（和 `settings.json` 同目录），一行一条带毫秒时间戳，超过 256 KB 时旧文件改名 `voice.old.log`；写失败静默，绝不记 API Key。
+  埋点都在界面线程或后台接收/发送任务上，抓音回调 `ReportLevel` 只累计 `Session` 的字节数/块数/电平（峰值、总和），停麦后在 `Finish` 里汇总写入：
+  - 开始（模式 / 触发方式 / 顺滑 / 资源 ID / API Key 字符数）、没填 Key、麦克风打不开、录音结束（字节、时长、块数、音量峰值与平均 dBFS，−50 dBFS 以下记为 `≤-50`）、取消及来源（前台窗口变了 / 打开设置 / 停用输入法 / 程序退出 / 语音开关已关闭 / 触发键取消）。
+  - 整句：已连上耗时与发送字节/包数、每帧响应的文本字数/分句数/最后一包/文本片段、没等到最后一包服务端就关连接、结果为空（界面提示「没有听清」）、完成耗时与字数、出错 `code` 与消息、20 s 超时。
+  - 实时：已连上耗时 / 连接超时、每帧响应摘要、服务端先收尾、发送完毕包数、发送卡住 / 最后一句没回 / 5 分钟上限各分支、出错、结束共上屏字数。
+  - 通用：`Commit` 记上屏字数与文本片段（`VoiceLog.Clip` 截 80 字、换行压成空格）；`DoubaoAsrSession.ReceiveAsync` 解析失败时记整帧长度和前 64 字节十六进制。
+- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写、日志追加/截断/轮转）；
+  麦克风、WebSocket 实连和浮层外观没有真机冒烟。
 - **托盘的「语音输入」勾选项**：和设置里的「启用语音输入」是同一个 `_settings.VoiceEnabled`，`ImeApplicationContext.ToggleVoice`
   翻转后写 `settings.json`（写失败弹框说明只在本次运行有效），再 `_voice.Configure(_settings, _voiceKey)` 接上新状态并 `SyncStatus()` 刷勾；
   勾开时若 `_voiceKey` 为空，弹一个 Yes/No 问「还没填 API Key，要现在打开设置去填吗？」，选是走 `ShowSettings()`；
   `SyncStatus` 里跟着 `_settings.VoiceEnabled` 同步勾选，圆点那套不受影响。触发键仍然只在输入法启用（`_controller.Enabled`）时接管按键。
 - **没填 Key 不让存**：`SettingsForm.Save` 在保存前查 `draft.VoiceEnabled && ApiKey.Length == 0`，是就弹警告、返回不关窗，
   并 `_tabs.SelectedTab = _voicePage`（`BeginPage` 返回 TabPage，语音页存进 `_voicePage`）再把焦点放到 `_voiceApiKey`。
-- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写）；
+- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写、日志追加/截断/轮转）；
   麦克风、WebSocket 实连和浮层外观没有真机冒烟。
 
 ## 退出这条路上谁在问

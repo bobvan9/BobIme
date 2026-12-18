@@ -54,6 +54,55 @@ public class VoiceTests
     public void Credential_FileLivesBesideTheSettingsButNotInIt() =>
         Assert.NotEqual(AppSettings.FilePath, VoiceCredential.FilePath);
 
+    // ---- 语音日志 ----
+
+    [Fact]
+    public void Log_AppendsTimestampedLines()
+    {
+        var path = TempLogFile();
+        try
+        {
+            VoiceLog.Append(path, "第一行", new DateTime(2026, 12, 18, 9, 5, 3, 7));
+            VoiceLog.Append(path, "第二行", new DateTime(2026, 12, 18, 9, 5, 4, 10));
+
+            Assert.Equal(
+                "2026-12-18 09:05:03.007 第一行" + Environment.NewLine + "2026-12-18 09:05:04.010 第二行" + Environment.NewLine,
+                File.ReadAllText(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Log_OverSize_RotatesOldFile()
+    {
+        var path = TempLogFile();
+        var old = Path.ChangeExtension(path, ".old.log");
+        try
+        {
+            File.WriteAllText(path, new string('x', (int)VoiceLog.MaxBytes + 1));
+            VoiceLog.Append(path, "新的", new DateTime(2026, 12, 18, 9, 5, 3));
+
+            Assert.True(File.Exists(old));
+            Assert.DoesNotContain("新的", File.ReadAllText(old));
+            Assert.Equal("2026-12-18 09:05:03.000 新的" + Environment.NewLine, File.ReadAllText(path));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(old);
+        }
+    }
+
+    [Fact]
+    public void Log_Clip_CollapsesNewlinesAndShortensLongText()
+    {
+        Assert.Equal("a b", VoiceLog.Clip("a\r\nb"));
+        Assert.Equal(new string('字', 80) + "…", VoiceLog.Clip(new string('字', 81)));
+    }
+
     // ---- 请求体 ----
 
     [Fact]
@@ -132,7 +181,7 @@ public class VoiceTests
     public void Parse_PlainResultObject_ReadsTextUtterancesAndLastFlag()
     {
         var frame = ServerFrame(
-            """{"code":0,"is_last_package":false,"payload_msg":{"result":{"text":"你好","utterances":[{"definite":true,"text":"你好。"},{"definite":false,"text":"世界"}]}}}""",
+            """{"audio_info":{"duration":1000},"result":{"text":"你好","utterances":[{"definite":true,"text":"你好。"},{"definite":false,"text":"世界"}]}}""",
             sequence: 1);
 
         var update = AsrProtocol.Parse(frame);
@@ -148,7 +197,7 @@ public class VoiceTests
     public void Parse_GzippedResultArrayLastPacket_ConcatenatesItems()
     {
         var frame = ServerFrame(
-            """{"code":0,"is_last_package":true,"payload_msg":{"result":[{"text":"第一句。","utterances":[{"definite":true,"text":"第一句。"}]},{"text":"第二句"}]}}""",
+            """{"audio_info":{"duration":1000},"result":[{"text":"第一句。","utterances":[{"definite":true,"text":"第一句。"}]},{"text":"第二句"}]}""",
             gzip: true,
             sequence: 3,
             last: true);
@@ -165,7 +214,7 @@ public class VoiceTests
     public void Parse_FrameWithoutSequence_StillReadsPayload()
     {
         var frame = ServerFrame(
-            """{"code":0,"is_last_package":true,"payload_msg":{"result":{"text":"好","utterances":[]}}}""",
+            """{"result":{"text":"好","utterances":[]}}""",
             sequence: null,
             last: true);
 
@@ -177,10 +226,22 @@ public class VoiceTests
     }
 
     [Fact]
+    public void Parse_IntermediateFrameWithoutResult_IsEmptyAndNotLast()
+    {
+        var frame = ServerFrame("""{"audio_info":{"duration":500}}""", sequence: 2);
+
+        var update = AsrProtocol.Parse(frame);
+
+        Assert.False(update.IsLast);
+        Assert.Equal("", update.Text);
+        Assert.Empty(update.Utterances);
+    }
+
+    [Fact]
     public void Parse_ItemWithBlankText_FallsBackToItsUtterances()
     {
         var frame = ServerFrame(
-            """{"code":0,"payload_msg":{"result":{"text":"","utterances":[{"definite":true,"text":"甲"},{"definite":true,"text":"乙"}]}}}""",
+            """{"result":{"text":"","utterances":[{"definite":true,"text":"甲"},{"definite":true,"text":"乙"}]}}""",
             sequence: 2);
 
         var update = AsrProtocol.Parse(frame);
@@ -629,6 +690,9 @@ public class VoiceTests
 
     private static string TempFile() =>
         Path.Combine(Path.GetTempPath(), $"bobime-voice-key-{Guid.NewGuid():N}.txt");
+
+    private static string TempLogFile() =>
+        Path.Combine(Path.GetTempPath(), $"bobime-voice-log-{Guid.NewGuid():N}.log");
 
     private static byte[] ServerFrame(string json, bool gzip = false, int? sequence = null, bool last = false)
     {

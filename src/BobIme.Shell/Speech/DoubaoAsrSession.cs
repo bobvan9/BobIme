@@ -75,7 +75,17 @@ internal sealed class DoubaoAsrSession : IAsyncDisposable
             }
         }
 
-        return AsrProtocol.Parse(message.GetBuffer().AsSpan(0, (int)message.Length));
+        var bytes = message.GetBuffer().AsSpan(0, (int)message.Length);
+        try
+        {
+            return AsrProtocol.Parse(bytes);
+        }
+        catch (AsrException ex)
+        {
+            var head = bytes[..Math.Min(bytes.Length, 64)];
+            VoiceLog.Write($"响应解析失败：{ex.Message}，整帧 {bytes.Length} 字节，前 {head.Length} 字节 {Convert.ToHexString(head)}");
+            throw;
+        }
     }
 
     public async ValueTask DisposeAsync()
