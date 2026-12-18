@@ -665,6 +665,62 @@ public class VoiceTests
         Assert.Equal(VoiceLevel.Compute(pcm), VoiceLevel.Compute(withOdd));
     }
 
+    // ---- 麦克风测试（设置页「测试麦克风」） ----
+
+    [Fact]
+    public void MicTest_NoBlocks_ReportsNoData()
+    {
+        using var test = new MicrophoneTest();
+        var result = test.Finish();
+        Assert.False(result.Heard);
+        Assert.Contains("没收到声音数据", result.Message);
+    }
+
+    [Fact]
+    public void MicTest_Silence_ReportsNoSound()
+    {
+        using var test = new MicrophoneTest();
+        test.Record(new byte[1600]);
+        var result = test.Finish();
+        Assert.False(result.Heard);
+        Assert.Contains("没有听到声音", result.Message);
+        Assert.Contains("≤-50", result.Message);
+        Assert.Contains("1600 字节", result.Detail);
+    }
+
+    [Fact]
+    public void MicTest_QuietTone_ReportsTooQuiet()
+    {
+        using var test = new MicrophoneTest();
+        test.Record(Sine(400, 800));
+        var result = test.Finish();
+        Assert.False(result.Heard);
+        Assert.Contains("声音很小", result.Message);
+        Assert.Contains("峰值", result.Message);
+    }
+
+    [Fact]
+    public void MicTest_NormalVoice_ReportsHeardWithPeak()
+    {
+        using var test = new MicrophoneTest();
+        test.Record(Sine(3000, 800));
+        test.Record(new byte[1600]);
+        Assert.Equal(0f, test.Level);
+        var result = test.Finish();
+        Assert.True(result.Heard);
+        Assert.Contains("听到了声音", result.Message);
+        Assert.Contains("麦克风正常", result.Message);
+        Assert.Contains("平均", result.Detail);
+    }
+
+    [Fact]
+    public void MicTest_FinishTwice_ReturnsSameResult()
+    {
+        using var test = new MicrophoneTest();
+        test.Record(Sine(3000, 800));
+        Assert.Same(test.Finish(), test.Finish());
+    }
+
     // ---- 工具 ----
 
     private static byte[] Sine(int amplitude, int samples)

@@ -301,10 +301,17 @@
   `SettingsForm.KeyBox` 只有语音触发键那个框传 `anyKey: true` 才收裸键，其余三个录入框还是要求带修饰键或单敲。
 - 两个功能绑到同一个键时 `FindToggleConflict()` 拦下保存：中英切换、标点切换、停用热键和启用中的语音触发键撞车，一个键就同时做两件事。
   语音没启用时它的触发键不参与查重。
-- 「语音」页的「语音输入」「豆包语音识别」两块：开关、触发键、触发方式（按住 / 按一下）、出字方式（整句 / 边说边出）、语义顺滑、API Key、资源 ID。
+- 「语音」页的「语音输入」「豆包语音识别」两块：开关、触发键、触发方式（按住 / 按一下）、出字方式（整句 / 边说边出）、语义顺滑、「麦克风」行的测试麦克风、API Key、资源 ID。
   API Key 框不归 `WriteControls` 管：构造末尾单独填一次，「恢复默认」「导入配置」都不动它；
   点「保存」后由 `Program` 比较新旧值，变了才写 `VoiceCredential.FilePath`（`%APPDATA%\BobIme\voice-key.txt`），
   写失败弹框说明本次改动只在当前运行里有效。这个字段不在 `AppSettings` 里，所以导出配置和安装包都带不走它。
+- 「测试麦克风」（`Speech/MicrophoneTest.cs`）：语音页「麦克风」行的按钮，点一下开麦录 `DurationMilliseconds`（3 秒），
+  期间按钮置灰、50 ms 的 `Timer` 拿 `MicrophoneTest.Level` 刷旁边的 `MicMeter` 电平条（0–1，空槽到满格，音量口径同 `VoiceLevel`），
+  到点自动 `Finish()`。`Record` 在抓音线程里锁着累计块数、字节数、峰值和平均电平；`Judge` 只看三样：
+  一块都没收到 → 没收到声音数据；峰值 ≤ 0（≤ −50 dBFS）→ 没有听到声音；峰值 < `QuietLevel`（0.25，即 −40 dBFS）→ 听到的声音很小；
+  其余 → 听到了声音，并报峰值 dBFS。结果文字有问题标红、正常标绿；不联网、不需要 API Key，也不看「启用语音输入」勾没勾。
+  打不开的 `MicrophoneException` 原样显示（文案同语音输入）。`Dispose` 里停 Timer 并把还在录的麦克风收掉，录音中关窗口不会漏线程。
+  日志：`麦克风测试：开始` / `麦克风测试：{结论}（录音 ms、块数、字节、音量峰值与平均 dBFS）` / `麦克风测试：打不开：{原因}`。
 - 翻页键四组可选（`PageKeySet`：`[ ]`、`- =`、`PgUp/PgDn`、`← →`），`Prev()` / `Next()` 给出 VK，
   控制器按键比对；符号面板位置（`PanelPlacement`）决定 `SymbolForm.ShowAt` 走 `Center` 还是 `Locate`；
   托盘双击开面板由 `TrayDoubleClickOpensSymbols` 把关，默认关。
@@ -462,7 +469,8 @@
   - 整句：已连上耗时与发送字节/包数、每帧响应的文本字数/分句数/最后一包/文本片段、没等到最后一包服务端就关连接、结果为空（界面提示「没有听清」）、完成耗时与字数、出错 `code` 与消息、20 s 超时。
   - 实时：已连上耗时 / 连接超时、每帧响应摘要、服务端先收尾、发送完毕包数、发送卡住 / 最后一句没回 / 5 分钟上限各分支、出错、结束共上屏字数。
   - 通用：`Commit` 记上屏字数与文本片段（`VoiceLog.Clip` 截 80 字、换行压成空格）；`DoubaoAsrSession.ReceiveAsync` 解析失败时记整帧长度和前 64 字节十六进制。
-- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写、日志追加/截断/轮转）；
+  - 设置页测试麦克风：`麦克风测试：开始`、结论与统计（录音毫秒、块数、字节、峰值与平均 dBFS）、打不开的原因。
+- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写、日志追加/截断/轮转、麦克风测试判定 `MicrophoneTest.Record`/`Finish`）；
   麦克风、WebSocket 实连和浮层外观没有真机冒烟。
 - **托盘的「语音输入」勾选项**：和设置里的「启用语音输入」是同一个 `_settings.VoiceEnabled`，`ImeApplicationContext.ToggleVoice`
   翻转后写 `settings.json`（写失败弹框说明只在本次运行有效），再 `_voice.Configure(_settings, _voiceKey)` 接上新状态并 `SyncStatus()` 刷勾；
@@ -470,8 +478,6 @@
   `SyncStatus` 里跟着 `_settings.VoiceEnabled` 同步勾选，圆点那套不受影响。触发键仍然只在输入法启用（`_controller.Enabled`）时接管按键。
 - **没填 Key 不让存**：`SettingsForm.Save` 在保存前查 `draft.VoiceEnabled && ApiKey.Length == 0`，是就弹警告、返回不关窗，
   并 `_tabs.SelectedTab = _voicePage`（`BeginPage` 返回 TabPage，语音页存进 `_voicePage`）再把焦点放到 `_voiceApiKey`。
-- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写、日志追加/截断/轮转）；
-  麦克风、WebSocket 实连和浮层外观没有真机冒烟。
 
 ## 退出这条路上谁在问
 

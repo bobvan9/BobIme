@@ -1,3 +1,4 @@
+using System.Drawing.Drawing2D;
 using BobIme.Core;
 using BobIme.Shell.Speech;
 
@@ -13,6 +14,8 @@ internal sealed class SettingsForm : Form
     private static readonly Color InkColor = Color.FromArgb(0x1F, 0x1F, 0x1F);
     private static readonly Color TitleColor = Color.FromArgb(0x0F, 0x6C, 0xBD);
     private static readonly Color HintColor = Color.FromArgb(0x6E, 0x76, 0x81);
+    private static readonly Color OkColor = Color.FromArgb(0x10, 0x7C, 0x10);
+    private static readonly Color ErrorColor = Color.FromArgb(0xB4, 0x23, 0x18);
 
     /// <summary>并排两块时，说明文字按一列那么宽折行。</summary>
     private const int BlockNoteWrap = 560;
@@ -94,6 +97,19 @@ internal sealed class SettingsForm : Form
         Margin = new Padding(0, 2, 0, 2),
     };
     private readonly TextBox _voiceResource = new() { Width = 360, Margin = new Padding(0, 2, 0, 2) };
+    private readonly Button _micButton = new() { Text = "测试麦克风", AutoSize = true };
+    private readonly MicMeter _micMeter = new();
+    private readonly Label _micResult = new()
+    {
+        Text = $"点「测试麦克风」，对着麦克风说句话，约 {MicrophoneTest.DurationMilliseconds / 1000} 秒出结果。",
+        AutoSize = true,
+        MaximumSize = new Size(BlockNoteWrap, 0),
+        ForeColor = HintColor,
+        Margin = new Padding(0, 2, 0, 6),
+    };
+    private readonly System.Windows.Forms.Timer _micTimer = new() { Interval = 50 };
+    private MicrophoneTest? _micTest;
+    private long _micDeadline;
     private readonly NumericUpDown _pageSize = new()
     {
         Minimum = 3,
@@ -290,6 +306,8 @@ internal sealed class SettingsForm : Form
             + $"程序名只认文件名，最多 {WindowRule.Max} 条；选中一行点「删除一行」，按 Del 也一样。"));
         Flush();
 
+        _micButton.Click += (_, _) => StartMicTest();
+        _micTimer.Tick += (_, _) => TickMicTest();
         _voicePage = BeginPage("语音");
         BeginBlock(BlockNoteWrap, "语音输入");
         AddRow("", _voiceEnabled);
@@ -297,6 +315,8 @@ internal sealed class SettingsForm : Form
         AddRow("触发方式", Flow(_voiceHold, _voiceToggle));
         AddRow("出字方式", Flow(_voiceWhole, _voiceLive));
         AddRow("语义顺滑", _voiceSmooth);
+        AddRow("麦克风", Flow(_micButton, _micMeter));
+        AddRow("", _micResult);
         AddRow("", Note(
             "触发键可以是任意单键或组合键，单按 Ctrl、Alt、Shift 记成「单敲」；启用后这个键归语音用，打字时不再输入它。"
             + "按住说话档下，单敲修饰键是按住它说话、松开结束，期间按了别的键照常组成组合键并取消这次录音；其余触发键是按下开始、松开结束。"
@@ -433,6 +453,80 @@ internal sealed class SettingsForm : Form
         _rules.RowsRemoved += (_, _) => SyncRuleDelete();
         SyncRuleDelete();
         return Flow(hint, fill, blank, _ruleDelete);
+    }
+
+    /// <summary>点「测试麦克风」：开麦录三秒，电平条跟着音量走，到点自动收尾并给出结论。</summary>
+    private void StartMicTest()
+    {
+        if (_micTest is not null)
+        {
+            return;
+        }
+
+        var test = new MicrophoneTest();
+        try
+        {
+            test.Start();
+        }
+        catch (MicrophoneException ex)
+        {
+            test.Dispose();
+            VoiceLog.Write($"麦克风测试：打不开：{ex.Message}");
+            _micMeter.Level = 0;
+            ShowMicResult(ex.Message, false);
+            return;
+        }
+
+        VoiceLog.Write("麦克风测试：开始");
+        _micTest = test;
+        _micDeadline = Environment.TickCount64 + MicrophoneTest.DurationMilliseconds;
+        _micButton.Enabled = false;
+        _micMeter.Level = 0;
+        ShowMicResult("正在听，请说句话…", null);
+        _micTimer.Start();
+    }
+
+    private void TickMicTest()
+    {
+        if (_micTest is null)
+        {
+            _micTimer.Stop();
+            return;
+        }
+
+        _micMeter.Level = _micTest.Level;
+        if (Environment.TickCount64 >= _micDeadline)
+        {
+            FinishMicTest();
+        }
+    }
+
+    private void FinishMicTest()
+    {
+        _micTimer.Stop();
+        var test = _micTest;
+        if (test is null)
+        {
+            return;
+        }
+
+        _micTest = null;
+        var result = test.Finish();
+        VoiceLog.Write($"麦克风测试：{result.Message}（{result.Detail}）");
+        _micMeter.Level = 0;
+        _micButton.Enabled = true;
+        ShowMicResult(result.Message, result.Heard);
+    }
+
+    private void ShowMicResult(string text, bool? heard)
+    {
+        _micResult.ForeColor = heard switch
+        {
+            true => OkColor,
+            false => ErrorColor,
+            _ => HintColor,
+        };
+        _micResult.Text = text;
     }
 
     private void SyncRuleDelete() => _ruleDelete.Enabled = _rules.CurrentRow is not null;
@@ -826,6 +920,9 @@ internal sealed class SettingsForm : Form
     {
         if (disposing)
         {
+            _micTimer.Stop();
+            _micTimer.Dispose();
+            _micTest?.Dispose();
             _bodyFont.Dispose();
             _boldFont.Dispose();
         }
@@ -978,6 +1075,75 @@ internal sealed class SettingsForm : Form
             {
                 Binding = KeyBinding.TapOf(_pending);
             }
+        }
+    }
+
+    /// <summary>测试麦克风的电平条：圆角灰槽，蓝色填充跟着音量伸缩，没声音时是空的。</summary>
+    private sealed class MicMeter : Control
+    {
+        private static readonly Color TrackColor = Color.FromArgb(0xE4, 0xE8, 0xEC);
+
+        private float _level;
+
+        public MicMeter()
+        {
+            DoubleBuffered = true;
+            TabStop = false;
+            Size = new Size(140, 12);
+            Margin = new Padding(10, 11, 0, 0);
+        }
+
+        /// <summary>设计器不参与序列化，这个属性只给代码用。</summary>
+        [System.ComponentModel.Browsable(false)]
+        [System.ComponentModel.DesignerSerializationVisibility(
+            System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public float Level
+        {
+            get => _level;
+            set
+            {
+                var next = Math.Clamp(value, 0f, 1f);
+                if (next == _level)
+                {
+                    return;
+                }
+
+                _level = next;
+                Invalidate();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var track = new SolidBrush(TrackColor))
+            using (var path = Pill(0, 0, Width - 1, Height - 1))
+            {
+                g.FillPath(track, path);
+            }
+
+            if (_level <= 0)
+            {
+                return;
+            }
+
+            using var fill = new SolidBrush(TitleColor);
+            using var fillPath = Pill(0, 0, Math.Max(Height - 1, (Width - 1) * _level), Height - 1);
+            g.FillPath(fill, fillPath);
+        }
+
+        // 两头半圆的胶囊，和语音浮层的竖条一个画法。
+        private static GraphicsPath Pill(float x, float y, float width, float height)
+        {
+            var r = Math.Min(width, height) / 2f;
+            var path = new GraphicsPath();
+            path.AddArc(x, y, r * 2, r * 2, 180, 90);
+            path.AddArc(x + width - r * 2, y, r * 2, r * 2, 270, 90);
+            path.AddArc(x + width - r * 2, y + height - r * 2, r * 2, r * 2, 0, 90);
+            path.AddArc(x, y + height - r * 2, r * 2, r * 2, 90, 90);
+            path.CloseFigure();
+            return path;
         }
     }
 }
