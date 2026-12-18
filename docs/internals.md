@@ -413,7 +413,10 @@
 - **采集** `Speech/MicrophoneCapture.cs`：winmm `waveIn*` P/Invoke，直接要 16 kHz / 16 bit / 单声道 PCM（豆包要求的格式），
   六个 50 ms 缓冲（1600 字节），后台线程 `Pump` 每 8 ms 扫 `WHDR_DONE`，交出去再 `WaveInAddBuffer`；
   停采 `WaveInStop` + `WaveInReset` 后把余下的 done 缓冲交完才 `_stopped.Set()`。`Data` 回调复用同一块 `_copy`，订阅方同步拷走。
-  错误码翻成中文：2/6 没有麦克风、3/4 被占用或系统不让用、32 不支持格式。
+  错误码翻成中文：2/6 没有麦克风、3/4 被占用或系统不让用、32 不支持格式。没有录音设备时**构造函数**里的 `waveInOpen` 就抛，
+  所以 `VoiceInputManager.BeginSession` 把 `new MicrophoneCapture` 和 `Start()` 放在同一个 `catch (MicrophoneException)` 兜底里
+  （2026-12-18 晚 1.1.18 在没麦克风的电脑上触发语音直接弹未处理的异常：采集器建在 try 外面）；
+  打不开只在浮层提示原因（如「电脑上没有找到麦克风」）并记日志，会话不建立。
 - **协议** `Speech/AsrProtocol.cs`（全 `public`，可单测）：
   - 帧头 4 字节：`0x11`（protocol 1 | header size 1×4）、`(type<<4)|flags`、`(serialization<<4)|compression`、0，整数全大端；
     客户端 JSON 和音频帧都 gzip（`compression=1`），服务端响应按压缩位判断解不解 gzip。

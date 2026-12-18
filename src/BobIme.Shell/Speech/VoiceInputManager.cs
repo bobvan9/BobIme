@@ -180,19 +180,16 @@ internal sealed class VoiceInputManager : IDisposable
             ResourceId = _resourceId,
         };
 
-        MicrophoneCapture mic;
+        Action<byte[], int> onData;
         if (live)
         {
             var audio = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
             session.Audio = audio;
             var writer = audio.Writer;
-            mic = new MicrophoneCapture
+            onData = (data, length) =>
             {
-                Data = (data, length) =>
-                {
-                    writer.TryWrite(data[..length]);
-                    ReportLevel(session, data, length);
-                },
+                writer.TryWrite(data[..length]);
+                ReportLevel(session, data, length);
             };
         }
         else
@@ -200,34 +197,34 @@ internal sealed class VoiceInputManager : IDisposable
             var recorded = new MemoryStream();
             session.Recorded = recorded;
             var gate = session.RecordedGate;
-            mic = new MicrophoneCapture
+            onData = (data, length) =>
             {
-                Data = (data, length) =>
+                lock (gate)
                 {
-                    lock (gate)
-                    {
-                        recorded.Write(data, 0, length);
-                    }
+                    recorded.Write(data, 0, length);
+                }
 
-                    ReportLevel(session, data, length);
-                },
+                ReportLevel(session, data, length);
             };
         }
 
-        session.Mic = mic;
         VoiceLog.Write($"开始：{(live ? "边说边出" : "整句")} / {(hold ? "按住说话" : "按一下开始")} / 顺滑{(_smooth ? "开" : "关")}，资源 {_resourceId}，API Key {_apiKey.Length} 字符");
+        MicrophoneCapture? mic = null;
         try
         {
+            // 没有麦克风时构造函数就抛（waveInOpen 找不到设备），采集器要在同一个兜底里建。
+            mic = new MicrophoneCapture { Data = onData };
             mic.Start();
         }
         catch (MicrophoneException ex)
         {
-            mic.Dispose();
+            mic?.Dispose();
             VoiceLog.Write($"麦克风打不开：{ex.Message}");
             _overlay.ShowNotice(ex.Message);
             return;
         }
 
+        session.Mic = mic;
         _session = session;
         _overlay.ShowListening(hold ? "松开结束，Esc 取消" : "再按一次结束，Esc 取消");
         if (live)
