@@ -155,7 +155,7 @@ internal sealed class VoiceInputManager : IDisposable
 
         if (_apiKey.Length == 0)
         {
-            _overlay.ShowNotice("还没填 API Key：托盘右键 → 设置… → 语音输入");
+            _overlay.ShowNotice("还没填 API Key：托盘右键 → 设置… →「语音」页填写");
             return;
         }
 
@@ -177,7 +177,14 @@ internal sealed class VoiceInputManager : IDisposable
             var audio = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
             session.Audio = audio;
             var writer = audio.Writer;
-            mic = new MicrophoneCapture { Data = (data, length) => writer.TryWrite(data[..length]) };
+            mic = new MicrophoneCapture
+            {
+                Data = (data, length) =>
+                {
+                    writer.TryWrite(data[..length]);
+                    ReportLevel(session, data, length);
+                },
+            };
         }
         else
         {
@@ -192,6 +199,8 @@ internal sealed class VoiceInputManager : IDisposable
                     {
                         recorded.Write(data, 0, length);
                     }
+
+                    ReportLevel(session, data, length);
                 },
             };
         }
@@ -218,6 +227,20 @@ internal sealed class VoiceInputManager : IDisposable
         {
             _ = RunWholeAsync(session);
         }
+    }
+
+    // 麦克风线程每 50 ms 交一块：顺手算个音量派回界面线程，浮层的竖条跟着声音高低走。
+    // 派回去时核对会话还是当前这一次，上一段录音迟到的音量别画到新会话上。
+    private void ReportLevel(Session s, byte[] data, int length)
+    {
+        var level = VoiceLevel.Compute(data.AsSpan(0, length));
+        _post(() =>
+        {
+            if (ReferenceEquals(_session, s))
+            {
+                _overlay.SetLevel(level);
+            }
+        });
     }
 
     private void RequestStop()

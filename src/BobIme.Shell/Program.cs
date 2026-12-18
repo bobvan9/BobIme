@@ -326,6 +326,17 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _voice.Configure(_settings, _voiceKey);
         SyncStatus();
+
+        if (_settings.VoiceEnabled && _voiceKey.Length == 0)
+        {
+            var go = MessageBox.Show(
+                "语音输入已打开，但还没填豆包语音识别的 API Key，现在还不能用。\n要现在打开设置去填吗？",
+                "Bob 五笔", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (go == DialogResult.Yes)
+            {
+                ShowSettings();
+            }
+        }
     }
 
     private InputMode CurrentMode => !_controller.ChineseMode ? InputMode.English : ChineseMode;

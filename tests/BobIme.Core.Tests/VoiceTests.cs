@@ -516,7 +516,52 @@ public class VoiceTests
         Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.Start), hotkey.OnKeyDown(Key(F2)));
     }
 
+    // ---- 音量（浮层竖条） ----
+
+    [Fact]
+    public void Level_SilenceAndEmptyAreZero()
+    {
+        Assert.Equal(0f, VoiceLevel.Compute(new byte[1600]));
+        Assert.Equal(0f, VoiceLevel.Compute([]));
+    }
+
+    [Fact]
+    public void Level_FullScaleToneClampsToOne() => Assert.Equal(1f, VoiceLevel.Compute(Sine(32767, 800)));
+
+    [Fact]
+    public void Level_GrowsWithLoudnessAndStaysInRange()
+    {
+        var quiet = VoiceLevel.Compute(Sine(400, 800));
+        var normal = VoiceLevel.Compute(Sine(3000, 800));
+        var loud = VoiceLevel.Compute(Sine(20000, 800));
+
+        Assert.InRange(quiet, 0.01f, normal - 0.01f);
+        Assert.InRange(normal, quiet + 0.01f, loud - 0.01f);
+        Assert.InRange(loud, 0.5f, 1f);
+    }
+
+    [Fact]
+    public void Level_IgnoresATrailingOddByte()
+    {
+        var pcm = Sine(3000, 800);
+        var withOdd = new byte[pcm.Length + 1];
+        pcm.CopyTo(withOdd, 0);
+        Assert.Equal(VoiceLevel.Compute(pcm), VoiceLevel.Compute(withOdd));
+    }
+
     // ---- 工具 ----
+
+    private static byte[] Sine(int amplitude, int samples)
+    {
+        var pcm = new byte[samples * 2];
+        for (var i = 0; i < samples; i++)
+        {
+            var value = (short)(amplitude * Math.Sin(2 * Math.PI * 440 * i / 16000));
+            BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(i * 2), value);
+        }
+
+        return pcm;
+    }
 
     private static VoiceHotkey NewHotkey() => new()
     {

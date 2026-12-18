@@ -25,6 +25,7 @@ internal sealed class SettingsForm : Form
     private readonly bool _hasPinyin;
     private readonly TabControl _tabs = new();
     private readonly List<TableLayoutPanel> _pageGrids = [];
+    private TabPage? _voicePage;
 
     /// <summary>当前那一页的表格；<see cref="BeginPage"/> 换页时整个换掉。</summary>
     private TableLayoutPanel _outer = PageGrid();
@@ -289,7 +290,7 @@ internal sealed class SettingsForm : Form
             + $"程序名只认文件名，最多 {WindowRule.Max} 条；选中一行点「删除一行」，按 Del 也一样。"));
         Flush();
 
-        BeginPage("语音");
+        _voicePage = BeginPage("语音");
         BeginBlock(BlockNoteWrap, "语音输入");
         AddRow("", _voiceEnabled);
         AddRow("触发键", KeyPanel(_voiceKey));
@@ -554,7 +555,7 @@ internal sealed class SettingsForm : Form
     }
 
     /// <summary>开一个分页：之后的 <see cref="BeginBlock"/> / <see cref="Flush"/> 都排进这一页。</summary>
-    private void BeginPage(string title)
+    private TabPage BeginPage(string title)
     {
         var page = new TabPage(title)
         {
@@ -567,6 +568,7 @@ internal sealed class SettingsForm : Form
         _tabs.TabPages.Add(page);
         _pageGrids.Add(_outer);
         _pending.Clear();
+        return page;
     }
 
     /// <summary>把攒下的块并排摆到外层一行；只攒了一块就让它跨两列。</summary>
@@ -775,6 +777,20 @@ internal sealed class SettingsForm : Form
             return;
         }
 
+        if (draft.VoiceEnabled && ApiKey.Length == 0)
+        {
+            MessageBox.Show(
+                "「启用语音输入」已经勾上，但还没填豆包语音识别的 API Key。请先填上，再点保存。",
+                Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (_voicePage is not null)
+            {
+                _tabs.SelectedTab = _voicePage;
+            }
+
+            _voiceApiKey.Focus();
+            return;
+        }
+
         Settings = draft;
         DialogResult = DialogResult.OK;
     }
@@ -830,9 +846,17 @@ internal sealed class SettingsForm : Form
     /// </summary>
     private sealed class KeyBox : TextBox
     {
+        private const int WmKeyDown = 0x0100;
+        private const int WmKeyUp = 0x0101;
+        private const int WmSysKeyDown = 0x0104;
+        private const int WmSysKeyUp = 0x0105;
+
         private readonly bool _anyKey;
+        private readonly HashSet<uint> _heldModifiers = [];
         private KeyBinding _binding = KeyBinding.None;
         private uint _pending;
+        private bool _chord;
+        private uint _messageModifier;
 
         public KeyBox(bool anyKey = false)
         {
@@ -842,8 +866,16 @@ internal sealed class SettingsForm : Form
             Width = 170;
             BackColor = Color.White;
             PreviewKeyDown += (_, e) => e.IsInputKey = true;
-            Enter += (_, _) => Text = "请按键…（Esc 取消）";
-            Leave += (_, _) => RefreshText();
+            Enter += (_, _) =>
+            {
+                ResetCapture();
+                Text = "请按键…（Esc 取消）";
+            };
+            Leave += (_, _) =>
+            {
+                ResetCapture();
+                RefreshText();
+            };
             KeyDown += OnBoxKeyDown;
             KeyUp += OnBoxKeyUp;
         }
@@ -858,9 +890,27 @@ internal sealed class SettingsForm : Form
             set
             {
                 _binding = value;
-                _pending = 0;
+                ResetCapture();
                 RefreshText();
             }
+        }
+
+        // WinForms 的按键事件对修饰键只报通用的 VK_SHIFT/VK_CONTROL/VK_MENU（0x10/0x11/0x12），
+        // 分不出左右，所以趁原始消息还在手边先解出具体是哪一个（0xA0–0xA5）交给下面的事件处理。
+        protected override void WndProc(ref Message m)
+        {
+            _messageModifier = m.Msg is WmKeyDown or WmKeyUp or WmSysKeyDown or WmSysKeyUp
+                ? KeyBinding.ModifierVkOf((uint)m.WParam, m.LParam)
+                : 0;
+            base.WndProc(ref m);
+            _messageModifier = 0;
+        }
+
+        private void ResetCapture()
+        {
+            _pending = 0;
+            _chord = false;
+            _heldModifiers.Clear();
         }
 
         private void RefreshText() => Text = _binding.Display;
@@ -870,18 +920,30 @@ internal sealed class SettingsForm : Form
             e.SuppressKeyPress = true;
             if (e.KeyCode == Keys.Escape)
             {
+                ResetCapture();
                 RefreshText();
                 return;
             }
 
-            var vk = (uint)e.KeyCode;
-            if (KeyBinding.IsModifierKey(vk))
+            if (_messageModifier != 0)
             {
-                _pending = vk;
+                // 按着修饰键连发不算新的一下；还没抬又按下另一个修饰键，这是在起组合键，单敲作废。
+                _heldModifiers.Add(_messageModifier);
+                if (_pending == 0 && !_chord)
+                {
+                    _pending = _messageModifier;
+                }
+                else if (_pending != _messageModifier && _pending != 0)
+                {
+                    _chord = true;
+                    _pending = 0;
+                }
+
                 return;
             }
 
             _pending = 0;
+            _chord = false;
             if (KeyBinding.FromKeyData(e.KeyData) is { } combo)
             {
                 Binding = combo;
@@ -891,7 +953,7 @@ internal sealed class SettingsForm : Form
             if (_anyKey)
             {
                 // 语音触发键不限于组合键：F2、K 这类单键也能当触发键。
-                Binding = KeyBinding.Combo(vk);
+                Binding = KeyBinding.Combo((uint)e.KeyCode);
                 return;
             }
 
@@ -900,7 +962,19 @@ internal sealed class SettingsForm : Form
 
         private void OnBoxKeyUp(object? sender, KeyEventArgs e)
         {
-            if (_pending != 0 && (uint)e.KeyCode == _pending)
+            var modifier = _messageModifier;
+            if (modifier == 0)
+            {
+                return;
+            }
+
+            _heldModifiers.Remove(modifier);
+            if (_heldModifiers.Count == 0)
+            {
+                _chord = false;
+            }
+
+            if (_pending != 0 && modifier == _pending)
             {
                 Binding = KeyBinding.TapOf(_pending);
             }

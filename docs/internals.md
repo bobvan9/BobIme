@@ -278,6 +278,11 @@
   组合键、单敲、以及语音触发键才用的裸单键（`k`、`f1`）三种形态；`TryParse` 单段 token 就当裸键，
   `IsModifierKey` 仍拦住「只写一个修饰键」的 token。单敲只认左右 Ctrl/Alt/Shift 这六个 VK，跟钩子里那套判定共用
   `KeyBinding.IsModifierKey` / `KeyBinding.FromKeyData`，录入框和实际按键行为不会各记一套规则。
+  WinForms 的 `KeyDown`/`KeyUp` 碰上修饰键只报通用的 VK_SHIFT/VK_CONTROL/VK_MENU（0x10/0x11/0x12），分不出左右
+  ——之前直接拿它拼组合，单按 Alt 会记成「Alt + Alt」。现在 `KeyBox.WndProc` 先看原始消息：
+  `KeyBinding.ModifierVkOf(vk, lParam)` 按扫描码 0x36 认右 Shift、按扩展位（lParam bit 24）认右 Ctrl / 右 Alt，
+  解出 0xA0–0xA5 再走单敲判定（「右 Alt 单敲」→ `tap:ralt`）；`FromKeyData` / `TryParse` 都不收通用的 0x10/0x11/0x12。
+  录入框里还没抬起又按了第二个修饰键就作废单敲，连发不算新的一下，和钩子 `TrackTap` 的口径一致。
   `SettingsForm.KeyBox` 只有语音触发键那个框传 `anyKey: true` 才收裸键，其余三个录入框还是要求带修饰键或单敲。
 - 两个功能绑到同一个键时 `FindToggleConflict()` 拦下保存：中英切换、标点切换、停用热键和启用中的语音触发键撞车，一个键就同时做两件事。
   语音没启用时它的触发键不参与查重。
@@ -344,7 +349,7 @@
   之后的 `SendInput` 全落进自己窗口里，字就没了。这两条都在基类里，别在子类各写一遍。
 - 符号面板因此只用鼠标：分组标签换类、格子直接上屏、× 关闭，标题栏可以拖着走。
   它不接收键盘，键盘仍旧归正在打的那个程序，输入法钩子照常工作。
-- 语音浮层（`VoiceOverlayForm`）也是同一个基类：不进任务栏、不抢焦点，贴在当前屏幕工作区底部正中，只画不点。
+- 语音浮层（`VoiceOverlayForm`）也是同一个基类：不进任务栏、不抢焦点，摆在当前屏幕工作区中线略偏下，只画不点。
 
 ## 语音输入
 
@@ -408,17 +413,26 @@
   超时取消接收、已定稿的照样上屏；`FinishLive` 把 `Draft`（或没有 utterances 时的 `Fallback`）一起送掉。出错时 `FlushBeforeError` 只送已定稿的。
 - **上屏** `Commit` / `FlushCommit`：修饰键（VK 0x10/0x11/0x12/0x5B/0x5C，`GetAsyncKeyState`）还物理按着就用 30 ms 的 WinForms `Timer` 等，
   最多 80 次（约 2.4 s）后硬送；否则 `TextInserter.SendText(text)`。按住说话松开后送字不会跟还没抬起的 Ctrl 拼成快捷键。
-- **浮层** `Speech/VoiceOverlayForm.cs`：`Screen.FromHandle(GetForegroundWindow()).WorkingArea` 底部正中、离底 56 px，`SetWindowPos(HWND_TOPMOST, SWP_NOSIZE|SWP_NOACTIVATE)`。
-  `ShowListening`（红点「正在听…」+ 提示）、`ShowWorking`（蓝点「正在识别…」）、`ShowNotice`（红字原因，4.5 s 自动收）、`SetText`（只换正文）。
+- **浮层** `Speech/VoiceOverlayForm.cs`：`Screen.FromHandle(GetForegroundWindow()).WorkingArea` 水平居中，纵向锚在工作区 0.64 高度处（`VerticalAnchor`）；
+  窗口以「状态行 + 竖条」这一块的高度 `_headHeight` 居中，正文往下长不挪竖条；`SetWindowPos(HWND_TOPMOST, SWP_NOSIZE|SWP_NOACTIVATE)`。
+  `ShowListening`（红点「正在听…」+ 提示 + 红色竖条）、`ShowWorking`（蓝点「正在识别…」+ 蓝色竖条慢波）、`ShowNotice`（红字原因，无竖条，4.5 s 自动收）、
+  `SetText`（只换正文）、`SetLevel`（录音音量 0–1，只记目标值）。
+  竖条 `BarCount = 15`、宽 7 间距 6、最高 52 px（两头圆的胶囊），33 ms 的 `Timer`（`AdvanceWave`）按权重（中间 1、两端约 0.4）算每根高度：
+  录音时 `_level` 快升慢降，再叠每根错相的起伏和静音时的轻微呼吸（`_listening`）；识别时换成 `sin(_phase*0.35 - i*0.55)` 走过的慢波；`Invalidate(_waveRect)` 局部重绘。
+  音量 `Speech/VoiceLevel.cs`：16 bit 单声道 PCM 一窗 RMS 折 dB，−50 dB → 0、−10 dB → 1；`MicrophoneCapture.Data` 回调里（整句、实时两路）算完 `_post` 回界面线程，
+  核对 `ReferenceEquals(_session, s)` 还是当前这次会话才调 `SetLevel`（上一段录音迟到的音量不画到新会话上）。
   正文先按单行量：≤ 520 px 按实际宽度收窄，超了固定 520 px 再按 `WordBreak` 量高——量画同一宽度，换行位置才对得上。
 - **API Key** `Speech/VoiceCredential.cs`：`%APPDATA%\BobIme\voice-key.txt`（纯文本一行、UTF-8 无 BOM），空串就删文件。
   `settings.json` 里没有这个字段、`AppSettings` 没有这个属性，所以导出配置、恢复默认、安装包都带不走它。
 - **取消与边界**：切前台（`OnForegroundChanged` 首行）、打开设置、停用输入法、退出（`Dispose`）都调 `_voice.Cancel()`（`Abort` + `CancelSession`）。
-  `BeginSession` 发现没填 API Key 只弹「还没填 API Key：托盘右键 → 设置… → 语音输入」。
+  `BeginSession` 发现没填 API Key 只弹浮层提示「还没填 API Key：托盘右键 → 设置… →「语音」页填写」。
   后台 Task 不裸奔，异常用 `Observe` 看住（`ContinueWith(OnlyOnFaulted|ExecuteSynchronously)` 里读 `t.Exception`）。
 - **托盘的「语音输入」勾选项**：和设置里的「启用语音输入」是同一个 `_settings.VoiceEnabled`，`ImeApplicationContext.ToggleVoice`
   翻转后写 `settings.json`（写失败弹框说明只在本次运行有效），再 `_voice.Configure(_settings, _voiceKey)` 接上新状态并 `SyncStatus()` 刷勾；
+  勾开时若 `_voiceKey` 为空，弹一个 Yes/No 问「还没填 API Key，要现在打开设置去填吗？」，选是走 `ShowSettings()`；
   `SyncStatus` 里跟着 `_settings.VoiceEnabled` 同步勾选，圆点那套不受影响。触发键仍然只在输入法启用（`_controller.Enabled`）时接管按键。
+- **没填 Key 不让存**：`SettingsForm.Save` 在保存前查 `draft.VoiceEnabled && ApiKey.Length == 0`，是就弹警告、返回不关窗，
+  并 `_tabs.SelectedTab = _voicePage`（`BeginPage` 返回 TabPage，语音页存进 `_voicePage`）再把焦点放到 `_voiceApiKey`。
 - 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写）；
   麦克风、WebSocket 实连和浮层外观没有真机冒烟。
 

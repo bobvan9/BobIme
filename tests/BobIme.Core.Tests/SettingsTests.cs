@@ -47,6 +47,20 @@ public class SettingsTests
     }
 
     [Fact]
+    public void TapBinding_RightAltRoundTrips()
+    {
+        var binding = KeyBinding.TapOf(0xA5);
+
+        Assert.Equal("tap:ralt", binding.Token);
+        Assert.Equal("右 Alt 单敲", binding.Display);
+        Assert.Equal(binding, Parse("tap:ralt"));
+
+        // 旧版录入框把单按 Alt 记成「Alt + Alt」：通用的 VK_MENU 不收，读回来当作没绑定。
+        Assert.False(KeyBinding.TryParse("alt+alt", out var legacy));
+        Assert.True(legacy.IsNone);
+    }
+
+    [Fact]
     public void None_IsStoredAsEmptyText()
     {
         Assert.Equal("", KeyBinding.None.Token);
@@ -626,6 +640,9 @@ public class SettingsTests
     [InlineData(Keys.B)]
     [InlineData(Keys.LShiftKey)]
     [InlineData(Keys.RMenu)]
+    [InlineData(Keys.Menu | Keys.Alt)]
+    [InlineData(Keys.ShiftKey | Keys.Shift)]
+    [InlineData(Keys.ControlKey | Keys.Control)]
     public void CaptureBoxKeyData_WithoutAUsableShapeIsRejected(Keys keyData) =>
         Assert.Null(KeyBinding.FromKeyData(keyData));
 
@@ -636,6 +653,19 @@ public class SettingsTests
     [InlineData(0x20, false)]
     public void OnlyLeftRightModifierVksCanServeAsATapKey(uint vk, bool expected) =>
         Assert.Equal(expected, KeyBinding.IsModifierKey(vk));
+
+    // lParam 按 Win32 键盘消息的老规矩排：bits 16–23 扫描码，bit 24 扩展位（右 Ctrl / 右 Alt）。
+    [Theory]
+    [InlineData(0x10u, 0x002A0001L, 0xA0u)] // 左 Shift：扫描码 0x2A，无扩展位
+    [InlineData(0x10u, 0x00360001L, 0xA1u)] // 右 Shift：扫描码 0x36，无扩展位
+    [InlineData(0x11u, 0x001D0001L, 0xA2u)] // 左 Ctrl
+    [InlineData(0x11u, 0x011D0001L, 0xA3u)] // 右 Ctrl：带扩展位
+    [InlineData(0x12u, 0x00380001L, 0xA4u)] // 左 Alt
+    [InlineData(0x12u, 0x01380001L, 0xA5u)] // 右 Alt：带扩展位
+    [InlineData(0xA5u, 0x00000001L, 0xA5u)] // 本来就是左右分开的 VK 原样返回
+    [InlineData(0x41u, 0x011E0001L, 0u)]    // 普通键不是修饰键
+    public void GenericModifierMessage_ResolvesToLeftOrRightVk(uint vk, long lParam, uint expected) =>
+        Assert.Equal(expected, KeyBinding.ModifierVkOf(vk, (nint)lParam));
 
     [Theory]
     [InlineData(CandidatePlacement.Caret, "跟随输入光标")]

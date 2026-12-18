@@ -117,7 +117,8 @@ public readonly record struct KeyBinding
     public static KeyBinding? FromKeyData(Keys keyData)
     {
         var vk = (uint)(keyData & Keys.KeyCode);
-        if (IsModifierKey(vk))
+        // 通用的 VK_SHIFT/VK_CONTROL/VK_MENU 跟左右分开的修饰键一样不收，它们只能作单敲。
+        if (IsModifierKey(vk) || vk is 0x10 or 0x11 or 0x12)
         {
             return null;
         }
@@ -126,6 +127,29 @@ public readonly record struct KeyBinding
         var alt = keyData.HasFlag(Keys.Alt);
         var shift = keyData.HasFlag(Keys.Shift);
         return ctrl || alt || shift ? Combo(vk, ctrl, alt, shift) : null;
+    }
+
+    /// <summary>
+    /// WinForms 的 KeyDown/KeyUp 碰修饰键只报通用的 VK_SHIFT/VK_CONTROL/VK_MENU（0x10/0x11/0x12），
+    /// 分不出左右；左右藏在原始消息里：右 Shift 是扫描码 0x36（不带扩展位），
+    /// 右 Ctrl、右 Alt 带扩展位（lParam bit 24）。不是修饰键返回 0，本来就是 0xA0–0xA5 的原样返回。
+    /// </summary>
+    public static uint ModifierVkOf(uint vk, nint lParam)
+    {
+        if (IsModifierKey(vk))
+        {
+            return vk;
+        }
+
+        var scan = ((ulong)lParam >> 16) & 0xFF;
+        var extended = ((ulong)lParam & (1UL << 24)) != 0;
+        return vk switch
+        {
+            0x10 => scan == 0x36 ? 0xA1u : 0xA0u,
+            0x11 => extended ? 0xA3u : 0xA2u,
+            0x12 => extended ? 0xA5u : 0xA4u,
+            _ => 0u,
+        };
     }
 
     /// <summary>组合键形态才在这里判；单敲形态由钩子在抬起时判，压根没有 <see cref="KeyEvent"/>。</summary>
