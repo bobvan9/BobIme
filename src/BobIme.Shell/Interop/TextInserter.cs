@@ -31,7 +31,7 @@ internal static class TextInserter
         return Native.SendInput((uint)inputs.Count, [.. inputs], Native.INPUT.Size);
     }
 
-    private static Native.INPUT Key(char unit, bool down) => new()
+    internal static Native.INPUT Key(char unit, bool down) => new()
     {
         type = 1,
         U = new Native.INPUTUNION
@@ -40,6 +40,7 @@ internal static class TextInserter
             {
                 wScan = unit,
                 dwFlags = Native.KEYEVENTF_UNICODE | (down ? 0 : Native.KEYEVENTF_KEYUP),
+                dwExtraInfo = Native.SelfInjectedTag,
             },
         },
     };

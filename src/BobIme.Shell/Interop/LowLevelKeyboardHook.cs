@@ -70,7 +70,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         _handle = 0;
     }
 
-    private nint Proc(int nCode, nint wParam, nint lParam)
+    internal nint Proc(int nCode, nint wParam, nint lParam)
     {
         if (nCode < 0)
         {
@@ -82,8 +82,10 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         var isDown = message is Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN;
         var isUp = message is Native.WM_KEYUP or Native.WM_SYSKEYUP;
 
-        // 注入事件照常送给目标程序，否则我们自己上屏的字符会被这道闸门吃掉。
-        if ((raw.flags & Native.LLKHF_INJECTED) == 0 && !Capturing())
+        // 自己上屏的 SendInput 事件带 SelfInjectedTag，照常送给目标程序，否则送出的字会被这道闸门吃回去。
+        // 只认标记、不认 LLKHF_INJECTED：远程控制软件（RustDesk 等）转发的按键全带注入位，
+        // 见注入位就跳的话远程时整个输入法都是哑的。
+        if (raw.dwExtraInfo != Native.SelfInjectedTag && !Capturing())
         {
             TrackTap(raw.vkCode, isDown, isUp);
 

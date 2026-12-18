@@ -108,6 +108,21 @@
   按了 Shift 而菜单还亮着旧档的情况。
 - 没找到拼音码表时，拼音输入和混合输入两项置灰不可选，启动时直接停在五笔输入档。
 
+## 钩子与注入事件
+
+`LowLevelKeyboardHook.Proc` 跑在装钩子的 UI 线程上，只做翻译和吞键记账，上屏/刷窗用 `Post` 丢回消息循环。
+
+- **只跳过自家注入事件**：上屏走 `TextInserter.SendText`（`SendInput` 的 Unicode 事件），
+  每个事件的 `dwExtraInfo` 打着 `Native.SelfInjectedTag`（`0x424F4249`，ASCII `BOBI`）。
+  钩子回调里 `raw.dwExtraInfo == SelfInjectedTag` 的事件原样放行、不过 `OnKeyDown` / `OnKeyUp`，
+  否则自己送出的字会被钩子当按键再吃一遍。
+- **不能见 `LLKHF_INJECTED` 就跳**：RustDesk 这类远程控制软件转发的键盘、辅助工具注入的按键全带注入位。
+  2026-12-18 晚 1.1.15 / 1.1.16「装完打不出中文」查了半天，真相就是钩子按注入位把这些键全跳了——
+  人坐在机器前用硬件键盘正常，远程时就哑（`--cm` 进程在会话 1 里转发键盘）。现在只认 `dwExtraInfo` 标记，
+  别家注入的照常走输入法；`HookInjectionTests` 和 `TextInserter.Key` 的标记有单测守着。
+- 挂钩子的进程自己用 SendInput 上屏前，记得别给 `dwExtraInfo` 填别的值——不带 `SelfInjectedTag` 的
+  Unicode 事件会被自己的钩子当按键处理（`KEYEVENTF_UNICODE` 的 `vkCode` 是 0，走「其他按键」分支）。
+
 ## 按程序定档
 
 设置里一张规则表 `WindowRules`，一行一个程序，三列：程序名、档位（英文档 / 中文档）、整窗放行。
@@ -327,9 +342,8 @@
   折叠成光标时给的是 `left/top/width/height` 四元组，取最后一块的左下角，和系统光标同一档物理坐标。
   矩形要落在前台窗口矩形里才算数，否则当脏值丢掉——宁可退回鼠标位，也别把候选窗甩出屏幕。
 - **UIA 那一步不跑在 UI 线程上（`CaretProbe`）**：跨进程 COM 调用碰上目标程序忙能卡上几秒，
-  而低级键盘钩子的回调也在这条 UI 线程上——2026-12-18 晚 1.1.15 出过一次装完打不出中文：
-  重启实例即好、别的都查不出毛病，方向就是钩子被系统静默摘掉（回调超过 `LowLevelHooksTimeout`，
-  注册表没设该值时 Win10 1709+ 默认 1 秒，更老的系统更短）。所以 `CaretLocator` 的 `UiaProbe`
+  而低级键盘钩子的回调也在这条 UI 线程上，回调超过 `LowLevelHooksTimeout` 系统会静默摘掉钩子
+  （注册表没设该值时 Win10 1709+ 默认 1 秒，更老的系统更短），所以 `CaretLocator` 的 `UiaProbe`
   （包着 `UiaCaret.TryCaret` 的静态 `CaretProbe`）用一条专用 MTA 后台线程问 UIA
   （`Uia` 缓存的 `CUIAutomation` 实例只在它上面创建、只被它用），UI 线程最多等 `UiaWaitMs`（80 ms）：
   等到了直接用；等不到先用鼠标位兜底，查询晚点回来再从后台线程回调 `onLateCaret`
@@ -589,9 +603,12 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
   紧接着由注入上屏中文」之后没有重算字体回退。Word 和 Qoder 走各自的文本渲染，不受影响。
   别再往码表、代理对、`SendInput` 通路上找，那边查过都是对的。
 - 提权窗口里收不到键：低级钩子被 UIPI 挡住，管理员权限运行的程序得另想办法。
-- **低级钩子会被系统静默摘掉**：回调超过 `LowLevelHooksTimeout` 就摘，应用收不到通知，
-  托盘还亮着中文却只能打英文。2026-12-18 晚遇上过一次，重启实例即好，根因没坐实；
-  最可疑的跨进程 UIA 光标查询已挪出 UI 线程并加 80 ms 超时（见「候选窗定位」）。
+- **远程控制时打不出中文（已修，1.1.17）**：2026-12-18 晚 1.1.15 / 1.1.16 两次「装完打不出中文」，
+  一开始误判成低级钩子被系统静默摘掉；后来拿探针实测才看清：RustDesk 转发的键盘事件全带
+  `LLKHF_INJECTED`，而钩子当时见注入位就一律跳过。现在只跳过带 `SelfInjectedTag` 的自家注入事件，
+  见「钩子与注入事件」。
+- 低级钩子被系统静默摘掉的风险仍在（回调超 `LowLevelHooksTimeout` 就摘，应用收不到通知，
+  托盘还亮着中文却只能打英文）：跨进程 UIA 光标查询已挪出 UI 线程并加 80 ms 超时（见「候选窗定位」），
   UI 线程上新加的同步跨进程调用同样得守住这个预算，否则还会复发。
 - **默认输入语言得是「英语(美国)」**，装完先改（README「安装」第 2 步）。两条原因：编码字符按物理键位取
   （`(char)('a' + key.Vk - VirtualKey.A)`，`src/BobIme.Shell/ImeController.cs:172`），换成非 QWERTY 布局码就乱了；
@@ -599,7 +616,8 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
 
 ## 验证的手法和边界
 
-- 低级钩子会跳过注入按键（`LLKHF_INJECTED`），所以端到端打字没法自己测——能测的是几何和纯逻辑。
+- 低级钩子只跳过带 `SelfInjectedTag` 的自家注入事件，别家 `SendInput`（不带标记）照常走进输入法——
+  端到端可以用 SendInput 自己驱动钩子（会把键真的送进当前前台窗口，别在用户打字时跑）；纯逻辑照样收进单测。
   逻辑一律收进 `public` 的纯函数走单测；窗体要看长相就用一次性反射工程：`%TEMP%` 下建个 console 项目，
   `Assembly.LoadFrom` 载入 Debug 的 DLL，`form.DrawToBitmap` 存图。别用截屏，窗口被别的东西压着就拍到别人了，
   `DrawToBitmap` 也不用抢前台。从没 `Show()` 过的窗体 `DrawToBitmap` 只画得出边框，客户区一片空白——

@@ -21,6 +21,10 @@ internal static class Native
     public const uint LLKHF_ALTDOWN = 0x20;
     public const uint LLKHF_UP = 0x80;
 
+    // 自家 SendInput 上屏事件打在 dwExtraInfo 上的标记（ASCII "BOBI"）。
+    // 钩子只跳过带这个标记的注入事件；别家注入的键盘 (RustDesk 之类远程控制转发的按键) 照常当按键处理。
+    public static readonly nint SelfInjectedTag = 0x424F4249;
+
     public const uint VK_SHIFT = 0x10;
     public const uint VK_LSHIFT = 0xA0;
     public const uint VK_CONTROL = 0x11;
