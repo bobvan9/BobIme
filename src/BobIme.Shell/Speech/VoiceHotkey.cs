@@ -107,6 +107,8 @@ public sealed class VoiceHotkey
     {
         lock (_gate)
         {
+            // 按一下开始档里刚按下触发键、还没抬起就被打断时，那半下不算数，抬起别当成按了一下。
+            _armed = false;
             if (_state == State.Idle)
             {
                 return;
@@ -114,7 +116,6 @@ public sealed class VoiceHotkey
 
             _ignoreUntilUp = _triggerVk;
             _state = State.Idle;
-            _armed = false;
             _triggerVk = 0;
         }
     }

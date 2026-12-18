@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using BobIme.Core;
 using BobIme.Shell.Speech;
+using BobIme.Shell.Translate;
 
 namespace BobIme.Shell;
 
@@ -29,6 +30,7 @@ internal sealed class SettingsForm : Form
     private readonly TabControl _tabs = new();
     private readonly List<TableLayoutPanel> _pageGrids = [];
     private TabPage? _voicePage;
+    private TabPage? _translatePage;
 
     /// <summary>当前那一页的表格；<see cref="BeginPage"/> 换页时整个换掉。</summary>
     private TableLayoutPanel _outer = PageGrid();
@@ -97,6 +99,17 @@ internal sealed class SettingsForm : Form
         Margin = new Padding(0, 2, 0, 2),
     };
     private readonly TextBox _voiceResource = new() { Width = 360, Margin = new Padding(0, 2, 0, 2) };
+    private readonly CheckBox _translateEnabled = new() { Text = "启用翻译", AutoSize = true };
+    private readonly KeyBox _translateShotKey = new();
+    private readonly KeyBox _translateWindowKey = new();
+    private readonly ComboBox _translateTarget = Picker();
+    private readonly TextBox _translateApiKey = new()
+    {
+        UseSystemPasswordChar = true,
+        Width = 360,
+        PlaceholderText = "粘贴豆包翻译控制台的 API Key",
+        Margin = new Padding(0, 2, 0, 2),
+    };
     private readonly Button _micButton = new() { Text = "测试麦克风", AutoSize = true };
     private readonly MicMeter _micMeter = new();
     private readonly Label _micResult = new()
@@ -213,7 +226,8 @@ internal sealed class SettingsForm : Form
     /// <param name="lastForegroundExe">打开设置之前那个在前台程序的文件名，给「填成一条规则」按钮用；读不到就是 null。</param>
     /// <param name="candidateLookup">按编码和来源查当前候选，给「五笔词序」「拼音词序」两块各列自己那一侧的次序。</param>
     /// <param name="apiKey">本机存的豆包语音 API Key；它只跟着这台机器走，恢复默认、导入配置都不动它。</param>
-    public SettingsForm(AppSettings settings, bool hasPinyin, string? lastForegroundExe, Func<string, CandidateSource, IReadOnlyList<Candidate>> candidateLookup, string apiKey)
+    /// <param name="translateApiKey">本机存的豆包翻译 API Key，待遇同上。</param>
+    public SettingsForm(AppSettings settings, bool hasPinyin, string? lastForegroundExe, Func<string, CandidateSource, IReadOnlyList<Candidate>> candidateLookup, string apiKey, string translateApiKey)
     {
         _hasPinyin = hasPinyin;
         _candidateLookup = candidateLookup;
@@ -231,7 +245,7 @@ internal sealed class SettingsForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
-        // 设置项多了，一页铺不下，分成五页：常规、候选、词序、按程序定档、语音。
+        // 设置项多了，一页铺不下，分成六页：常规、候选、词序、按程序定档、语音、翻译（末尾再加只读的说明、关于两页）。
         // 每页里还是原来那套排法：BeginBlock/Flush 把两块并排成一行，只攒一块就跨两列。
         BeginPage("常规");
         BeginBlock(BlockNoteWrap, "启动档位");
@@ -332,6 +346,35 @@ internal sealed class SettingsForm : Form
             $"资源 ID 默认 {AppSettings.DefaultVoiceResourceId}（豆包流式语音识别 2.0 小时版）；开了并发版就填 volc.seedasr.sauc.concurrent。"));
         Flush();
 
+        _translatePage = BeginPage("翻译");
+        BeginBlock(BlockNoteWrap, "翻译");
+        AddRow("", _translateEnabled);
+        AddRow("截图翻译", KeyPanel(_translateShotKey));
+        AddRow("翻译窗口", KeyPanel(_translateWindowKey));
+        AddRow("翻译语言", _translateTarget);
+        AddRow("", Note(
+            "截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，自动认出里面的文字并翻译，弹出原文和译文。"
+            + "翻译窗口：按下快捷键弹出小窗，输入或粘贴文字，译成所选语言。"
+            + "两个快捷键都要带 Ctrl / Alt / Shift，启用后归翻译用，打字时不再输入它们；跟别的快捷键撞了保存时会提示。"
+            + "翻译语言选「自动」时，中文译成英文、其他语言译成中文。"));
+
+        BeginBlock(BlockNoteWrap, "豆包翻译");
+        AddRow("API Key", _translateApiKey);
+        AddRow("", Note(
+            "翻译由豆包（火山引擎）机器翻译大模型在云端完成：要翻译的文字会发给豆包翻译服务并返回译文。"
+            + "截图翻译的识图在本机用 Windows 自带的 OCR 完成，图片本身不上传，只发识别出的文字。"
+            + $"API Key 由每个人用自己的火山引擎账号申请（需开通 volc.speech.mt 权限），只保存在本机 {TranslateCredential.FilePath}，不写进配置、不随导出配置带走。"));
+        Flush();
+
+        // 说明和关于不再是独立窗口，收进设置最后两页：只读富文本铺满整页，不进 _pageGrids，窗口大小仍由前六页定。
+        var usageView = InfoPages.NewBox(_bodyFont);
+        _tabs.TabPages.Add(InfoTab("说明", usageView));
+        InfoPages.Fill(usageView, InfoPages.Usage(), _bodyFont, _boldFont);
+
+        var aboutView = InfoPages.NewBox(_bodyFont);
+        _tabs.TabPages.Add(InfoTab("关于", aboutView));
+        InfoPages.Fill(aboutView, InfoPages.About(), _bodyFont, _boldFont, OnAboutLink);
+
         var buttons = new FlowLayoutPanel
         {
             AutoSize = true,
@@ -366,8 +409,10 @@ internal sealed class SettingsForm : Form
 
         FillPageKeys();
         FillPlacements();
+        FillTranslateTargets();
         WriteControls(Settings);
         _voiceApiKey.Text = apiKey;
+        _translateApiKey.Text = translateApiKey;
 
         // 每页按内容量一次，宽高都取最大的那页：所有页同一个尺寸，切页时窗口不跳、按钮不动。
         var pageW = 0;
@@ -405,6 +450,9 @@ internal sealed class SettingsForm : Form
 
     /// <summary>界面上填的豆包语音 API Key；点保存才算数，单独存文件，不进配置。</summary>
     public string ApiKey => _voiceApiKey.Text.Trim();
+
+    /// <summary>界面上填的豆包翻译 API Key；点保存才算数，单独存文件，不进配置。</summary>
+    public string TranslateApiKey => _translateApiKey.Text.Trim();
 
     private static RadioButton Mode(string label, InputMode mode) =>
         new() { Text = label, AutoSize = true, Tag = mode };
@@ -665,6 +713,32 @@ internal sealed class SettingsForm : Form
         return page;
     }
 
+    /// <summary>只读页（说明、关于）：整页一个富文本框，跟着页签大小走，不算进设置页的尺寸测量。</summary>
+    private static TabPage InfoTab(string title, RichTextBox view)
+    {
+        var page = new TabPage(title)
+        {
+            BackColor = PanelColor,
+            UseVisualStyleBackColor = false,
+            Padding = new Padding(12, 10, 12, 8),
+        };
+        page.Controls.Add(view);
+        return page;
+    }
+
+    /// <summary>「关于」页里的两条链接：版本号后面那条查更新，另一条开项目主页。</summary>
+    private void OnAboutLink(string label)
+    {
+        if (label == UpdateFlow.CheckLabel)
+        {
+            _ = UpdateFlow.RunAsync(this, label);
+        }
+        else
+        {
+            UpdateFlow.OpenInBrowser(this, InfoPages.HomeUrl, InfoPages.HomeLabel);
+        }
+    }
+
     /// <summary>把攒下的块并排摆到外层一行；只攒了一块就让它跨两列。</summary>
     private void Flush()
     {
@@ -739,6 +813,29 @@ internal sealed class SettingsForm : Form
         _placement.Items.Add(new Option("贴着光标", PanelPlacement.Caret));
     }
 
+    private void FillTranslateTargets()
+    {
+        _translateTarget.Items.Add(new LangOption("自动（中文→英文，其他→中文）", TranslateProtocol.AutoTarget));
+        foreach (var language in TranslateProtocol.Languages)
+        {
+            _translateTarget.Items.Add(new LangOption(language.Name, language.Code));
+        }
+    }
+
+    private void SelectTarget(string target)
+    {
+        var normalized = TranslateProtocol.NormalizeTarget(target);
+        _translateTarget.SelectedIndex = 0;
+        for (var i = 0; i < _translateTarget.Items.Count; i++)
+        {
+            if (((LangOption)_translateTarget.Items[i]!).Value == normalized)
+            {
+                _translateTarget.SelectedIndex = i;
+                return;
+            }
+        }
+    }
+
     /// <summary>把一份配置铺到控件上，恢复默认走的就是它。</summary>
     private void WriteControls(AppSettings settings)
     {
@@ -768,6 +865,10 @@ internal sealed class SettingsForm : Form
         _voiceLive.Checked = settings.VoiceOutputMode == VoiceOutputMode.Live;
         _voiceSmooth.Checked = settings.VoiceSmooth;
         _voiceResource.Text = settings.VoiceResourceId;
+        _translateEnabled.Checked = settings.TranslateEnabled;
+        _translateShotKey.Binding = settings.TranslateScreenshotKey;
+        _translateWindowKey.Binding = settings.TranslateWindowKey;
+        SelectTarget(settings.TranslateTarget);
         _pageSize.Value = settings.PageSize;
         Select(_pageKeys, settings.PageKeys);
         Select(_candidatePlacement, settings.CandidatePlacement);
@@ -885,6 +986,20 @@ internal sealed class SettingsForm : Form
             return;
         }
 
+        if (draft.TranslateEnabled && TranslateApiKey.Length == 0)
+        {
+            MessageBox.Show(
+                "「启用翻译」已经勾上，但还没填豆包翻译的 API Key。请先填上，再点保存。",
+                Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (_translatePage is not null)
+            {
+                _tabs.SelectedTab = _translatePage;
+            }
+
+            _translateApiKey.Focus();
+            return;
+        }
+
         Settings = draft;
         DialogResult = DialogResult.OK;
     }
@@ -905,6 +1020,10 @@ internal sealed class SettingsForm : Form
         draft.VoiceOutputMode = _voiceWhole.Checked ? VoiceOutputMode.Whole : VoiceOutputMode.Live;
         draft.VoiceSmooth = _voiceSmooth.Checked;
         draft.VoiceResourceId = _voiceResource.Text.Trim();
+        draft.TranslateEnabled = _translateEnabled.Checked;
+        draft.TranslateScreenshotKey = _translateShotKey.Binding;
+        draft.TranslateWindowKey = _translateWindowKey.Binding;
+        draft.TranslateTarget = (_translateTarget.SelectedItem as LangOption)?.Value ?? TranslateProtocol.AutoTarget;
         draft.PageSize = (int)_pageSize.Value;
         draft.PageKeys = (PageKeySet)((Option)_pageKeys.SelectedItem!).Value;
         draft.CandidatePlacement = (CandidatePlacement)((Option)_candidatePlacement.SelectedItem!).Value;
@@ -932,6 +1051,12 @@ internal sealed class SettingsForm : Form
 
     /// <summary>下拉框的一项：显示用 <see cref="Text"/>，取值用 <see cref="Value"/>。</summary>
     private sealed record Option(string Text, Enum Value)
+    {
+        public override string ToString() => Text;
+    }
+
+    /// <summary>翻译语言下拉框的一项：显示名字，取值是语言代码（或 auto）。</summary>
+    private sealed record LangOption(string Text, string Value)
     {
         public override string ToString() => Text;
     }

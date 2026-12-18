@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using BobIme.Core;
+using BobIme.Shell.Translate;
 
 namespace BobIme.Shell;
 
@@ -416,6 +417,18 @@ public sealed class AppSettings
 
     public const string DefaultVoiceResourceId = "volc.seedasr.sauc.duration";
 
+    /// <summary>翻译总开关，默认关着：和语音一样，开了还得自己填豆包翻译的 API Key 才能用。</summary>
+    public bool TranslateEnabled { get; set; }
+
+    /// <summary>截图翻译的快捷键，默认 Ctrl+Alt+A。</summary>
+    public KeyBinding TranslateScreenshotKey { get; set; } = KeyBinding.Combo(0x41, ctrl: true, alt: true);
+
+    /// <summary>翻译窗口的快捷键，默认 Ctrl+Alt+T。</summary>
+    public KeyBinding TranslateWindowKey { get; set; } = KeyBinding.Combo(0x54, ctrl: true, alt: true);
+
+    /// <summary>译成什么语言：<c>auto</c>（中文译成英文、其他译成中文）或语言代码，见 <see cref="TranslateProtocol"/>。</summary>
+    public string TranslateTarget { get; set; } = TranslateProtocol.AutoTarget;
+
     /// <summary>候选窗每页几条，1–9 的数字键按这个数选词。</summary>
     public int PageSize { get; set; } = 9;
 
@@ -469,6 +482,10 @@ public sealed class AppSettings
         VoiceOutputMode = VoiceOutputMode,
         VoiceSmooth = VoiceSmooth,
         VoiceResourceId = VoiceResourceId,
+        TranslateEnabled = TranslateEnabled,
+        TranslateScreenshotKey = TranslateScreenshotKey,
+        TranslateWindowKey = TranslateWindowKey,
+        TranslateTarget = TranslateTarget,
         PageSize = PageSize,
         PageKeys = PageKeys,
         CandidatePlacement = CandidatePlacement,
@@ -528,7 +545,7 @@ public sealed class AppSettings
 
         // 随便一份 json 都能反序列化成「全是默认值的那一份」，先认一个只有我们才写的属性名。
         // 手改的精简文件只会留几项，所以任意一项对上就算这份配置。
-        string[] markers = ["startupMode", "chinesePunctuation", "englishToggle", "windowRules", "wordOrders"];
+        string[] markers = ["startupMode", "chinesePunctuation", "englishToggle", "windowRules", "wordOrders", "translateEnabled"];
         if (!markers.Any(marker => text.Contains(marker, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
@@ -580,13 +597,15 @@ public sealed class AppSettings
             ? DefaultVoiceResourceId
             : VoiceResourceId.Trim();
 
+        TranslateTarget = TranslateProtocol.NormalizeTarget(TranslateTarget);
+
         WindowRules = [.. WindowRule.Normalize(WindowRules)];
         WordOrders = [.. WordOrder.Normalize(WordOrders)];
         PinyinWordOrders = [.. WordOrder.Normalize(PinyinWordOrders)];
         return this;
     }
 
-    /// <summary>快捷键里有没有撞车，撞了返回那两名的中文名，给设置界面提示。语音输入开着才算占键。</summary>
+    /// <summary>快捷键里有没有撞车，撞了返回那两名的中文名，给设置界面提示。语音输入、翻译开着才算占键。</summary>
     public (string First, string Second)? FindToggleConflict()
     {
         var all = new List<(string Name, KeyBinding Binding)>
@@ -598,6 +617,12 @@ public sealed class AppSettings
         if (VoiceEnabled)
         {
             all.Add(("语音输入", VoiceTrigger));
+        }
+
+        if (TranslateEnabled)
+        {
+            all.Add(("截图翻译", TranslateScreenshotKey));
+            all.Add(("翻译窗口", TranslateWindowKey));
         }
 
         for (var i = 0; i < all.Count; i++)

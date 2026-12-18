@@ -580,6 +580,24 @@ public class VoiceTests
     }
 
     [Fact]
+    public void Abort_HalfPressedToggleTrigger_DoesNotStartWhenTheKeyLifts()
+    {
+        var hotkey = NewHotkey();
+        hotkey.Mode = VoiceTriggerMode.Toggle;
+
+        // 按一下开始档：按下还没抬起就被外部打断（比如托盘菜单弹出来），抬起不能当成点了一下开始录音。
+        Assert.Equal(default, hotkey.OnKeyDown(Key(LCtrl)));
+        hotkey.Abort();
+        Assert.Equal(default, hotkey.OnKeyUp(Key(LCtrl)));
+        Assert.False(hotkey.IsRecording);
+
+        // 之后正常按下抬起才算数。
+        Assert.Equal(default, hotkey.OnKeyDown(Key(LCtrl)));
+        Assert.Equal(new VoiceHotkeyResult(false, VoiceHotkeyAction.Start), hotkey.OnKeyUp(Key(LCtrl)));
+        Assert.True(hotkey.IsRecording);
+    }
+
+    [Fact]
     public void Reset_ForgetsEvenTheKeyThatWasStillDown()
     {
         var hotkey = NewHotkey();

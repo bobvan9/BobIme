@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace BobIme.Shell.Speech;
 
 /// <summary>
@@ -10,17 +8,14 @@ namespace BobIme.Shell.Speech;
 internal static class VoiceLog
 {
     internal const long MaxBytes = 256 * 1024;
-    private static readonly Encoding FileEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-    private static readonly object Gate = new();
 
-    public static string FilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BobIme", "voice.log");
+    public static string FilePath => CredentialFile.PathOf("voice.log");
 
     public static void Write(string message)
     {
         try
         {
-            Append(FilePath, message, DateTime.Now);
+            FileLog.Append(FilePath, MaxBytes, message, DateTime.Now);
         }
         catch (Exception)
         {
@@ -28,30 +23,7 @@ internal static class VoiceLog
         }
     }
 
-    /// <summary>识别文本只留一小段进日志，长句别把一行撑爆。</summary>
-    public static string Clip(string text, int max = 80)
-    {
-        text = text.ReplaceLineEndings(" ");
-        return text.Length <= max ? text : text[..max] + "…";
-    }
+    public static string Clip(string text, int max = 80) => FileLog.Clip(text, max);
 
-    internal static void Append(string path, string message, DateTime timestamp)
-    {
-        lock (Gate)
-        {
-            var directory = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            var info = new FileInfo(path);
-            if (info.Exists && info.Length > MaxBytes)
-            {
-                File.Move(path, Path.ChangeExtension(path, ".old.log"), overwrite: true);
-            }
-
-            File.AppendAllText(path, $"{timestamp:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}", FileEncoding);
-        }
-    }
+    internal static void Append(string path, string message, DateTime timestamp) => FileLog.Append(path, MaxBytes, message, timestamp);
 }

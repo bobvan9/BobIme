@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Text;
 
 namespace BobIme.Shell.Interop;
@@ -42,6 +43,37 @@ internal static class WindowInfo
 
     /// <summary>前台窗口是不是任务栏、桌面这类 shell 窗口。</summary>
     public static bool IsShellWindow(nint hwnd) => ShellWindows.IsShell(ClassName(hwnd));
+
+    /// <summary>
+    /// 前台窗口其实看不见：最小化、被 DWM 藏起来（cloaked），或者整个停在屏幕外
+    /// （WPF 辅助窗常见的 2x2、坐标 -32000）。系统仍可能把它点成前台窗口，
+    /// 这时键发进去没人接，光标也无从谈起——不能当打字对象。
+    /// </summary>
+    public static bool IsUnseen(nint hwnd)
+    {
+        if (hwnd == 0)
+        {
+            return true;
+        }
+
+        var visible = Native.IsWindowVisible(hwnd);
+        var iconic = Native.IsIconic(hwnd);
+        var cloaked = Native.DwmGetWindowAttribute(hwnd, Native.DWMWA_CLOAKED, out var value, sizeof(int)) == 0
+            && value != 0;
+        var bounds = Native.GetWindowRect(hwnd, out var rect)
+            ? Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom)
+            : Rectangle.Empty;
+        var virtualScreen = new Rectangle(
+            Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN),
+            Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN),
+            Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN),
+            Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
+        return Unseen(visible, iconic, cloaked, bounds, virtualScreen);
+    }
+
+    /// <summary>判据单独摆出来，单测直接喂矩形，不用真去开窗口。</summary>
+    internal static bool Unseen(bool visible, bool iconic, bool cloaked, Rectangle bounds, Rectangle screen) =>
+        !visible || iconic || cloaked || bounds.Width <= 0 || bounds.Height <= 0 || !bounds.IntersectsWith(screen);
 
     /// <summary>窗口类名，例如 <c>Shell_TrayWnd</c>；读不到就是 <c>null</c>。</summary>
     public static string? ClassName(nint hwnd)

@@ -1,12 +1,12 @@
 # Bob 五笔 实现笔记
 
 [README](../README.md) 讲怎么用，这份讲怎么实现：每个功能的判定落在哪个类型、为什么这么定、踩过什么坑。
-改功能时记得同步托盘「说明」里的文案（`TrayDialogs.Usage`），那边写给用户看，容易和代码脱节。
+改功能时记得同步设置「说明」页里的文案（`InfoPages.Usage`），那边写给用户看，容易和代码脱节。
 
 ## 目录
 
 - `src/BobIme.Core` 码表加载、前缀查询、组码状态机、词序规则（`WordOrder`）。不碰窗口也不碰键盘，可以单测。
-- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是「关于」里那条链接的动作、`UpdateNotice` 是启动后的自动检查与气泡提示）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、浮层，见「语音输入」）、托盘常驻（右键菜单：符号输入、启用输入法、语音输入、标点档二选一、输入档四选一、设置、说明、关于、退出）。
+- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是设置「关于」页里那条链接的动作、`UpdateNotice` 是启动后的自动检查与气泡提示）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、浮层，见「语音输入」）、翻译（`Translate/`：豆包机器翻译客户端、Windows 自带 OCR、截图框选层、翻译窗口与结果窗，见「翻译」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、语音输入、截图翻译、翻译…、标点档二选一、输入档四选一、设置…、退出）。
 - `tests/BobIme.Core.Tests` 单测。它同时引用 Core 和 Shell，两边都不走接口，所以被单测摸到的逻辑一律得是 `public`。
 - `tools/BobIme.Probe` 命令行敲码工具，调编码、看候选顺序用。
 - `tools/BobIme.Icons` 从源图生成 `assets\*.ico`，带水印裁剪和徽章包围盒测量。
@@ -122,6 +122,12 @@
   别家注入的照常走输入法；`HookInjectionTests` 和 `TextInserter.Key` 的标记有单测守着。
 - 挂钩子的进程自己用 SendInput 上屏前，记得别给 `dwExtraInfo` 填别的值——不带 `SelfInjectedTag` 的
   Unicode 事件会被自己的钩子当按键处理（`KEYEVENTF_UNICODE` 的 `vkCode` 是 0，走「其他按键」分支）。
+- **临时放行窗口**：`LowLevelKeyboardHook.AddPassThrough(hwnd)` 把截图框选层和翻译结果窗挂进 `_passThrough` 名单，
+  `Capturing()` 在前台是 `CaptureOwner` 或名单里的窗口时为真——这些窗口在前台时按键全归窗口自己，不进输入法，
+  也不会在里面被翻译快捷键再点一遍。翻译窗口**不**放行：里面还要用输入法打字，快捷键靠 `Program.OnKeyDown` 先问 `_translate` 再给 `_controller` 照常生效。
+  放行不等于什么都不记：修饰键账本（`_downModifiers`）在 `Capturing()` 之前照记，已吞过的键抬起仍旧吞掉，
+  `OnKeyUp` 回调也照发——不然 Ctrl/Alt 在放行窗口里松开后账本里一直留着「还按着」，回到普通窗口打字全被当成组合键；
+  语音的 `_ignoreUntilUp`、翻译的 `_heldVk` 同样靠这次 keyup 清掉。
 
 ## 按程序定档
 
@@ -158,7 +164,7 @@
   这里踩过一次坑：原来用「`_held` 是不是空」当闸门，WoW（英文档）↔ 微信（中文档）来回切时，
   进微信把 `_held` 记成了英文档，第二次进 WoW 就被这道闸门挡掉、再也不顶英文；
   记事本不在表里、走的是「离开表」那条会把 `_held` 清空，所以只有两张规则之间才复现。
-- 自家窗口（设置界面、说明、关于、消息框、候选窗）一律跳过：它们是弹出来给人打字的，
+- 自家窗口（设置界面、消息框、候选窗）一律跳过：它们是弹出来给人打字的，
   跟着规则表走会把用户正在填的内容搅掉。
 - 任务栏、托盘溢出、开始菜单、桌面这类 shell 窗口也跳过（`ShellWindows.IsShell` 比类名）。
   点托盘就会让它们成为前台，当成「离开表」的话，菜单还没打开档位就先还回去了；
@@ -168,6 +174,13 @@
   `ApplicationManager_DesktopShellWindow` 这几个过场窗口，而且**会夹在真窗口事件后面再报一次**；
   落在后面那一次要是当成「离开表」，刚顶上去的档位当场就被还回去，所以三个都必须在名单里。
   2026-11-21 就是靠另一个进程自己挂 `SetWinEventHook` 采了 75 秒前台事件才看清这个先后的。
+- **看不见的前台窗口**（`WindowInfo.IsUnseen`：`IsWindowVisible` 为假、最小化 `IsIconic`、DWM cloaked，
+  或者矩形整个落在虚拟屏之外/零尺寸）单列成 `_hiddenForeground`：不组码、不出候选窗，键原样放走
+  （语音、翻译快捷键照样生效）。系统会把停在屏幕外的辅助窗口点成前台——2026-12-19 本机实测：
+  BkCad.App 那个 2x2、停在 -32000 的 `WS_VISIBLE` WPF 窗口在 RustDesk/Qoder 窗口最小化之后接过了前台，
+  钩子于是把字母全吞掉、候选窗按「鼠标位 +24」弹到屏幕角上（鼠标停在左上角就是左上角），看着像「打不出字」。
+  实测复现：把那个窗口设为前台后用不带标记的 SendInput 送 `A`，钩子回调返回吞键、候选窗出现在「鼠标 +24」夹进工作区的位置；
+  ESC 后收起。前台换回可见窗口即可正常上屏。
 - 开机时已经在前台的那个窗口不等事件，构造函数里自己补一次 `OnForegroundChanged`。
 - 表为空等于没这个功能；`FocusWatcher` 装不上也只是规则表不生效，输入法本身照常用。
 
@@ -269,15 +282,18 @@
 
 - 界面拿到的是 `Clone()` 出来的副本：「保存」才回写并落盘，「取消」或直接关窗口就丢掉；
   「恢复默认」只是把控件填成 `new AppSettings()`，还得再点一次保存。
-- 界面分五页（`TabControl`：常规 / 候选 / 词序 / 按程序定档 / 语音）。`BeginPage(标题)` 开一页、挂一个
+- 界面分八页（`TabControl`：常规 / 候选 / 词序 / 按程序定档 / 语音 / 翻译 / 说明 / 关于）。`BeginPage(标题)` 开一页、挂一个
   `TabPage` 并换上一张新的两列表 `_outer`；`BeginBlock(折行宽度, 标题)` 开一块（块内仍旧是左标签、右控件两列），
-  `Flush()` 把攒下的块并排摆成一行，只攒了一块就跨两列。各页并排的是常规页的「启动档位 | 快捷键」「符号面板 | 配置文件」
-  和语音页的「语音输入 | 豆包语音识别」；候选、词序、按程序定档三页的块各占一整行。
+  `Flush()` 把攒下的块并排摆成一行，只攒了一块就跨两列。各页并排的是常规页的「启动档位 | 快捷键」「符号面板 | 配置文件」、
+  语音页的「语音输入 | 豆包语音识别」和翻译页的「翻译 | 豆包翻译」；候选、词序、按程序定档三页的块各占一整行。
   「保存 / 取消 / 恢复默认」排在页签外面下方的 `root` 里，不跟着页面滚。说明文字按所在那一档折行宽度封顶
   （`BlockNoteWrap` 560 / `WideNoteWrap` 1160），窗口宽度由宽的那几块管着，不会跟着最长的一句往宽里撑。
   构造末尾对每页各量一次 `PreferredSize`，宽高取最大那页再加 `PageSlack`（12 像素：实际排版比量出来的会多几像素，
   贴着边会冒出一条没用的滚动条）；`TabControl` 边框和页签条吃掉多少宽高靠一次临时尺寸量差值，所有页同一个尺寸，
   切页时窗口不跳。装不进工作区就夹住页签区高度、让 `TabPage.AutoScroll` 自己滚。
+  最后两页「说明」「关于」不走 `BeginPage`：`InfoTab(标题, 控件)` 把 `InfoPages.NewBox(_bodyFont)`（铺满页签的只读 `RichTextBox`）
+  挂进 `TabPage`，`InfoPages.Fill(...)` 排版；它们不进 `_pageGrids`，窗口大小仍由前六页定，「关于」页的链接回调是 `OnAboutLink`。
+  这两页原来是托盘菜单里的「说明」「关于」两个独立窗口（`TextDialog`），现在托盘只剩「设置…」「退出」。
 - 导出走 `Save(path)`，写的是 `ReadDraft()`，也就是界面上这一份，没点保存的改动一起带走；
   导入走 `TryLoadFrom(path)`，值先 `WriteControls` 铺到控件上，仍要点「保存」才落盘。
   读文件有两条路，别混：`Load` 是给常驻进程兜底的，坏文件静默回默认值；
@@ -299,12 +315,16 @@
   解出 0xA0–0xA5 再走单敲判定（「右 Alt 单敲」→ `tap:ralt`）；`FromKeyData` / `TryParse` 都不收通用的 0x10/0x11/0x12。
   录入框里还没抬起又按了第二个修饰键就作废单敲，连发不算新的一下，和钩子 `TrackTap` 的口径一致。
   `SettingsForm.KeyBox` 只有语音触发键那个框传 `anyKey: true` 才收裸键，其余三个录入框还是要求带修饰键或单敲。
-- 两个功能绑到同一个键时 `FindToggleConflict()` 拦下保存：中英切换、标点切换、停用热键和启用中的语音触发键撞车，一个键就同时做两件事。
-  语音没启用时它的触发键不参与查重。
+- 两个功能绑到同一个键时 `FindToggleConflict()` 拦下保存：中英切换、标点切换、停用热键和启用中的语音触发键、启用中的翻译两个快捷键（截图翻译、翻译窗口）撞车，一个键就同时做两件事。
+  语音或翻译没启用时它名下的键不参与查重。
 - 「语音」页的「语音输入」「豆包语音识别」两块：开关、触发键、触发方式（按住 / 按一下）、出字方式（整句 / 边说边出）、语义顺滑、「麦克风」行的测试麦克风、API Key、资源 ID。
   API Key 框不归 `WriteControls` 管：构造末尾单独填一次，「恢复默认」「导入配置」都不动它；
   点「保存」后由 `Program` 比较新旧值，变了才写 `VoiceCredential.FilePath`（`%APPDATA%\BobIme\voice-key.txt`），
   写失败弹框说明本次改动只在当前运行里有效。这个字段不在 `AppSettings` 里，所以导出配置和安装包都带不走它。
+- 「翻译」页的「翻译」「豆包翻译」两块：开关、截图翻译快捷键、翻译窗口快捷键（两个都是 `KeyBox(anyKey: false)`，只收带修饰键的组合）、翻译语言下拉（`LangOption`：`auto` 加 32 种语言）、API Key。
+  API Key 和语音的待遇一样：单独填一次、`WriteControls` 不碰，保存时比较新旧值写 `TranslateCredential.FilePath`（`%APPDATA%\BobIme\translate-key.txt`），写失败同样弹框说明。
+  保存前查 `draft.TranslateEnabled && TranslateApiKey.Length == 0`，没填就拦下并跳到 `_translatePage`、焦点放到 `_translateApiKey`。
+  两种凭证文件的落盘和日志追加抽成了共用件 `CredentialFile` / `FileLog`，`VoiceCredential` / `VoiceLog` 与 `TranslateCredential` / `TranslateLog` 只是各给各的文件名。
 - 「测试麦克风」（`Speech/MicrophoneTest.cs`）：语音页「麦克风」行的按钮，点一下开麦录 `DurationMilliseconds`（3 秒），
   期间按钮置灰、50 ms 的 `Timer` 拿 `MicrophoneTest.Level` 刷旁边的 `MicMeter` 电平条（0–1，空槽到满格，音量口径同 `VoiceLevel`），
   到点自动 `Finish()`。`Record` 在抓音线程里锁着累计块数、字节数、峰值和平均电平；`Judge` 只看三样：
@@ -334,7 +354,7 @@
   编码框改动重列候选，选一览里的一行把它的编码填进框里。草稿分别攒在两个面板里，
   「保存」由 `ReadDraft` 带回 `WordOrders` 和 `PinyinWordOrders`，判定和生效见「词序调整」。
   一览与「编码 / 次序」并排放是为了少长一屏高；两块在「词序」页里上下叠着、各占一整行，
-  这一页也是五页里最高的那一页，窗口高度由它定。没有拼音词库时拼音那一块整块置灰。
+  这一页也是设置页里最高的那一页，窗口高度由它定。没有拼音词库时拼音那一块整块置灰。
 - 读文件容错到底：缺文件、坏 JSON、枚举写了不认得的值，一律回默认，`Normalized()` 再夹一遍范围。
   配置文件被手改坏了也只是回到默认档，不会启动失败。
 
@@ -360,7 +380,7 @@
 - 跟随鼠标就是 `GetCursorPos` 往下让 24 像素，不看光标；鼠标停在屏幕边上时照样夹进工作区。
 - 桌面右下角取工作区右下角减窗口尺寸再留 8 像素，落在任务栏上方，位置跟编码长短无关。
 - 三条路都取不到才跟着鼠标。所以「候选窗跑到鼠标那儿」通常意味着这个程序既不建系统光标、
-  焦点元素也没实现 TextPattern，不是取错了位置。
+  焦点元素也没实现 TextPattern，不是取错了位置。前台窗口本身看不见时根本不会走到定位，见「按程序定档」。
 - 设置界面开着时钩子按前台窗口放行（`LowLevelKeyboardHook.CaptureOwner`）。判据不用「对话框开着没」：
   模态框挡不住 Alt+Tab，切到别的程序还照抄放行，就会顺手把那边的输入档、标点档改掉。
 
@@ -405,7 +425,7 @@
   - 录音途中（`Holding`/`Active`）按 Esc → `Cancel` 并吞掉，除非触发键本身就是 Esc。
   - 取消/超时后 `_ignoreUntilUp` 记住还按着的触发键：连发吃掉（非 tap，或按下被吞的 tap 如 Alt）或放行（按下放行的 tap 如 Ctrl/Shift），
     直到 keyup 清零，免得下一次连发又开一段，也保证被吞的按下和抬起成对（`_swallowTap` 保留到 keyup）。
-  - `Abort()`（切前台、打开设置、停用、退出、到点自动收尾）复位但记住 `_ignoreUntilUp`；`Reset()`（设置改了）清零全部。
+  - `Abort()`（切前台、打开设置、停用、退出、到点自动收尾）复位但记住 `_ignoreUntilUp`，按一下开始档里按下还没抬起就被打断的那半下也作废（`_armed = false`）；`Reset()`（设置改了）清零全部。
 - **调度** `Speech/VoiceInputManager.cs`：钩子线程只调 `VoiceHotkey` 并把动作 `_post` 回界面线程（`Program.Post` 走 `BeginInvoke`）；
   开麦、连豆包、上屏全在界面线程。`Configure(settings, apiKey)` 在启动和每次保存设置后调用；关掉开关就 `CancelSession`。
   一次说话是一个 `Session`：构造时快照 ApiKey/ResourceId/模式/请求 JSON，带 `Cts`、`StopSignal`(TCS)、`Mic` 和音频通道。
@@ -482,6 +502,69 @@
 - **没填 Key 不让存**：`SettingsForm.Save` 在保存前查 `draft.VoiceEnabled && ApiKey.Length == 0`，是就弹警告、返回不关窗，
   并 `_tabs.SelectedTab = _voicePage`（`BeginPage` 返回 TabPage，语音页存进 `_voicePage`）再把焦点放到 `_voiceApiKey`。
 
+## 翻译
+
+2026-12-19 接入豆包（火山引擎）机器翻译大模型，两个入口（截图翻译、翻译窗口）加一个设置页「翻译」。默认关闭：`TranslateEnabled` 关着时钩子不吞任何键、不联网。
+`AppSettings` 多了 `TranslateEnabled`、`TranslateScreenshotKey`（默认 `Ctrl+Alt+A`）、`TranslateWindowKey`（默认 `Ctrl+Alt+T`）、`TranslateTarget`（默认 `auto`）；
+导入文件认身份的身份标记多了 `translateEnabled`，`Normalized()` 跑 `TranslateProtocol.NormalizeTarget`（不认得的语言代码回落到 `auto`）。
+
+- **协议** `Translate/TranslateProtocol.cs`（全 `public`，可单测）：`POST https://openspeech.bytedance.com/api/v3/machine_translation/matx_translate`，
+  头 `X-Api-Key`、`X-Api-Resource-Id: volc.speech.mt`、`X-Api-Request-Id`（每次新 GUID）。
+  请求体 `{"target_language":"…","text_list":["…"]}`，不填 `source_language` 就是自动识别；最多 16 条、单条 1024 token（`MaxTextCount`，0 条或超 16 条 `BuildRequestJson` 直接抛 `ArgumentException`）。
+  响应 `code` 20000000 为成功，译文在 `data.translation_list[0].translation`，顺带 `detected_source_language`；
+  `code` 不是 20000000、`translation_list` 缺/空、译文去空白后为空、根不是对象或 JSON 坏了，都折成 `TranslateException(code, 给人看的中文)`（本地错误 code 为 0）。
+  语言表 `Languages` 32 种（火山引擎文档顺序，`zh-Hant` 中文繁体也在内），`DisplayName` / `IsKnownLanguage` / `NormalizeTarget` 大小写不敏感。
+  **自动目标** `ResolveTarget`：指定了语言就用指定的；`auto` 时 `OcrText.LooksChinese(text)`（有汉字、没有假名和谚文）→ 译成 `en`，其余一律 `zh`。
+  `TranslateErrors.Describe` 翻业务码（45000001 参数、45000130 超长、550xxxxx 服务内部、其余「豆包翻译失败」+ 短细节，超过 160 字丢细节；
+  细节带 `not granted`/`not activated` 时直说「这个 API Key 没有开通机器翻译服务」——实测拿语音 Key 调翻译接口返回的就是 `55000000 [resource_id=volc.speech.mt] requested resource not granted`），
+  `DescribeHttpStatus` 翻 HTTP 状态（401/403 明说 Key 不对或没开通 `volc.speech.mt`、404、429、5xx、其他）。
+- **客户端** `Translate/DoubaoTranslateClient.cs`：静态 `HttpClient` 超时 20 s；`TranslateAsync(text, target, apiKey, scene, ct)` 按 `scene`（「截图翻译」「翻译窗口」）记日志。
+  调用方取消原样抛 `OperationCanceledException`（由调用方静默吞掉）；超时、连不上翻成中文 `TranslateException`；空响应体按 HTTP 状态翻；
+  响应解析失败且状态码非 2xx 时改成 HTTP 状态的提示。日志（`translate.log`）记目标语言/字数/检测到的源语言/耗时/错误码与截断的响应摘录，**从不记 API Key**。
+- **OCR** `Translate/ScreenOcr.cs`：Windows 自带 OCR（WinRT `Windows.Media.Ocr`），不联网、不引第三方库。
+  csproj 的 TFM 从 `net10.0-windows` 升到 `net10.0-windows10.0.19041.0`（WinRT 投影在 `Microsoft.Windows.SDK.NET.Ref` 里，SDK 自带缓存，不加 NuGet 包），
+  Debug 输出目录也跟着变成 `bin/Debug/net10.0-windows10.0.19041.0/`。
+  - 机器上装了几个 OCR 语言包就每个都跑一遍（这台是 en-US、zh-Hans-CN），各自 `OcrText.Compose` 整理后由 `OcrText.ChooseBest` 挑一份；
+    一个语言包都没有抛 `OcrException`（提示去系统设置里加语言）。
+  - 小图先放大再认：`OcrText.ScaleFor` 最长边 ≤500 放大 3 倍、≤1200 放大 2 倍，超过 `OcrEngine.MaxImageDimension`（10000，uint）按比例缩回；`Resize` 用 HighQualityBicubic、白底。
+  - 链路：PNG 存进 `MemoryStream` → `InMemoryRandomAccessStream` + `DataWriter` 写字节（`StoreAsync`/`FlushAsync` 后在 using 块里 `Seek(0)`）→ `BitmapDecoder.CreateAsync` →
+    `GetSoftwareBitmapAsync(Bgra8, Premultiplied)` → `engine.RecognizeAsync(software)`（直接 await）。在 `Task.Run` 的后台线程上跑（MTA）。
+  - `OcrText`（`public`，可单测）：Windows OCR 按词切分且词间加空格，`JoinWords` 在两边都是非 CJK 时才补空格、挨着 CJK（汉字/假名/谚文/全角）直接连；
+    `Compose` 换行拼行、丢空行；`ChooseBest` 有假名的优先（假名最多的那份），否则 CJK 最多的优先，都不含 CJK 时用非中文引擎里最长的那份，最后才退最长。
+    `LooksChinese` 同表给自动目标用。
+- **截图与框选** `Translate/ScreenCapture.cs`、`ScreenshotOverlayForm.cs`：`CaptureVirtualScreen` 按 `SystemInformation.VirtualScreen` 一次 `CopyFromScreen` 拍下整个虚拟桌面。
+  框选层是无边框、TopMost、Cover 整个虚拟屏幕的窗口：画上截图、压一层 0x66 暗色，选中的矩形保持原亮度加 2px 蓝框，顶部用圆角药丸提示「拖动鼠标框选要翻译的区域　Esc / 右键取消」。
+  左键拖动（≥8px 才算数）、右键 / Esc / 失去焦点（`OnDeactivate`）取消。它和结果窗都挂钩子放行名单（见「钩子与注入事件」）。
+- **调度** `Translate/TranslationManager.cs`（`internal sealed`，`IDisposable`）：
+  - 钩子线程 `OnKeyDown(key)`：两个快捷键都是组合键形态（`IsCombo`），`Matches(vk, ctrl, alt, shift)` 命中就吞掉并 `_post` 回界面线程；
+    `_heldVk` 认出按住不放的自动连发只触发一次，`OnKeyUp` 松开清掉。`Program.OnKeyDown` 在 `_bypass` 之后、语音之后、`_controller` 之前问它。
+  - `Configure(settings, apiKey)` 由 `Program` 在启动和每次保存设置后调用；没启用时两个键都当 `KeyBinding.None`。`_prepare`（`Program.PrepareForTranslate`）弹窗前收起候选窗、清掉组合、取消语音。
+  - `BeginScreenshot()`（快捷键和托盘「截图翻译」共用）：已有框选层在开就不重复开；没填 API Key 不截屏，直接在结果窗里显示 `MissingKeyNotice`；截屏失败（`Win32Exception` / `ExternalException`）同样给结果窗和日志。
+    框选完成后在关框选层之前先 `Clone` 出选区（`Format32bppArgb`），再关框选层、释放整张截图。
+  - `ShowWindow()`（快捷键和托盘「翻译…」共用）：复用还活着的翻译窗口，没有就 `new TranslateForm(_target, TranslateWithKeyAsync)` 并 `Show()`。
+  - `RunScreenshotTranslationAsync(crop)`：每次新任务取消上一回的 `_pendingShot`（新截图顶掉旧任务），`BeginProgress("正在识别文字…")` → 弹出/复用结果窗 →
+    `Task.Run(ScreenOcr.RecognizeAsync)` → 没认出字给「没有识别到文字：请重新框选一块带文字的区域。」→ `SetSource(text, "正在翻译…")` → `DoubaoTranslateClient.TranslateAsync` → `ShowResult(text, 译文, "已译成…")`。
+    每个 await 回来都核对 `ReferenceEquals(_pendingShot, cts)`，过期的结果不画；`OcrException` / `TranslateException` / 其他异常分别给提示和日志。
+  - 结果窗 `TranslateResultForm` 和翻译窗口 `TranslateForm` 都是普通可缩放小窗（不抢任务栏、无最小化），弹出来用 `WindowFocus.Force` 抢前台：
+    `AttachThreadInput(当前线程, 前台的线程)` + `BringWindowToTop` + `SetForegroundWindow` + `Activate`，再从热键/托盘这种后台触发的场景拿回键盘焦点。
+  - `Dispose`：取消 `_pendingShot`、关框选层、关结果窗和翻译窗口、取消钩子放行。
+- **结果窗** `TranslateResultForm`（「截图翻译」）：顶部状态行，上「原文」只读框（40%）、下「译文」只读框（60%），底部右对齐「复制译文」「关闭」。
+  `BeginProgress` / `SetSource` / `ShowResult` / `ShowError` 四个状态入口；复制成功改按钮字为「已复制」1.5 秒后还原；出错时保留原文只清译文。
+- **翻译窗口** `TranslateForm`（「翻译」）：「译成」下拉（`LanguageOption`：「自动（中文→英文，其他→中文）」+ 32 种语言名）、可编辑输入框（占位提示「输入或粘贴要翻译的文字，Ctrl+Enter 翻译」）、
+  只读译文框、状态行、底部「翻译」「复制译文」「关闭」。`Ctrl+Enter` 触发翻译；空输入提示「先输入要翻译的文字」；翻译中禁用按钮、清译文、状态「正在翻译…」；
+  连续点翻译时旧请求的 `CancellationTokenSource` 取消并靠 `ReferenceEquals(_pending, cts)` 防止旧结果盖新结果；关窗取消进行中的请求。
+  翻译窗口**不在**钩子放行名单里，里面照常用本机输入法打字（`Program.OnForegroundChanged` 对自家进程窗口会跳过按程序定档）。
+- **界面配色和控件** `TranslateUi`：结果窗和翻译窗口共用的浅底深字（底色 `#F9F9F9`、字色 `#1F1F1F`、提示灰 `#6E7681`、错红 `#B42318`、对绿 `#107C10`、强调蓝 `#0F6CBD`；
+  字体 Microsoft YaHei UI 9.75 / 9.75 加粗 / 10.5），`Box` 造只读或可编辑的多行框，`CopyText` 统一「已复制」反馈。
+- **没填 Key**：`TranslationManager.MissingKeyNotice` 是「还没填豆包翻译的 API Key：托盘右键 → 设置… →「翻译」页填写」，
+  截图翻译在结果窗里显示它，翻译窗口在状态行里显示它（`TranslateWithKeyAsync` 抛 `TranslateException(0, MissingKeyNotice)`）。
+- **凭证与日志**：`Translate/TranslateCredential.cs` → `%APPDATA%\BobIme\translate-key.txt`；`Translate/TranslateLog.cs` → `%APPDATA%\BobIme\translate.log`（256 KB 轮转 `.old.log`）。
+  两者和语音的凭证/日志共用 `CredentialFile` / `FileLog`，各用各的文件名；Key 文件空串即删除，都不在 `settings.json` 里，导出配置、恢复默认、安装包都带不走。
+  日志埋点：截图框选尺寸、识别出字数与摘录（`Clip` 80 字）、翻译成功（目标语言 / 字数 / 源语言 / 耗时）、失败（HTTP 状态、业务码、响应摘录）、异常、没填 Key。
+- **托盘菜单**：「截图翻译」「翻译…」直接调 `BeginScreenshot` / `ShowWindow`，不走设置开关（没填 Key 会提示去填）。
+- 单测在 `tests/BobIme.Core.Tests/TranslateTests.cs`（语言表与归一、自动目标、请求体与限制、响应成功/业务码/畸形/空结果、错误码与 HTTP 状态翻译、
+  OCR 拼词/选优/缩放、凭证文件、日志追加与轮转、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；OCR 引擎、框选层外观和真实豆包请求没有在单测里跑。
+
 ## 退出这条路上谁在问
 
 - 托盘菜单「退出」是这个进程平时唯一的收摊方式，另外两路是别的程序来问：**安装/升级时的重启管理器**
@@ -506,8 +589,8 @@
 ```
 dotnet build                 # 从仓库根目录，BobIme.slnx
 dotnet test
-src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe --check   # 码表/结构体尺寸/钩子/注入通路
-src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻，托盘退出
+src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe --check   # 码表/结构体尺寸/钩子/注入通路
+src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe           # 常驻，托盘退出
 ```
 
 码表路径按 `BOBIME_DICT` / `BOBIME_PINYIN` 环境变量、`--dict=` / `--pinyin=` 参数、
@@ -542,7 +625,7 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
   应用程序日志里不再多崩溃事件。
 - 版本号写在两处、必须一起改：`src/BobIme.Shell/BobIme.Shell.csproj` 的 `<Version>` 和
   `installer/BobIme.iss` 的 `#define MyAppVersion`。发布产物的 `ProductVersion` 形如
-  `1.1.1+<完整 git sha>`，SDK 从提交号拼出来，托盘「关于」显示的就是它，所以**先提交、再 publish**，
+  `1.1.1+<完整 git sha>`，SDK 从提交号拼出来，设置「关于」页显示的就是它，所以**先提交、再 publish**，
   否则包里带的源码号是上一次提交。
 - `.github/workflows/release.yml` 就是这套流程的自动化：推 `v*` 标签 → 核对两处版本号与标签一致 →
   `dotnet test` → 装 Inno Setup → `installer/build.sh` → 跑一次 `--check` → 建/更新 Release 并传安装包。
@@ -555,7 +638,7 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
   撤掉的是 `release.yml` 最后那步、`installer/winget-submit.sh`、`installer/winget/` 那套清单和
   `.github/workflows/winget-check.yml`，仓库 secret `WINGET_PAT` 一并删掉——现在这个仓库没有任何 Actions secret，
   推 tag 出包用不上它们；当年那个 PAT 本身还挂在账号的 tokens 页上，要作废得自己去撤。
-  托盘「检查更新」读的是 Releases API，跟这条链路无关，没受影响。
+  「检查更新」（设置「关于」页里的链接）读的是 Releases API，跟这条链路无关，没受影响。
   真要上架就从上游仓库手动提一次新包 PR，批下来以后再考虑把自动提交加回来。
 - 现在是 `PrivilegesRequired=admin` 的全用户安装，默认目录 `C:\Program Files\BobIme`（要写系统目录，
   所以安装和升级都会弹一次 UAC）；开机自启写 HKLM 的 `Run` 项，对所有登录用户生效。
@@ -563,8 +646,8 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
 
 ## 检查更新
 
-打字过程一个网络调用都没有。常驻程序自己发起的固定联网只有查更新（见下），另一处是默认关闭的可选语音输入（见「语音输入」一节）。
-查更新：启动 30 秒后自动查一次、之后每 12 小时一次（`UpdateNotice`），「关于」窗口里版本号后面的「检查更新」随时可手动查（`UpdateFlow`）。两处都只读 GitHub 上最新一版的标签，跟本机版本号比一下。
+打字过程一个网络调用都没有。常驻程序自己发起的固定联网只有查更新（见下），另两处是默认关闭的可选语音输入（见「语音输入」一节）和翻译（见「翻译」一节）。
+查更新：启动 30 秒后自动查一次、之后每 12 小时一次（`UpdateNotice`），设置「关于」页里版本号后面的「检查更新」随时可手动查（`UpdateFlow`）。两处都只读 GitHub 上最新一版的标签，跟本机版本号比一下。
 
 - 解析和比法在 `BobIme.Core.ReleaseInfo`：`FromJson` 只取 `tag_name` 和 `html_url`，缺字段、类型不对、整份不是 JSON 对象
   一律返回 null；`NormalizeTag` 去掉标签开头的 `v`（后面紧跟数字才算前缀，`version-2` 那种不动）；
@@ -573,25 +656,26 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
   别让一个看不懂的标签变成「有新版本可以装」。放 Core 是因为这一段不该真连 GitHub 也能测。
 - 网络那层在 `BobIme.Shell.UpdateChecker`：一个静态 `HttpClient`、超时 8 秒、请求头只带 `User-Agent` 和 `Accept`
   （GitHub API 没 UA 直接拒），返回 `UpToDate` / `Newer` / `Failed` 三态，异常一律折成 `Failed` 里那句 `Detail`，
-  不把堆栈甩给用户。当前版本号取 `AssemblyInformationalVersion` 的 '+' 之前那段，跟托盘「关于」显示的是同一个来源。
+  不把堆栈甩给用户。当前版本号取 `AssemblyInformationalVersion` 的 '+' 之前那段，跟设置「关于」页显示的是同一个来源。
 - 自动提示在 `BobIme.Shell.UpdateNotice`：`ImeApplicationContext` 建好托盘后 new 出来，内部一个 WinForms `Timer`，
   先等 `FirstDelayMs`（30 秒）再查第一次，之后每 `IntervalMs`（12 小时）一次。查到 `Newer` 且比上次提示过的版本新
   （`ShouldNotify`），先记下标签再 `NotifyIcon.ShowBalloonTip` 弹气泡；点气泡（`BalloonTipClicked`）用
   `UpdateFlow.OpenInBrowser` 开下载页。提示过的标签存在 `%APPDATA%\BobIme\update-notified.txt`（纯文本一行，
   跟 `settings.json` 分开，不进导出/导入），同一版只弹一次；`Failed` / `UpToDate` 不吭声，自动检查里任何异常都吞掉，
-  不能带崩常驻进程。系统把通知关了或开着勿扰时气泡不弹，只能靠「关于」里的手动检查；「说明」的联网范围里写明了这一点。
+  不能带崩常驻进程。系统把通知关了或开着勿扰时气泡不弹，只能靠设置「关于」页里的手动检查；设置「说明」页的联网范围里写明了这一点。
 - **查到的地址只认 `https://github.com/` 前缀**：那个字符串最后要交给 `Process.Start(UseShellExecute = true)` 开浏览器，
   不能是响应里塞进来的别的协议或别的域名；前缀不对就当读不出来。
 - 不下载、不校验、不自动装——查到新版只给出下载页（手动检查先问一句，自动提示点气泡才开），覆盖安装仍旧是人自己点的。这条是刻意的：
   自动装要提权，还会把「装上就不用管」变成「装上了它自己会动」。
-- 入口是「关于」窗口里版本号后面那条链接，动作收在 `UpdateFlow`：`TrayDialogs.ShowAbout` 把 `TextDialog.OnLink` 指到它，
-  链接文字就是分发依据（`UpdateFlow.CheckLabel`）。同一个 `OnLink` 现在还要认第二条链接「打开主页」：不是 `CheckLabel`
+- 入口是设置「关于」页里版本号后面那条链接，动作收在 `UpdateFlow`：构造「关于」页时把 `SettingsForm.OnAboutLink` 指给
+  `InfoPages.Fill` 的 `onLink`，链接文字就是分发依据（`UpdateFlow.CheckLabel`）。同一个 `OnAboutLink` 现在还要认第二条链接「打开主页」：不是 `CheckLabel`
   就直接走 `UpdateFlow.OpenInBrowser` 开项目主页，那条不发消息、也不挂沙漏，本进程一个请求都不发（浏览器开页不算）。
-  开浏览器这一步两边共用同一个方法，失败时只把地址原样留在框里给人复制。一个 `_running` 布尔挡重入，检查期间整张窗口 `UseWaitCursor` 挂沙漏；
-  结果拿到手先收沙漏再弹 `MessageBox`——它阻塞，压着沙漏等人点确定没道理。`MessageBox` 都拿「关于」窗口当 owner，
+  开浏览器这一步两边共用同一个方法，失败时只把地址原样留在框里给人复制。一个 `_running` 布尔挡重入，检查期间整张设置窗口 `UseWaitCursor` 挂沙漏；
+  结果拿到手先收沙漏再弹 `MessageBox`——它阻塞，压着沙漏等人点确定没道理。`MessageBox` 都拿设置窗口当 owner，
   免得模态窗口把提示框压到后面。自家窗口在前台时不参与「按程序定档」的切档判定（`OnForegroundChanged` 里那句
   `WindowInfo.IsOwnProcess`），弹出来的对话框不搅用户正在打的字。
-- 链接的画法和命中都在 `TextDialog`：.NET 的 `RichTextBox` 只有 `LinkClicked` 事件和 `DetectUrls`，托管的
+- 说明和关于原来是托盘里两个独立的 `TextDialog` 窗口（`TrayDialogs.cs`，已删），现在挪成设置最后两页，排版和链接代码搬进了 `InfoPages`（`NewBox` / `Fill`）：
+  .NET 的 `RichTextBox` 只有 `LinkClicked` 事件和 `DetectUrls`，托管的
   `Links` / `LinkColor` 没有、改字符属性的 `SetCharFormat` 是私有的（2026-11-22 反射核过成员表），所以下划线只能把那一小段
   挑出来用 `SelectedRtf` 重刷一遍——RTF 里显式给颜色，字号不写：半磅值是绝对的，写死会把 DPI 缩放带跑，控件默认字号跟正文同一档。
   链接区间自己记在 `List<(Start, Length, Text)>`，`MouseMove` 和 `MouseClick` 都拿 `GetCharIndexFromPosition` 判同一个区间，

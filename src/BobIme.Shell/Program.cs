@@ -2,6 +2,7 @@ using System.Drawing.Imaging;
 using BobIme.Core;
 using BobIme.Shell.Interop;
 using BobIme.Shell.Speech;
+using BobIme.Shell.Translate;
 
 namespace BobIme.Shell;
 
@@ -37,8 +38,10 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly UpdateNotice _updateNotice;
     private readonly ImeController _controller;
     private readonly VoiceInputManager _voice;
+    private readonly TranslationManager _translate;
     private AppSettings _settings;
     private string _voiceKey = "";
+    private string _translateKey = "";
 
     /// <summary>
     /// 进表时记下的那一档（离开时还回去）、我们顶上来的那一档、以及顶那一档的是哪个窗口。
@@ -53,6 +56,12 @@ internal sealed class ImeApplicationContext : ApplicationContext
     /// 当前前台窗口在规则表里被勾了「整窗放行」。钩子回调线程要读它，所以只跟着真正的前台窗口整值改写。
     /// </summary>
     private bool _bypass;
+
+    /// <summary>
+    /// 前台窗口其实看不见（停在屏幕外或最小化的窗口被系统点成了前台）。
+    /// 键落不到任何看得见的地方，所以不组码、不出候选窗；跟 <see cref="_bypass"/> 一样在钩子回调线程只读。
+    /// </summary>
+    private bool _hiddenForeground;
 
     private nint _lastUserForeground;
     private SymbolForm? _symbols;
@@ -101,6 +110,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _voiceItem.Click += (_, _) => ToggleVoice();
         _menu.Items.Add(_enabledItem);
         _menu.Items.Add(_voiceItem);
+        _menu.Items.Add(new ToolStripMenuItem("截图翻译", null, (_, _) => StartScreenshotTranslate()));
+        _menu.Items.Add(new ToolStripMenuItem("翻译…", null, (_, _) => OpenTranslateWindow()));
         _menu.Items.Add(new ToolStripSeparator());
         _punctItems = [PunctItem("英文标点", false), PunctItem("中文标点", true)];
         _modeItems = [ModeItem("英文输入", InputMode.English), ModeItem("五笔输入", InputMode.Wubi),
@@ -108,8 +119,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _menu.Items.AddRange([.. _punctItems, new ToolStripSeparator(), .. _modeItems]);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("设置…", null, (_, _) => ShowSettings()));
-        _menu.Items.Add(new ToolStripMenuItem("说明", null, (_, _) => TrayDialogs.ShowUsage()));
-        _menu.Items.Add(new ToolStripMenuItem("关于", null, (_, _) => TrayDialogs.ShowAbout()));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("退出", null, (_, _) => ExitThread()));
 
@@ -148,6 +157,10 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _hook = new LowLevelKeyboardHook { OnKeyDown = OnKeyDown, OnKeyUp = OnKeyUp, OnTap = OnTapKey };
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
+        // 翻译：豆包翻译的 API Key 也单独存一个文件；截图框选层和翻译结果窗要从钩子那里临时放行。
+        _translateKey = TranslateCredential.Load();
+        _translate = new TranslationManager(Post, _hook, PrepareForTranslate);
+        _translate.Configure(_settings, _translateKey);
         _hook.Install();
 
         // 窗口事件钩子只管前台换人：开机时已经在前台的那个窗口自己补一次，不等事件。
@@ -199,7 +212,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
     /// <summary>
     /// 换前台窗口时按「按程序定档」规则表处置。这条跑在窗口事件的回调里，只读进程名，别在这里问 UIA。
-    /// 自家的窗口（设置界面、说明、消息框）不参与：它们是弹出来给人打字的，
+    /// 自家的窗口（设置界面、消息框）不参与：它们是弹出来给人打字的，
     /// 跟着规则表走会把用户正在填的内容搅掉。任务栏、桌面这类 shell 窗口同样不参与：
     /// 点托盘就会让它们成为前台，当成「离开表」的话，菜单还没打开档位就先还回去了。
     /// </summary>
@@ -215,6 +228,22 @@ internal sealed class ImeApplicationContext : ApplicationContext
             return;
         }
 
+        // 系统会把停在屏幕外或藏起来的窗口（WPF 辅助窗、最小化的程序）点成前台：
+        // 键发进去没人接，光标也找不到。这时组码只会白白吞键，候选窗还会按鼠标位弹到屏幕角上。
+        if (WindowInfo.IsUnseen(hwnd))
+        {
+            if (!_hiddenForeground)
+            {
+                _controller.Reset();
+                _candidates.HideComposition();
+            }
+
+            _hiddenForeground = true;
+            _bypass = false;
+            return;
+        }
+
+        _hiddenForeground = false;
         _lastUserForeground = hwnd;
         _candidates.RequestRelocate();
         var rule = WindowRule.Find(_settings.WindowRules, WindowInfo.ExeName(hwnd));
@@ -442,13 +471,43 @@ internal sealed class ImeApplicationContext : ApplicationContext
             return true;
         }
 
+        // 翻译快捷键不看输入法开关：输入法停用了也照常弹截图/翻译窗口。
+        if (_translate.OnKeyDown(key))
+        {
+            return true;
+        }
+
+        // 前台窗口看不见（见 OnForegroundChanged）：组了码也没处上屏，键放走。
+        if (_hiddenForeground)
+        {
+            return false;
+        }
+
         var decision = _controller.OnKeyDown(key);
         Post(() => Apply(decision));
         return decision.Consume;
     }
 
-    // 抬起只给语音的「按住说话」用：吞不吞 keyup 由钩子按 keydown 有没有被吞自己决定。
-    private void OnKeyUp(KeyEvent key) => _voice.OnKeyUp(key);
+    /// <summary>语音输入「按住说话」的 keyup 和翻译快捷键的连发记号都在钩子里靠它收尾。</summary>
+    private void OnKeyUp(KeyEvent key)
+    {
+        _voice.OnKeyUp(key);
+        _translate.OnKeyUp(key);
+    }
+
+    /// <summary>截图翻译、翻译窗口弹出前收尾：手上的组合丢掉、候选窗收起、语音取消，免得跟弹窗抢。</summary>
+    private void PrepareForTranslate(string reason)
+    {
+        _candidates.HideComposition();
+        _controller.Reset();
+        _voice.Cancel(reason);
+    }
+
+    /// <summary>托盘菜单「截图翻译」：和快捷键走同一条路。</summary>
+    private void StartScreenshotTranslate() => _translate.BeginScreenshot();
+
+    /// <summary>托盘菜单「翻译…」：和快捷键走同一条路。</summary>
+    private void OpenTranslateWindow() => _translate.ShowWindow();
 
     private void Apply(KeyDecision decision)
     {
@@ -518,7 +577,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         try
         {
             using var dialog = new SettingsForm(
-                _settings, _hasPinyin, WindowInfo.ExeName(_lastUserForeground), _controller.Peek, _voiceKey);
+                _settings, _hasPinyin, WindowInfo.ExeName(_lastUserForeground), _controller.Peek, _voiceKey, _translateKey);
             _settingsForm = dialog;
             _hook.CaptureOwner = dialog.Handle;
             if (dialog.ShowDialog() != DialogResult.OK)
@@ -556,6 +615,23 @@ internal sealed class ImeApplicationContext : ApplicationContext
                 }
             }
 
+            var translateKey = dialog.TranslateApiKey;
+            if (translateKey != _translateKey)
+            {
+                _translateKey = translateKey;
+                try
+                {
+                    TranslateCredential.Save(translateKey);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    MessageBox.Show(
+                        dialog,
+                        $"翻译 API Key 没能写入 {TranslateCredential.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
+                        "Bob 五笔");
+                }
+            }
+
             ApplySettings();
         }
         finally
@@ -575,6 +651,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _candidates.Placement = _settings.CandidatePlacement;
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
         _voice.Configure(_settings, _voiceKey);
+        _translate.Configure(_settings, _translateKey);
         // 规则表刚改完就得对得上：刚切回来的那个程序可能正是这轮加进表里或从表里删掉的那个。
         // 拿真正的前台窗口重算，别替已经切走的窗口扳闸门。
         OnForegroundChanged(Native.GetForegroundWindow());
@@ -625,6 +702,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
             _updateNotice.Dispose();
             _hook.Dispose();
             _voice.Dispose();
+            _translate.Dispose();
             _focus.Dispose();
             _tray.Dispose();
             _menu.Dispose();

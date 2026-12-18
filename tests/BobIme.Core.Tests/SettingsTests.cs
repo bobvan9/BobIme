@@ -844,6 +844,37 @@ public class SettingsTests
     public void ProgramWindows_AreNotShellWindows(string? className) =>
         Assert.False(ShellWindows.IsShell(className));
 
+    [Fact]
+    public void WindowParkedOffScreen_IsUnseen()
+    {
+        // BkCad.App 那种停在 -32000 的 2x2 WS_VISIBLE 辅助窗：系统会把它点成前台窗口，但它看不见。
+        Assert.True(WindowInfo.Unseen(
+            visible: true, iconic: false, cloaked: false,
+            bounds: new Rectangle(-32000, -32000, 2, 2), screen: new Rectangle(0, 0, 5120, 1440)));
+    }
+
+    [Theory]
+    [InlineData(false, false, false, -32000)]
+    [InlineData(true, true, false, 100)]
+    [InlineData(true, false, true, 100)]
+    [InlineData(true, false, false, 100)] // 0 尺寸
+    public void UnseenCoversHiddenMinimizedCloakedAndEmpty(
+        bool visible, bool iconic, bool cloaked, int position)
+    {
+        var size = position < 0 ? new Size(2, 2) : new Size(0, 0);
+        Assert.True(WindowInfo.Unseen(
+            visible, iconic, cloaked, new Rectangle(position, position, size.Width, size.Height),
+            new Rectangle(0, 0, 5120, 1440)));
+    }
+
+    [Theory]
+    [InlineData(100, 100, 800, 600)]
+    [InlineData(-2000, 0, 1920, 1080)] // 副屏上的窗口在虚拟屏里
+    public void NormalVisibleWindow_IsNotUnseen(int x, int y, int w, int h) =>
+        Assert.False(WindowInfo.Unseen(
+            visible: true, iconic: false, cloaked: false,
+            bounds: new Rectangle(x, y, w, h), screen: new Rectangle(-2000, 0, 7120, 1440)));
+
     private static AppSettings Conflicting() => new()
     {
         EnglishToggle = KeyBinding.Combo(0x41, ctrl: true),

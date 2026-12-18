@@ -49,6 +49,19 @@ internal sealed class LowLevelKeyboardHook : IDisposable
     /// </summary>
     public nint CaptureOwner { get; set; }
 
+    private readonly HashSet<nint> _passThrough = [];
+
+    /// <summary>临时放行的自家窗口（截图框选层、翻译结果窗）：它在最前面时钩子一律放行，按键全交给窗口自己。</summary>
+    public void AddPassThrough(nint hwnd)
+    {
+        if (hwnd != 0)
+        {
+            _passThrough.Add(hwnd);
+        }
+    }
+
+    public void RemovePassThrough(nint hwnd) => _passThrough.Remove(hwnd);
+
     public void Install()
     {
         _handle = Native.SetWindowsHookExW(
@@ -85,48 +98,75 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         // 自己上屏的 SendInput 事件带 SelfInjectedTag，照常送给目标程序，否则送出的字会被这道闸门吃回去。
         // 只认标记、不认 LLKHF_INJECTED：远程控制软件（RustDesk 等）转发的按键全带注入位，
         // 见注入位就跳的话远程时整个输入法都是哑的。
-        if (raw.dwExtraInfo != Native.SelfInjectedTag && !Capturing())
+        if (raw.dwExtraInfo == Native.SelfInjectedTag)
         {
-            TrackTap(raw.vkCode, isDown, isUp);
+            return Native.CallNextHookEx(_handle, nCode, wParam, lParam);
+        }
 
-            if (isDown && IsModifier(raw.vkCode))
+        // 修饰键按住状态在放行期间也照记：比如按 Ctrl+Alt+A 弹出截图层时前台已经是我们的窗口，
+        // 松开 Ctrl、Alt 不记的话账本里会一直留着「还按着」，回到普通窗口后输入法以为 Ctrl 还按着，
+        // 打字全被当成组合键放过去。
+        if (isDown && IsModifier(raw.vkCode))
+        {
+            _downModifiers.Add(raw.vkCode);
+        }
+        else if (isUp)
+        {
+            _downModifiers.Remove(raw.vkCode);
+        }
+
+        // 放行窗口（设置录入框、截图框选层、翻译结果窗）在前台时按键全归窗口自己，不进输入法；
+        // 但 keyup 还是要通知语音/翻译一声：触发键在放行窗口里松开也得清掉「还按着」的记号，不然下次按要先空按一下。
+        if (Capturing())
+        {
+            if (isUp)
             {
-                _downModifiers.Add(raw.vkCode);
-            }
-            else if (isUp)
-            {
-                _downModifiers.Remove(raw.vkCode);
                 OnKeyUp?.Invoke(new KeyEvent(
                     raw.vkCode, raw.scanCode, CtrlDown, (raw.flags & Native.LLKHF_ALTDOWN) != 0,
                     ShiftDown, CapsLockOn));
-
-                // 吞过 keydown 的键要把 keyup 一起吞掉，免得目标程序收到孤立的抬起。
                 if (_swallowed.Remove(raw.vkCode))
                 {
                     return 1;
                 }
             }
 
-            if (isDown && !_reentrant)
-            {
-                _reentrant = true;
-                bool swallow;
-                try
-                {
-                    swallow = OnKeyDown(new KeyEvent(
-                        raw.vkCode, raw.scanCode, CtrlDown, (raw.flags & Native.LLKHF_ALTDOWN) != 0,
-                        ShiftDown, CapsLockOn));
-                }
-                finally
-                {
-                    _reentrant = false;
-                }
+            return Native.CallNextHookEx(_handle, nCode, wParam, lParam);
+        }
 
-                if (swallow)
-                {
-                    _swallowed.Add(raw.vkCode);
-                    return 1;
-                }
+        TrackTap(raw.vkCode, isDown, isUp);
+
+        if (isUp)
+        {
+            OnKeyUp?.Invoke(new KeyEvent(
+                raw.vkCode, raw.scanCode, CtrlDown, (raw.flags & Native.LLKHF_ALTDOWN) != 0,
+                ShiftDown, CapsLockOn));
+
+            // 吞过 keydown 的键要把 keyup 一起吞掉，免得目标程序收到孤立的抬起。
+            if (_swallowed.Remove(raw.vkCode))
+            {
+                return 1;
+            }
+        }
+
+        if (isDown && !_reentrant)
+        {
+            _reentrant = true;
+            bool swallow;
+            try
+            {
+                swallow = OnKeyDown(new KeyEvent(
+                    raw.vkCode, raw.scanCode, CtrlDown, (raw.flags & Native.LLKHF_ALTDOWN) != 0,
+                    ShiftDown, CapsLockOn));
+            }
+            finally
+            {
+                _reentrant = false;
+            }
+
+            if (swallow)
+            {
+                _swallowed.Add(raw.vkCode);
+                return 1;
             }
         }
 
@@ -158,7 +198,16 @@ internal sealed class LowLevelKeyboardHook : IDisposable
     }
 
     /// <summary>只看前台窗口：Alt+Tab 切到别的程序之后，钩子照常工作。</summary>
-    private bool Capturing() => CaptureOwner != 0 && Native.GetForegroundWindow() == CaptureOwner;
+    private bool Capturing()
+    {
+        var foreground = Native.GetForegroundWindow();
+        if (CaptureOwner != 0 && foreground == CaptureOwner)
+        {
+            return true;
+        }
+
+        return foreground != 0 && _passThrough.Contains(foreground);
+    }
 
     private static readonly uint[] CtrlVks = [Native.VK_CONTROL, 0xA2, 0xA3];
     private static readonly uint[] ShiftVks = [Native.VK_SHIFT, 0xA0, 0xA1];
