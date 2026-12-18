@@ -5,6 +5,8 @@ namespace BobIme.Shell.Interop;
 /// <summary>
 /// UIA（无障碍接口）的客户端管道：缓存一个 CUIAutomation 实例，向外只给焦点元素和模式接口。
 /// 浏览器、Electron 这类程序不建系统光标，候选窗的位置只能问它。
+/// 只给 <see cref="CaretProbe"/> 的后台线程用（<see cref="CaretLocator"/> 的 UiaProbe）：
+/// COM 对象在那条线程上创建、也只在那条线程上用，别拿到 UI 线程上来调。
 /// </summary>
 internal static class Uia
 {

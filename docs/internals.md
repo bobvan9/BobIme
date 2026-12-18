@@ -319,13 +319,23 @@
 ## 候选窗定位
 
 候选窗摆在哪儿由设置里的「候选窗位置」定，三选一：跟随输入光标（默认）、跟随鼠标、桌面右下角。
-`CaretLocator.Locate(size, self, placement)` 按档位取锚点，之后一律夹进工作区、再让开置顶窗口。
+`CaretLocator.Locate(size, self, placement, onLateCaret)` 按档位取锚点，之后一律夹进工作区、再让开置顶窗口。
 
 - 跟随输入光标按四级找位置：系统光标 → UIA 光标 → 鼠标 → 工作区左下。
   系统光标取前台窗口线程的 `GetGUIThreadInfo`；编辑控件挂在另一个线程时，跟着 `hwndFocus` 所属线程再查一次。
   浏览器、Electron 这类程序不建系统光标，第二条路去问 UIA（`UiaCaret`）：焦点元素的 TextPattern 选区
   折叠成光标时给的是 `left/top/width/height` 四元组，取最后一块的左下角，和系统光标同一档物理坐标。
   矩形要落在前台窗口矩形里才算数，否则当脏值丢掉——宁可退回鼠标位，也别把候选窗甩出屏幕。
+- **UIA 那一步不跑在 UI 线程上（`CaretProbe`）**：跨进程 COM 调用碰上目标程序忙能卡上几秒，
+  而低级键盘钩子的回调也在这条 UI 线程上——2026-12-18 晚 1.1.15 出过一次装完打不出中文：
+  重启实例即好、别的都查不出毛病，方向就是钩子被系统静默摘掉（回调超过 `LowLevelHooksTimeout`，
+  注册表没设该值时 Win10 1709+ 默认 1 秒，更老的系统更短）。所以 `CaretLocator` 的 `UiaProbe`
+  （包着 `UiaCaret.TryCaret` 的静态 `CaretProbe`）用一条专用 MTA 后台线程问 UIA
+  （`Uia` 缓存的 `CUIAutomation` 实例只在它上面创建、只被它用），UI 线程最多等 `UiaWaitMs`（80 ms）：
+  等到了直接用；等不到先用鼠标位兜底，查询晚点回来再从后台线程回调 `onLateCaret`
+  （`CandidateForm.LocateRelocated` / `SymbolForm.ShowAt` 记序号认领，转回 UI 线程、
+  按当前窗口尺寸走 `CaretLocator.LocateFromCaret` 把窗口挪过去；中途起了新编码或换了前台就作废）。
+  没开工的旧查询被新查询顶掉；正在跑的那一个卡着时，后面的查询排着等它回来、各自超时走兜底。
 - 跟随鼠标就是 `GetCursorPos` 往下让 24 像素，不看光标；鼠标停在屏幕边上时照样夹进工作区。
 - 桌面右下角取工作区右下角减窗口尺寸再留 8 像素，落在任务栏上方，位置跟编码长短无关。
 - 三条路都取不到才跟着鼠标。所以「候选窗跑到鼠标那儿」通常意味着这个程序既不建系统光标、
@@ -365,12 +375,15 @@
   `_voice.OnKeyDown(key)`，返回 true 这个 keydown 就到此为止；`OnKeyUp` 无条件转给 `_voice.OnKeyUp`。
 - **状态机** `Speech/VoiceHotkey.cs`（纯逻辑；钩子线程喂事件，界面线程 `Cancel`/`Configure` 复位，内部一把 `_gate` 锁）：
   - 单敲修饰键（`IsTap`）Hold 档：keydown 放行 Ctrl/Shift（`IsHarmlessModifier`）、吞掉 Alt（会去激活菜单栏），开始录音；
-    期间敲别的键 → `Cancel` 且那个键放行（修饰键照常拼成 Ctrl+C）；触发键自动连发放行不算；keyup 输出 `Stop`。
+    期间敲别的键 → `Cancel` 且那个键放行（修饰键照常拼成 Ctrl+C）；触发键自动连发不算新的一下，
+    吞不吞跟这次按下走（`_swallowTap`）：Alt 按下被吞了，连发也跟着吞——只放连发、抬起又被钩子吞掉，
+    目标程序就只见按下不见抬起，Alt 会一直卡着（浏览器里点链接变 Alt+点击下载）；Ctrl/Shift 按下放行，连发也放行；keyup 输出 `Stop`。
     Toggle 档：按下记 `_armed`、keyup 才切换开停（按住不放的连发不算新的一下）。
   - 裸键/组合键：Hold 档 keydown 吞掉并 `Start`，连发吞掉（`Holding` 期间同 vk 返回 `(true, None)`）；敲别的键 `Cancel` 放行；keyup `Stop`。
     Toggle 档每按一下切换，用 `_repeatVk` 认出连发。
   - 录音途中（`Holding`/`Active`）按 Esc → `Cancel` 并吞掉，除非触发键本身就是 Esc。
-  - 取消/超时后 `_ignoreUntilUp` 记住还按着的触发键：连发吃掉（非 tap）或放行（tap），直到 keyup 清零，免得下一次连发又开一段。
+  - 取消/超时后 `_ignoreUntilUp` 记住还按着的触发键：连发吃掉（非 tap，或按下被吞的 tap 如 Alt）或放行（按下放行的 tap 如 Ctrl/Shift），
+    直到 keyup 清零，免得下一次连发又开一段，也保证被吞的按下和抬起成对（`_swallowTap` 保留到 keyup）。
   - `Abort()`（切前台、打开设置、停用、退出、到点自动收尾）复位但记住 `_ignoreUntilUp`；`Reset()`（设置改了）清零全部。
 - **调度** `Speech/VoiceInputManager.cs`：钩子线程只调 `VoiceHotkey` 并把动作 `_post` 回界面线程（`Program.Post` 走 `BeginInvoke`）；
   开麦、连豆包、上屏全在界面线程。`Configure(settings, apiKey)` 在启动和每次保存设置后调用；关掉开关就 `CancelSession`。
@@ -576,6 +589,10 @@ src/BobIme.Shell/bin/Debug/net10.0-windows/BobIme.Shell.exe           # 常驻�
   紧接着由注入上屏中文」之后没有重算字体回退。Word 和 Qoder 走各自的文本渲染，不受影响。
   别再往码表、代理对、`SendInput` 通路上找，那边查过都是对的。
 - 提权窗口里收不到键：低级钩子被 UIPI 挡住，管理员权限运行的程序得另想办法。
+- **低级钩子会被系统静默摘掉**：回调超过 `LowLevelHooksTimeout` 就摘，应用收不到通知，
+  托盘还亮着中文却只能打英文。2026-12-18 晚遇上过一次，重启实例即好，根因没坐实；
+  最可疑的跨进程 UIA 光标查询已挪出 UI 线程并加 80 ms 超时（见「候选窗定位」）。
+  UI 线程上新加的同步跨进程调用同样得守住这个预算，否则还会复发。
 - **默认输入语言得是「英语(美国)」**，装完先改（README「安装」第 2 步）。两条原因：编码字符按物理键位取
   （`(char)('a' + key.Vk - VirtualKey.A)`，`src/BobIme.Shell/ImeController.cs:172`），换成非 QWERTY 布局码就乱了；
   默认布局留给微软拼音那类系统输入法，它会和钩子两边同时组字。

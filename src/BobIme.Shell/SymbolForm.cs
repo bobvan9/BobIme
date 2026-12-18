@@ -37,6 +37,7 @@ internal sealed class SymbolForm : FloatingForm
     private bool _hoverClose;
     private bool _dragging;
     private Point _dragAt;
+    private int _showSerial;
 
     public SymbolForm()
     {
@@ -48,13 +49,43 @@ internal sealed class SymbolForm : FloatingForm
     public void ShowAt(PanelPlacement placement)
     {
         RebuildLayout();
+        var serial = ++_showSerial;
         var position = placement == PanelPlacement.Caret
-            ? CaretLocator.Locate(ClientSize, Handle)
+            ? CaretLocator.Locate(ClientSize, Handle, caret => OnLateCaret(serial, caret))
             : CaretLocator.Center(ClientSize);
         Native.SetWindowPos(
             Handle, Native.HWND_TOPMOST, position.X, position.Y, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         Show();
         Invalidate();
+    }
+
+    /// <summary>UIA 查询超时后，结果晚到时从后台线程回调进来；面板还开着、没被再次打开顶掉，就按光标挪过去。</summary>
+    private void OnLateCaret(int serial, Point? caret)
+    {
+        if (caret is not { } point)
+        {
+            return;
+        }
+
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (serial != _showSerial || !Visible)
+                {
+                    return;
+                }
+
+                var position = CaretLocator.LocateFromCaret(ClientSize, Handle, point);
+                Native.SetWindowPos(
+                    Handle, Native.HWND_TOPMOST, position.X, position.Y, 0, 0,
+                    Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            });
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            // 面板已经销毁（进程退出途中），没地方摆了。
+        }
     }
 
     private void RebuildLayout()

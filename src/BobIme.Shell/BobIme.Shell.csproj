@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\BobIme.Core\BobIme.Core.csproj" />
+    <InternalsVisibleTo Include="BobIme.Core.Tests" />
   </ItemGroup>
 
   <ItemGroup>

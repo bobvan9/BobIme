@@ -35,6 +35,7 @@ public sealed class VoiceHotkey
     private uint _triggerVk;
     private uint _ignoreUntilUp;
     private uint _repeatVk;
+    private bool _swallowTap;
 
     private enum State
     {
@@ -129,9 +130,11 @@ public sealed class VoiceHotkey
             }
 
             // 取消之后触发键还按着：自动连发的 keydown 吃掉（裸键/组合键原本就吞）或放行（修饰键），直到它抬起。
+            // 单敲 Alt 这类按下被吞掉的修饰键，连发也得跟着吞：只把连发放出去、抬起又被钩子吞掉，
+            // 目标程序就只见按下不见抬起，Alt 会一直「卡着」（浏览器里点链接变成 Alt+点击下载）。
             if (_ignoreUntilUp != 0 && key.Vk == _ignoreUntilUp)
             {
-                return new VoiceHotkeyResult(!trigger.IsTap, VoiceHotkeyAction.None);
+                return new VoiceHotkeyResult(!trigger.IsTap || _swallowTap, VoiceHotkeyAction.None);
             }
 
             // 录音途中按 Esc 是取消；触发键自己就是 Esc 时让给下面的正常逻辑。
@@ -156,6 +159,7 @@ public sealed class VoiceHotkey
             if (_ignoreUntilUp != 0 && key.Vk == _ignoreUntilUp)
             {
                 _ignoreUntilUp = 0;
+                _swallowTap = false;
                 return default;
             }
 
@@ -190,10 +194,10 @@ public sealed class VoiceHotkey
     {
         if (key.Vk == trigger.Vk)
         {
-            // 按住说话的自动连发不算新的一下。
+            // 按住说话的自动连发不算新的一下；按下被吞掉的（Alt）连发也得跟着吞，理由同 OnKeyDown 里的忽略分支。
             if (_state == State.Holding)
             {
-                return default;
+                return new VoiceHotkeyResult(_swallowTap, VoiceHotkeyAction.None);
             }
 
             if (_mode == VoiceTriggerMode.Hold)
@@ -202,11 +206,13 @@ public sealed class VoiceHotkey
                 _triggerVk = key.Vk;
                 _armed = false;
                 // Ctrl、Shift 单按不碍事，放行；Alt 会去激活菜单栏，得吞。
-                return new VoiceHotkeyResult(!IsHarmlessModifier(key.Vk), VoiceHotkeyAction.Start);
+                _swallowTap = !IsHarmlessModifier(key.Vk);
+                return new VoiceHotkeyResult(_swallowTap, VoiceHotkeyAction.Start);
             }
 
             // 按一下开始档：等抬起才算轻点，按住再碰别的键就是组合键。
             _armed = true;
+            _swallowTap = false;
             return default;
         }
 
@@ -234,6 +240,7 @@ public sealed class VoiceHotkey
         {
             _state = State.Idle;
             _triggerVk = 0;
+            _swallowTap = false;
             return new VoiceHotkeyResult(false, VoiceHotkeyAction.Stop);
         }
 
@@ -315,6 +322,7 @@ public sealed class VoiceHotkey
         _triggerVk = 0;
         _ignoreUntilUp = 0;
         _repeatVk = 0;
+        _swallowTap = false;
     }
 
     private static bool IsHarmlessModifier(uint vk) =>

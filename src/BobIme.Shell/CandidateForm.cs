@@ -50,6 +50,7 @@ internal sealed class CandidateForm : FloatingForm
     private int _hover;
     private int _arrowBoxHeight;
     private bool _relocateRequested;
+    private int _relocateSerial;
 
     /// <summary>鼠标点了翻页箭头，参数是往后还是往前。</summary>
     public event Action<bool>? PageRequested;
@@ -68,13 +69,18 @@ internal sealed class CandidateForm : FloatingForm
     /// <summary>
     /// 前台换了程序：窗口里还留着半截编码、窗却停在旧程序那边，下一次刷新按新光标重定位一次。
     /// 不直接在这儿定位，是因为换前台的这一刻不一定有新编码要显示。
+    /// 定位序号跟着往前挪一格：还在路上的那次旧 UIA 查询，结果晚到了也不再认领。
     /// </summary>
-    public void RequestRelocate() => _relocateRequested = true;
+    public void RequestRelocate()
+    {
+        _relocateRequested = true;
+        _relocateSerial++;
+    }
 
     public void ShowComposition(string buffer, IReadOnlyList<Candidate> candidates, int page, int pages)
     {
         // 只有窗口还没露出来（或前台换过）才按光标定位：同一条编码往下打光标不动，
-        // 每键重定位只会把跨进程问 UIA 的钱堆到主线程上，快打时就是候选窗滞后的来源。
+        // 每键重定位只会把跨进程问 UIA 的钱一遍遍堆上主线程，快打时就是候选窗滞后的来源。
         var relocate = _relocateRequested || !Visible;
         _relocateRequested = false;
         _buffer = buffer;
@@ -113,7 +119,7 @@ internal sealed class CandidateForm : FloatingForm
             ? new Rectangle(arrowLeft + ArrowCell, Inset, ArrowCell, arrowHeight) : Rectangle.Empty;
 
         var position = relocate
-            ? CaretLocator.Locate(ClientSize, Handle, Placement)
+            ? LocateRelocated()
             : CaretLocator.Keep(Location, ClientSize);
         Native.SetWindowPos(
             Handle, Native.HWND_TOPMOST, position.X, position.Y, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
@@ -122,6 +128,45 @@ internal sealed class CandidateForm : FloatingForm
         if (!Visible)
         {
             Show();
+        }
+    }
+
+    /// <summary>
+    /// 起新编码时定位。UIA 光标查询挂在后台线程上、UI 线程只等一小段；等超时的那一下先用兜底位置摆，
+    /// 查询晚点回来再按光标重摆一次。序号用来认出「这还是同一次定位」：中途起了新编码或换了前台就作废。
+    /// </summary>
+    private Point LocateRelocated()
+    {
+        var serial = ++_relocateSerial;
+        return CaretLocator.Locate(ClientSize, Handle, Placement, caret => OnLateCaret(serial, caret));
+    }
+
+    /// <summary>UIA 查询超时后，结果晚到时从后台线程回调进来；转回 UI 线程，还在同一次定位里就挪过去。</summary>
+    private void OnLateCaret(int serial, Point? caret)
+    {
+        if (caret is not { } point)
+        {
+            return;
+        }
+
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (serial != _relocateSerial || !Visible || Placement != CandidatePlacement.Caret)
+                {
+                    return;
+                }
+
+                var position = CaretLocator.LocateFromCaret(ClientSize, Handle, point);
+                Native.SetWindowPos(
+                    Handle, Native.HWND_TOPMOST, position.X, position.Y, 0, 0,
+                    Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            });
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            // 窗口已经销毁（进程退出途中），没地方摆了。
         }
     }
 

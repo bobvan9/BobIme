@@ -7,18 +7,36 @@ internal static class CaretLocator
     private const int OffsetY = 4;
     private const int Margin = 8;
 
-    /// <summary>贴着光标摆：优先系统光标，取不到退到鼠标，最后落到工作区左下。</summary>
-    public static Point Locate(Size windowSize, nint self)
+    /// <summary>UI 线程为一次 UIA 查询最多等这么久（毫秒）；系统摘钩的 LowLevelHooksTimeout 以秒计，要远远小于它。</summary>
+    private const int UiaWaitMs = 80;
+
+    private static readonly CaretProbe UiaProbe = new(
+        () => UiaCaret.TryCaret(out var position) ? (true, position) : (false, default), UiaWaitMs);
+
+    /// <summary>
+    /// 贴着光标摆：优先系统光标，其次去问 UIA，取不到退到鼠标。
+    /// <paramref name="onLateCaret"/> 只在 UIA 查询等超时、结果晚到时在后台线程上被调用（没取到给 <c>null</c>），
+    /// 调用方自己转回 UI 线程，用 <see cref="LocateFromCaret"/> 决定要不要把窗口挪过去。
+    /// </summary>
+    public static Point Locate(Size windowSize, nint self, Action<Point?>? onLateCaret = null)
     {
         var work = WorkArea();
-        return Place(windowSize, self, CaretAnchor(work), work);
+        return Place(windowSize, self, CaretAnchor(work, onLateCaret), work);
     }
 
     /// <summary>按设置里的候选窗位置摆。</summary>
-    public static Point Locate(Size windowSize, nint self, CandidatePlacement placement)
+    public static Point Locate(
+        Size windowSize, nint self, CandidatePlacement placement, Action<Point?>? onLateCaret = null)
     {
         var work = WorkArea();
-        return Place(windowSize, self, AnchorFor(placement, windowSize, work), work);
+        return Place(windowSize, self, AnchorFor(placement, windowSize, work, onLateCaret), work);
+    }
+
+    /// <summary>晚到的 UIA 光标结果重摆一次：按当前窗口尺寸、走「贴着光标」那套规则重新算位置。</summary>
+    public static Point LocateFromCaret(Size windowSize, nint self, Point caret)
+    {
+        var work = WorkArea();
+        return Place(windowSize, self, new Point(caret.X, caret.Y + OffsetY), work);
     }
 
     private static Point Place(Size windowSize, nint self, Point anchor, Rectangle work)
@@ -54,24 +72,34 @@ internal static class CaretLocator
             work);
     }
 
-    private static Point AnchorFor(CandidatePlacement placement, Size size, Rectangle work) => placement switch
+    private static Point AnchorFor(
+        CandidatePlacement placement, Size size, Rectangle work, Action<Point?>? onLateCaret) => placement switch
     {
         CandidatePlacement.Mouse => MouseAnchor(work),
         // 钉在右下角：右下角是窗子自己的右上对齐点，减去宽高才落到工作区里。
         CandidatePlacement.BottomRight => new Point(
             work.Right - size.Width - Margin, work.Bottom - size.Height - Margin),
-        _ => CaretAnchor(work),
+        _ => CaretAnchor(work, onLateCaret),
     };
 
-    private static Point CaretAnchor(Rectangle work)
+    private static Point CaretAnchor(Rectangle work, Action<Point?>? onLateCaret)
     {
         if (TryCaret(out var caret))
         {
             return new Point(caret.X, caret.Y + OffsetY);
         }
 
-        // 浏览器、Electron 这些不建系统光标，问 UIA 要；再取不到才落到鼠标。
-        return UiaCaret.TryCaret(out var focused) ? new Point(focused.X, focused.Y + OffsetY) : MouseAnchor(work);
+        // 浏览器、Electron 这些不建系统光标，问 UIA 要。跨进程 UIA 查询挂在后台线程上跑、这里只等一小段：
+        // 留在 UI 线程上卡住会把低级键盘钩子的回调拖过系统超时，钩子会被静默摘掉。
+        // 等不到就先用鼠标位兜底；结果晚到了再经 onLateCaret 通知调用方重摆。
+        if (UiaProbe.TryGet(
+                out var found, out var focused,
+                onLateCaret is null ? null : (ok, point) => onLateCaret(ok ? point : null)))
+        {
+            return found ? new Point(focused.X, focused.Y + OffsetY) : MouseAnchor(work);
+        }
+
+        return MouseAnchor(work);
     }
 
     private static Point MouseAnchor(Rectangle work) =>

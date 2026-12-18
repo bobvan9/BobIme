@@ -13,6 +13,7 @@ public class VoiceTests
 {
     private const uint LCtrl = 0xA2;
     private const uint LAlt = 0xA4;
+    private const uint RAlt = 0xA5;
     private const uint Esc = 0x1B;
     private const uint F2 = 0x71;
     private const uint K = 0x4B;
@@ -290,6 +291,60 @@ public class VoiceTests
 
         Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.Start), hotkey.OnKeyDown(Key(LAlt)));
         Assert.Equal(new VoiceHotkeyResult(false, VoiceHotkeyAction.Stop), hotkey.OnKeyUp(Key(LAlt)));
+    }
+
+    [Fact]
+    public void TapHold_AltRepeatsStaySwallowedSoTheTargetNeverSeesAHalfPress()
+    {
+        var hotkey = NewHotkey();
+        hotkey.Trigger = KeyBinding.TapOf(RAlt);
+
+        Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.Start), hotkey.OnKeyDown(Key(RAlt)));
+        // 按住说话时 Alt 的自动连发也得吞：只把连发放出去、抬起又被钩子吞掉，
+        // 目标程序就只见按下不见抬起，Alt 会一直卡着。
+        Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.None), hotkey.OnKeyDown(Key(RAlt)));
+        Assert.Equal(new VoiceHotkeyResult(false, VoiceHotkeyAction.Stop), hotkey.OnKeyUp(Key(RAlt)));
+        Assert.False(hotkey.IsRecording);
+    }
+
+    [Fact]
+    public void TapHold_CancelledAlt_StillSwallowsRepeatsUntilReleased()
+    {
+        var hotkey = NewHotkey();
+        hotkey.Trigger = KeyBinding.TapOf(RAlt);
+
+        // 按住 Alt 说话时敲了别的键：这次说话作废，但 Alt 还按着，连发照吞。
+        hotkey.OnKeyDown(Key(RAlt));
+        Assert.Equal(new VoiceHotkeyResult(false, VoiceHotkeyAction.Cancel), hotkey.OnKeyDown(Key(0x43)));
+        Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.None), hotkey.OnKeyDown(Key(RAlt)));
+        Assert.Equal(default, hotkey.OnKeyUp(Key(RAlt)));
+
+        // Esc 取消、外部 Abort 同理。
+        hotkey.OnKeyDown(Key(RAlt));
+        Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.Cancel), hotkey.OnKeyDown(Key(Esc)));
+        Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.None), hotkey.OnKeyDown(Key(RAlt)));
+        Assert.Equal(default, hotkey.OnKeyUp(Key(RAlt)));
+
+        hotkey.OnKeyDown(Key(RAlt));
+        hotkey.Abort();
+        Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.None), hotkey.OnKeyDown(Key(RAlt)));
+        Assert.Equal(default, hotkey.OnKeyUp(Key(RAlt)));
+
+        // 松开以后一切复位：再按一下是全新的一次。
+        Assert.Equal(new VoiceHotkeyResult(true, VoiceHotkeyAction.Start), hotkey.OnKeyDown(Key(RAlt)));
+    }
+
+    [Fact]
+    public void TapToggle_AltWholePressPassesThrough_SoRepeatsAreNotSwallowed()
+    {
+        var hotkey = NewHotkey();
+        hotkey.Trigger = KeyBinding.TapOf(RAlt);
+        hotkey.Mode = VoiceTriggerMode.Toggle;
+
+        // 按一下开始档按下就放行：目标程序见到按下，也会见到连发和抬起，不用吞。
+        Assert.Equal(default, hotkey.OnKeyDown(Key(RAlt)));
+        Assert.Equal(default, hotkey.OnKeyDown(Key(RAlt)));
+        Assert.Equal(new VoiceHotkeyResult(false, VoiceHotkeyAction.Start), hotkey.OnKeyUp(Key(RAlt)));
     }
 
     [Fact]
