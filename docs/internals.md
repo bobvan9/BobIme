@@ -210,7 +210,7 @@
   `FocusGate.Verdict` 只挡说得很死的：有 TextPattern 先放行（终端这类 Text 区带 TextPattern）；没有时
   控制类型在非文本名单（Button/Calendar/CheckBox/Hyperlink/Image/ListItem/Menu/MenuItem/RadioButton/TabItem/
   Text/TreeItem/SplitButton 等）才挡；Edit/Document/ComboBox/Pane/Custom/List/DataItem/DataGrid/Window/Group
-  等收文本或含糊的类型放行；问不到（`null`）是 `Unknown`，不改原判。
+  等收文本或含糊的类型放行；问不到（`null`）是 `Unknown`，也按放行处理（见下面「非文本闸卡死」）。
   `FocusProbe` 在专用 MTA 线程上问 `Uia.FocusedElement → TextPatternOf → ControlTypeOf`
   （`Element.GetCurrentPropertyValue(30003, out VARIANT)`，槽位 8 改成返回 HRESULT），答案 `Post` 回 UI 线程
   按代数（`_foregroundSerial`）核对，过期的丢。只对规则表不管的窗口装闸（`rule is null`）：
@@ -232,6 +232,25 @@
   之后没有真前台事件来松闸，A 就一直不组码，直到再点 A 来一条真事件（真切换时探针里 `same=True`）。
   修法：`OnForegroundChanged` 在自家 NOACTIVATE 浮层过滤之后核一道 `hwnd != Native.GetForegroundWindow()` 直接返回；
   顺带也挡住后台事件误取消语音、误改 `_lastUserForeground` 与按程序定档的顶档/还档。
+- **非文本闸卡死**（2026-12-19 晚「当前窗口能打英文字母，但怎么按 Shift 都切不回中文，去点一下右下角的托盘图标再点回来才行」）：
+  `ForegroundGate.NonText` 一旦进去，只有焦点询问的回执能把它扳回 `Compose`；`OnTapKey` 在闸 != Compose 时直接 `return`，
+  所以 Shift 单敲被悄悄拦掉、字母全按放行直出；点托盘让前台变成 `Shell_TrayWnd`（shell 窗口走 `OnForegroundChanged` 的同步分支置
+  `Compose`），再点回来就恢复——和现象完全对得上（PassThrough 不可能：规则表里没有 Qoder；Hidden 时按键根本到不了编辑器）。
+  能卡住的三个口子：① `FocusProbe` 原来只有一条 worker 线程、无超时，卡在目标进程的跨进程 UIA 调用里时后面的询问全部排队没回执
+  （UIA 核心按 provider 串行，`CaretProbe` 的查询也可能一起堵）；② 旧代码 `Unknown` 回执直接 `return` 保持原判，NonText 下问不到就永远出不来；
+  ③ 每次重问都 `++_foregroundSerial`，正在跑的那一单回执对不上代数被丢，得等最新那条回执。现场没留下日志（当时没有闸门日志）。
+  修法：`ApplyFocusVerdict` 里 `Unknown` 与 `Allow` 一样回 `Compose`；`StartFocusProbe` 记下 `_unansweredProbeSince`（回执到了归零），
+  `OnKeyDown` 在 NonText 下发现悬着的询问已超过 `FocusGate.UnansweredMs`（2000 ms）就记日志、当场按放行处理并让这一键照常组码
+  （只在有询问悬着时才算超时，真在按钮上打字时每次补问都有 Block 回执，不会被误放行）；`FocusProbe` 加看门狗：一单跑超过
+  `HungMs`（1500 ms）下一单另起线程接手（代号 `_generation`，旧线程回来发现代号不是自己就退出、答案不上报；同时最多 `MaxWorkers` = 3 条）；
+  回执改带控件类型/是否 TextPattern/耗时（`FocusAnswer`），日志才写得出依据。
+  新增输入排查日志 `InputLog`：`%APPDATA%\BobIme\input-yyyy-MM-dd.log`（和语音/翻译日志一样按天、256 KB 轮转、留 7 天，启动时也记版本行）：
+  前台换成（窗口描述 + 规则/闸）、被忽略的前台事件（自家浮层 / 假前台，节流 3 s）、焦点判定（判定 + 依据 + 耗时 + 代数，闸变必记、否则 3 s 节流）、
+  单敲切档（切到哪档 / 被哪一档闸拦）、非文本闸超时放行、探针换线程；不记敲的字、不含任何 Key。
+  单测 `FocusProbeTests` 5 条（答案带耗时、异常算 Unknown 且线程续用、顶替排队、卡住换线程且旧答案不上报、线程数封顶）
+  + `FocusGateTests.PendingExpired` 2 条，共 651。活体（debug 构建 + 冒烟窗 `FgSmoke.exe` TextBox）：前台切成 FgSmoke → 判定放行
+  （带 TextPattern，0 ms）→ 单敲切档 → 英文，打 `abc` 原样进框 → 单敲切档 → 中文，`g` 被吞、框里仍 `abc`（候选窗被系统报成前台，
+  日志记了「忽略前台事件：自家不抢焦点的浮层」）→ `1` 上屏「一」，框里 `abc一`；关窗后前台回 Qoder，日志逐条对得上。
 - 开机时已经在前台的那个窗口不等事件，构造函数里自己补一次 `OnForegroundChanged`。
 - 表为空等于没这个功能；`FocusWatcher` 装不上也只是规则表不生效，输入法本身照常用。
 
@@ -379,7 +398,7 @@
 - 「翻译」页的「翻译」「豆包翻译」两块：开关、截图翻译快捷键、翻译窗口快捷键（两个都是 `KeyBox(anyKey: false)`，只收带修饰键的组合）、翻译语言下拉（`LangOption`：`auto` 加 32 种语言）、API Key。
   API Key 和语音的待遇一样：单独填一次、`WriteControls` 不碰，保存时比较新旧值写 `TranslateCredential.FilePath`（`%APPDATA%\BobIme\translate-key.txt`），写失败同样弹框说明。
   保存前查 `draft.TranslateEnabled && TranslateApiKey.Length == 0`，没填就拦下并跳到 `_translatePage`、焦点放到 `_translateApiKey`。
-  两种凭证文件的落盘和日志追加抽成了共用件 `CredentialFile` / `FileLog`，`VoiceCredential` / `VoiceLog` 与 `TranslateCredential` / `TranslateLog` 只是各给各的文件名。
+  两种凭证文件的落盘和日志追加抽成了共用件 `CredentialFile` / `FileLog`，`VoiceCredential` / `VoiceLog` 与 `TranslateCredential` / `TranslateLog` 只是各给各的文件名；输入闸门的 `InputLog`（`input-yyyy-MM-dd.log`）同样走 `FileLog.AppendDated`。
 - 「测试麦克风」（`Speech/MicrophoneTest.cs`）：语音页「麦克风」行的按钮，点一下开麦录 `DurationMilliseconds`（3 秒），
   期间按钮置灰、50 ms 的 `Timer` 拿 `MicrophoneTest.Level` 刷旁边的 `MicMeter` 电平条（0–1，空槽到满格，音量口径同 `VoiceLevel`），
   到点自动 `Finish()`。`Record` 在抓音线程里锁着累计块数、字节数、峰值和平均电平；`Judge` 只看三样：
@@ -604,12 +623,12 @@
   左键拖动（≥8px 才算数）、右键 / Esc / 失去焦点（`OnDeactivate`）取消。框选层、结果层和提示条都挂钩子放行名单（见「钩子与注入事件」）。
   `OnOverlaySelected` 在关框选层之前先记下 `overlay.RectangleToScreen(region)` 当结果层的屏幕位置（多显示器、缩放都跟虚拟屏坐标一致）。
 - **排版计算** `TranslateLayout.cs`（`public static`，可单测）：
-  - `IsNoOp(block)`：译文去空白后和原文相同（忽略大小写）→ 不画；`IsDrawable(block, image)` = 非无改动、像素框宽高 ≥4（原文字号不参与过滤，译文统一 9pt）；`UndrawableReason(block, image)` 逐条列出被挡原因（译文同原文 / 框 W×Hpx，多条用 `+` 连，能画为空串），`DescribeUndrawable(blocks, image)` 拼成「块1：…；块2：…」给「没有可画的」日志用；`Drawable(blocks, image)` 过滤出可画列表，并把模型重复报的同一段合并掉：去空白后译文有包含关系、长度比 ≥60%、像素框重叠 ≥ 较小块的 8% 视为重复，只留译文更长（一样长留框更大）的那块（模型偶尔把合并过的整段又单独给其中一行再报一遍，两层叠着画会把译文盖花）。
-  - `OverlayFontPt = 9`、`OverlayFontPx(dpiY) = 9 × dpiY / 72`：结果层所有译文统一用 9pt，完全忽略模型报的 `FontSizePx` 和原文字号（`FontSizePx` 仍照常解析保留）。按屏幕 DPI 换成 GDI+ Pixel 像素（96 DPI 12px / 120 DPI 15px），排版和绘制共用同一个像素字号，不会因两边 `Graphics` 的 DPI 不同错位。**不缩字**，放不下靠右扩/滚动条。
-  - `GrowToMinHeight(box, minHeight, bounds)`：原框比一行译文还矮时（小字原框），以原框中心为基准把高度撑到 `minHeight` 并夹在图片范围内，避免固定 9pt 后裁掉半行。
+  - `IsNoOp(block)`：译文去空白后和原文相同（忽略大小写）→ 不画；`IsDrawable(block, image)` = 非无改动、像素框宽高 ≥4（原文字号不参与过滤，译文默认 12pt、原框放不下一行 12pt 时用 9pt）；`UndrawableReason(block, image)` 逐条列出被挡原因（译文同原文 / 框 W×Hpx，多条用 `+` 连，能画为空串），`DescribeUndrawable(blocks, image)` 拼成「块1：…；块2：…」给「没有可画的」日志用；`Drawable(blocks, image)` 过滤出可画列表，并把模型重复报的同一段合并掉：去空白后译文有包含关系、长度比 ≥60%、像素框重叠 ≥ 较小块的 8% 视为重复，只留译文更长（一样长留框更大）的那块（模型偶尔把合并过的整段又单独给其中一行再报一遍，两层叠着画会把译文盖花）。
+  - `OverlayFontPt = 12`、`OverlayFallbackFontPt = 9`、`OverlayFontPx(dpiY)` / `OverlayFallbackFontPx(dpiY)` = 磅值 × dpiY / 72：结果层译文默认 12pt，完全忽略模型报的 `FontSizePx` 和原文字号（`FontSizePx` 仍照常解析保留）；只有原框高度连一行 12pt 都放不下（`框高 + 0.5 < 12pt 字体 GetHeight`）才改用 9pt，缩字和溢出/滚动条无关。按屏幕 DPI 换成 GDI+ Pixel 像素（96 DPI 16px/12px，120 DPI 20px/15px），排版和绘制共用同一个像素字号，不会因两边 `Graphics` 的 DPI 不同错位。**不缩字**，放不下靠右扩/滚动条。
+  - `GrowToMinHeight(box, minHeight, bounds)`：原框比一行译文还矮时（小字原框），以原框中心为基准把高度撑到当前字号的 `minHeight` 并夹在图片范围内，避免裁掉半行（先撑高再右扩，否则单行永远判超框、右扩不会成功）。
   - `SampleBackground(bitmap, box)`：取**框内**出现最多的颜色当背景色：先按每通道高 5 位分桶（32³）找主桶，再在主桶里取精确众数（`>>3` 后低 3 位共 512 格）。不用每通道中位数：ClearType 彩边贴着字形会把三通道中位数分别拉偏，纯白底上会盖出淡粉/淡绿/淡灰补丁；纯白或纯色底在无损截图里是重复次数最多的精确颜色。框和图片没交集返回 null（调用方退到模型报的 `bg_color`，再退白）。不取框外一圈：游戏窗口实测模型的框常常贴得很紧、压到上一行文字或深色分隔条上，框外一圈采到的多是相邻内容，会把羊皮纸底色采成深棕、上面再画白字。`ContrastColor(bg)`：按 WCAG 相对亮度（sRGB 线性化 `s ≤ 0.03928 ? s/12.92 : ((s+0.055)/1.055)^2.4`，权重 0.2126/0.7152/0.0722）≥ 0.1791 用黑字，否则白字——黑白对比度相等的分界点；旧的 `0.299R+0.587G+0.114B < 140` 阈值会在中等亮度金棕色羊皮纸上选白字（白字发飘），黑字对比度其实更高。
   - `WrapAtFont(text, width, fontPx, boxHeight, measure)` → `WrappedText(Lines, LineHeight, ContentHeight, Overflows)`：按给定字号折行（**不缩字**），`LineHeight = measure("国Ag", px).Height`，`ContentHeight = LineHeight × 行数`，`Overflows = ContentHeight > 框高 + 0.5`；溢出由结果层加滚动条，块不再被跳过。
-  - `WidthToFitAtFont(text, box, maxWidth, fontPx, measure)` → `float?`：原框在统一字号下溢出时，试着右扩到 ≤ maxWidth，若能在不溢出的前提下放下，二分（24 次、0.05px）找能单屏放下的最小宽度；原框已放得下、或扩满 maxWidth 仍溢出（该滚还得滚）返回 null（结果层保持原框+滚动条，不白扩也不缩字）。
+  - `WidthToFitAtFont(text, box, maxWidth, fontPx, measure)` → `float?`：原框在当前字号下溢出时，试着右扩到 ≤ maxWidth，若能在不溢出的前提下放下，二分（24 次、0.05px）找能单屏放下的最小宽度；原框已放得下、或扩满 maxWidth 仍溢出（该滚还得滚）返回 null（结果层保持原框+滚动条，不白扩也不缩字）。
   - `WrapLines(text, maxWidth, size, measure)`：先按 `\n` 分段；空格不落行首；CJK/全角/假名/谚文（0x2E80–0x9FFF、0xAC00–0xD7AF、0xF900–0xFAFF、0xFF00–0xFFEF）每字可断，拉丁字母/数字连词，整词放不下才拆字；行尾空格 trim。
   - `BlockAt(blocks, image, point)` 倒序命中，没中返回 -1（结果层点击/悬停改用扩宽后的 `DrawnBlock.Box`，`BlockAt` 仍给旧逻辑和单测用）。
 - **调度** `Translate/TranslationManager.cs`（`internal sealed`，`IDisposable`）：
@@ -627,9 +646,9 @@
     `AttachThreadInput(当前线程, 前台的线程)` + `BringWindowToTop` + `SetForegroundWindow` + `Activate`，再从热键/托盘这种后台触发的场景拿回键盘焦点。
   - `Dispose`：取消 `_pendingShot`、关框选层、关结果层、关提示条、关翻译窗口、取消钩子放行。
 - **结果层** `TranslateOverlayForm`（「截图翻译」，无边框、TopMost、铺满框选区域的屏幕矩形，持有框选位图并在 `Dispose` 时释放）：
-  - 构造时排版：每个可画块用 `ToPixelRect` 得框（裁到图内），背景色 `SampleBackground ?? bg_color ?? 白`（行格式没有 `bg_color`，靠采样）；文字色用模型报的 `text_color`，与背景色差（|ΔR|+|ΔG|+|ΔB|）< 90 时改用 `ContrastColor(背景)`（行格式没有 `text_color`，直接走 `ContrastColor`）；字号统一用 `OverlayFontPx` 算出的 9pt（**不缩字、不按原文字号跳块**）。先按原框宽 `WrapAtFont` 排；溢出时 `WidthToFitAtFont` 试着右扩（右边界取图片右缘、其他可画块左缘减 `CoverInflate`、以及从 `框右 + CoverInflate` 向右逐列扫描覆盖区竖带（`|Δ通道| ≤ 40` 算背景；连续 ≤ 8px 的非背景像素视为漏掉的标点/残影允许盖掉，更长的挡住）三者的较小值），能在统一字号下单屏放下就右扩到最小够用宽度；框高不足一行再用 `GrowToMinHeight` 撑到行高。仍溢出且不止一行 → 滚动块：文本按 `框宽 - ScrollbarReserve(11px)` 重新折行，视口裁在框内，右侧画 5px 宽竖向滚动条（轨道 inset 2px、淡前景色；滑块半透明前景色、最少 16px 高），滚动范围 `ContentHeight - 框高`；单行且行高略超框高的不滚动、顶对齐画。最终覆盖矩形由框外扩 2px（`CoverInflate`，1px 实测会漏出词尾/上一行残留）；字体统一 Microsoft YaHei UI `GraphicsUnit.Pixel`，像素大小 = `OverlayFontPx(屏幕 DPI)`，只缓存常规/粗体两种（粗体仍按 `bold` 区分字重，字号完全相同），行高 `font.GetHeight`；不滚动的块在框内垂直居中、左对齐框左，可滚动块从框顶按 `ScrollOffset` 上移裁切。
+  - 构造时排版：每个可画块用 `ToPixelRect` 得框（裁到图内），背景色 `SampleBackground ?? bg_color ?? 白`（行格式没有 `bg_color`，靠采样）；文字色用模型报的 `text_color`，与背景色差（|ΔR|+|ΔG|+|ΔB|）< 90 时改用 `ContrastColor(背景)`（行格式没有 `text_color`，直接走 `ContrastColor`）；采样得到的前景/背景样式按 `TranslateBlock` 值缓存（`_styles`），同一块只在首次出现时采样一次，流式后续更新（含最终整份结果重新解析出的等值块）直接复用。字号默认用 `OverlayFontPx` 算出的 12pt（**不缩字、不按原文字号跳块**）；只有原框高度连一行 12pt 都放不下（`框高 + 0.5 < 12pt 字体 GetHeight`）才改用 `OverlayFallbackFontPx` 的 9pt——缩字只看一行放不放得下，和溢出/滚动条无关。排版按选定字号：先按原框宽 `WrapAtFont` 排；框高不足一行先 `GrowToMinHeight` 撑到当前字号行高（先撑高再右扩）；溢出时 `WidthToFitAtFont` 试着右扩（右边界取图片右缘、其他可画块左缘减 `CoverInflate`、以及从 `框右 + CoverInflate` 向右逐列扫描覆盖区竖带（`|Δ通道| ≤ 40` 算背景；连续 ≤ 8px 的非背景像素视为漏掉的标点/残影允许盖掉，更长的挡住）三者的较小值），能在当前字号下单屏放下就右扩到最小够用宽度。仍溢出且不止一行 → 滚动块：文本按 `框宽 - ScrollbarReserve(11px)` 重新折行，视口裁在框内，右侧画 5px 宽竖向滚动条（轨道 inset 2px、淡前景色；滑块半透明前景色、最少 16px 高），滚动范围 `ContentHeight - 框高`；单行且行高略超框高的不滚动、顶对齐画。最终覆盖矩形由框外扩 2px（`CoverInflate`，1px 实测会漏出词尾/上一行残留）；字体统一 Microsoft YaHei UI `GraphicsUnit.Pixel`，像素大小按屏幕 DPI 由 `OverlayFontPx` / `OverlayFallbackFontPx` 换算，按（粗体, 字号）缓存常规/粗体 × 12pt/9pt 四种组合（粗体仍按 `bold` 区分字重），行高 `font.GetHeight`；不滚动的块在框内垂直居中、左对齐框左，可滚动块从框顶按 `ScrollOffset` 上移裁切。
   - `OnPaint`：`DrawImageUnscaled(_crop, 0, 0)` 打底；逐块先用背景色填覆盖矩形，再 `SetClip(框)` 里 `DrawString(GenericTypographic + NoWrap)` 逐行画译文（起点 `DrawnBlock.TextStartY`：不滚动居中、可滚动 `框顶 - ScrollOffset`），可滚动块再画轨道和滑块；最后画药丸：提示默认「点击某块文字复制译文　Esc / 右键关闭」（窄于 560px 用短句「点击复制译文　Esc 关闭」），1.8 s 临时换成「已复制：<摘录 24 字>」「已复制全部译文」「复制失败：剪贴板被别的程序占用了」。提示条（连同右上角「复制全部」，宽 ≥560 且横向不挤到提示时才显示）在上、下两侧里选与已画块框总重叠面积更小的一侧（上边距/下边距 10px）；画面顶部有字时自动落到底部，不再压住标题。  - 药丸外观（2026-12-19 晚改）：浅色半透明白底 `#F2FFFFFF` + 1px 细灰边 `#261F1F1F` + y+2 轻阴影 + 深字 `InkColor`，出错 toast 用淡红底 `#F8FFF1F0` + 淡红边 + 深红字 `ErrorColor`；圆角 8px，GDI+ `MeasureString`/`DrawString` + `GenericTypographic + NoWrap` 量画（之前黑底白字 `TextRenderer` 画到位图上中文间距错乱、和浅色翻译窗也不搭）。
-  - 流式更新 `UpdateDrawable(blocks)`：先记下当前可滚动块的 `ScrollOffset`，清掉旧排版按新块表重新 `PrepareLayout`（同一块恢复并夹到新范围）+ `Invalidate`，用于边收边画。`_copyAllRect`、`_hintPill` 每帧按同一侧重算。
+  - 流式更新 `UpdateDrawable(blocks)`：按 `TranslateBlock` 值比较旧/新块表的最长公共前缀。完全相同直接返回不重绘；新表是旧表前缀 + 追加块时走 `AppendLayout`，只排版新增块并复用旧 `DrawnBlock`（滚动位置、字体、样式都在），再只对**之前右扩过**且竖向与新增块重叠、`新增块左缘 - CoverInflate < 旧框右缘` 的旧块重排（新表已含全部块，`MaxRightEdge` 结果与整表重建一致）；顺序/内容变化或删块时退回整表 `PrepareLayout`（滚动位置仍按块值保留并夹到新范围），最后 `Invalidate`。`_copyAllRect`、`_hintPill` 每帧按同一侧重算。
   - 交互：左键点某块 → `Clipboard.SetText(译文)`（`ExternalException` → 复制失败提示）；左键点「复制全部」或 `Ctrl+C` → 全部译文按换行拼接；`Esc` / 右键关闭；鼠标在块或按钮上变手型；`OnShown` 抢焦点；`OnActivated` 置 `_activated`，`OnDeactivate` 时若已经激活过且未释放就 `Close()`——点桌面上框选区外任何地方、切到别的窗口都会关掉（流式翻译中途关掉会触发 `FormClosed`，调度层随即 `cts.Cancel()` 取消后半段）；`_activated` 挡掉「刚 Show 还没激活就被 Deactivate 误关」。可滚动块：鼠标滚轮在块上滚（`SystemInformation.MouseWheelScrollLines` 行/格、缺省 3 行，`e.Delta / 120` 格）、拖滑块或点轨道居中跳转后继续拖（`_dragBlock` + `Capture`，松开或失去捕获清掉，滚轮/拖动 `Invalidate`）；滑块与轨道点击不触发复制。
 - **提示条** `TranslateNoticeForm`：无边框 TopMost 小胶囊，`OnLoad` 把窗口 `Region` 裁成圆角 8px，`OnPaint` 画同色细边；浅色底（普通白底 `InkColor` 字，出错淡红底 `#FFF4F3` + 深红字），不再是黑底白字；标签最多 460px 自动换行、整体 AutoSize；有框选矩形时水平居中在矩形上方 16px，没有时在鼠标下方 24px，都夹在虚拟屏内；左键或 Esc 关闭，`OnShown` 抢焦点。
 - **翻译窗口** `TranslateForm`（「翻译」，2026-12-19 晚重新美化，旧版是系统标题栏 + 原生 `TextBox`/`ComboBox`/`Button` 的朴素样式）：
@@ -650,12 +669,13 @@
   日志埋点：启动版本行、框选尺寸与发给的模型名、截图翻译成功（尺寸、PNG 大小、块数、tokens、耗时、首字延迟）、返回 0 块、没有可画的（目标语言与逐块过滤原因：译文同原文/框尺寸）、翻译窗口成功（目标语言、字数、tokens、耗时、首字延迟）、失败（HTTP 状态、业务码、流事件摘录/截断响应摘录 120 字）、异常、没填 Key；不记 Key 和图片字节。
 - **托盘菜单**：「截图翻译」「翻译…」直接调 `BeginScreenshot` / `ShowWindow`；`Program.RefreshTranslateMenu()` 按 `_settings.TranslateEnabled` 设两项的 `Visible`（`SyncStatus` 里每次刷新），设置里没勾「启用翻译」时托盘菜单里不显示这两项；Key 没填的提示仍留着兜底。
 - 单测在 `tests/BobIme.Core.Tests/TranslateTests.cs`（语言表与归一、自动目标与 `LooksChinese`、提示词、请求体（含 `max_tokens`/无 `response_format`/`stream`/`stream_options.include_usage`）、`ParseChatResponse` 成功/错误信封/畸形/空结果、`ParseStreamDelta`（内容/usage/finish_reason、纯 usage 空 choices、错误信封、畸形形状）、`BlockLineStream`（分段增量只吐完整行、`\r\n`、坏行跳过、字高、半行留缓冲）、`ParseBlocks` 行格式（括号/逗号/空格/字高/闭括号后的 `[字高]`/坏行/夹坐标/大数字）与旧 JSON 兜底（围栏/闲话/裸数组/坏块/夹坐标/颜色）、`ParseColor`、错误码与 HTTP 状态翻译、`ParseTranslation`、
-  `TranslateLayout` 的坐标换算/统一 9pt 字号换算与按行高撑框/可画判定与逐块不可画原因/重复块合并/框内主色（含彩边干扰用例）/`ContrastColor`/`WrapAtFont`（保字号折行、溢出判定、不再缩字）/`WidthToFitAtFont`（仅在不滚动时右扩、放不下/满分宽仍溢出/无更宽空间返回 null）/`WrapLines`/`BlockAt`、凭证文件、日志追加/轮转/按天分文件与过期清理、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；真实豆包请求、覆盖层和提示条的实际外观靠临时探针验证，不在单测里跑（探针还核了药丸浅色外观、失焦关闭行为：已激活的覆盖层在另一窗口激活后 `FormClosed`、`UpdateDrawable` 重排块数从 1 变 3、滚动块保字号+滚动条+滚轮/拖动/更新后保留位置、有右向空位的窄块优先右扩不滚动）。
+  `TranslateLayout` 的坐标换算/12pt 默认与 9pt 回退字号换算/按行高撑框/框放不下一行 12pt 才回退 9pt 且溢出仍保持 12pt 加滚动条/可画判定与逐块不可画原因/重复块合并/框内主色（含彩边干扰用例）/`ContrastColor`/`WrapAtFont`（保字号折行、溢出判定、不再缩字）/`WidthToFitAtFont`（仅在不滚动时右扩、放不下/满分宽仍溢出/无更宽空间返回 null）/`WrapLines`/`BlockAt`、结果层增量更新（等值块复用 `DrawnBlock`、背景采样缓存、新增块挡住旧右扩块时只重排受影响旧块、整表重建按块值保留滚动位置）、凭证文件、日志追加/轮转/按天分文件与过期清理、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；真实豆包请求、覆盖层和提示条的实际外观靠临时探针验证，不在单测里跑（探针还核了药丸浅色外观、失焦关闭行为：已激活的覆盖层在另一窗口激活后 `FormClosed`、`UpdateDrawable` 重排块数从 1 变 3、滚动块保字号+滚动条+滚轮/拖动/更新后保留位置、有右向空位的窄块优先右扩不滚动）。
 - **游戏窗口实测（2026-12-19 晚，魔兽世界 `Wow.exe` 窗口化全屏 5076×1392，英文界面）**：产品自己的 `CaptureVirtualScreen`（GDI `CopyFromScreen`）能拍到游戏画面（不是黑屏）；地图与任务日志窗口 1170×610 回 21–22 块约 11–13 s、任务面板 380×610 回 17–18 块约 10–11 s、聊天窗 1020×155 回 7 块约 6.8 s。这轮暴露并修掉的代码问题：框外采样被紧贴的相邻行/深色分隔条污染（`SampleBackground` 改为框内采样，后又改为主色簇众数）、`ContrastColor` 在金黄色羊皮纸上选白字（改 WCAG 相对亮度）、`464 11 569 39 [17] 译文` 这种字高单独括起来的行正则解析错（改正则→手写扫描）、同段又被单独重报一遍叠画（`Drawable` 合并重复块）。**试过但没采用的提示词改动**：加「同一段文字只输出一项…」和「框要完整包住原文…四周各留出一点余量」句子后，同一张地图窗口截图里框的宽度没有稳定改善，还引入新问题——模型把相邻的「返回」按钮译文拼进面包屑（`银月城  返回`）、把 `(Optional)` 和第二行合并后框只盖第一行；所以 `BuildScreenshotPrompt` 维持原样。**仍是模型侧局限**（客户端兜不住，记着别当成回归）：框偏紧时原文词尾漏出（`ck:`、`receive:`）、纯色补丁盖在渐变/纹理羊皮纸和红色按钮上有可见色差、地图上的地名大多被模型跳过、同一术语两次运行译名不一致（全识典册/全卷典籍、玩家坐标/玩家位置、放弃任务/放弃）、偶尔把相邻按钮拼进一项。
 - **截图翻译结果层（2026-12-19 中文→英文 370×280 实测截图）**：暴露三个渲染问题——原框按中文宽度给英文，长译文被缩到 6.5px 且 `Fits=false` 仍靠 clip 画成半截字、同行多个块字号不一致；顶部居中提示药丸压住标题中段；`SampleBackground` 的每通道中位数把纯白底采成淡粉/淡绿补丁。修法：`FitWithinWidth` 在有空间时向右扩宽到保住统一字号（同时用块框和背景像素扫描挡住真正的内容，放过 ≤8px 标点残影）、`Fits=false` 的块跳过不画（后改为不缩字+滚动条，见下条）、提示药丸在上/下两侧按与文字块的总重叠面积自动选边、背景采样改主色簇众数。离屏渲染探针（370×280 合成页）复核：药丸落底不压字、各行统一 9.5px 单行、第二行右侧残留标点被覆盖、纯白底无补丁。
 - **用户五项反馈（2026-12-19 晚）**：①提示条压字 → 药丸上/下按重叠面积选边；②字号忽大忽小/太小 → `FitWithinWidth` 右扩、跳不可放块、主色簇采样；③中译英慢 → 文字与截图两路都改 SSE 流式（首字即显示/首块即上屏），日志补 `首字 ms` 和 usage；④黑底白字条 → 药丸/出错 toast/提示条/框选提示全改浅色半透明白底深字（出错淡红），提示条圆角裁 `Region`；⑤结果层关不掉 → `OnDeactivate` 失焦即关（`_activated` 防误关），关掉时取消流式后半段。探针核过：浅色药丸截图清晰、已激活覆盖层在别的窗口激活后关闭、`UpdateDrawable` 1→3 块，方舟实连流式首字 ~1.2–1.5 s / 总 ~1.6–2.8 s、tokens 正常。
 - **用户追加反馈（2026-12-19 晚）：放不下别缩字，加滚动条**——删掉 `FitText`/`FitWithinWidth`/`MaxLines*` 缩字逻辑与跳过块，改 `WrapAtFont` 保起始字号折行 + `WidthToFitAtFont` 仅在能避免滚动时右扩 + 块内竖向滚动条（滚轮/拖滑块/点轨道）。块太小时不再挤没或缩小，保持原字号滚动查看；单行略超框高不滚、顶对齐。离屏探针：160×40 小块 9 行译文保持 23.5px 字号+滚动条，滚轮 -120 偏移 0→89.5、拖到底到 228.6、`UpdateDrawable` 后滚动位置保留，宽度 90px 但有右向空位的块右扩到 404.6px 单行、不出现滚动条。
 - **用户反馈（2026-12-19 晚）：译文统一字号 9pt**——原来按模型估的原文 `font_size_px` 给每块算 `StartFontPx`，同一屏大标题能画到几十 px、正文十几 px，忽大忽小；现改为所有块统一 `OverlayFontPt = 9`（按屏幕 DPI 换成像素字体），忽略原文字号和模型 `font_size_px`，并去掉按估算字号过滤小字块（只留译文同原文 / 框 <4px 两条过滤）；小字原框装不下一行时用 `GrowToMinHeight` 撑到行高。粗体仍按模型 `bold` 区分字重。
+- **用户反馈（2026-12-19 晚）：截图译文默认字号 9pt → 12pt**——9pt 太小。默认 12pt，只有原框高度连一行 12pt 都放不下才回退 9pt；滚动条只处理译文溢出，和字号选择无关（不是"9pt 能单屏放下就缩 9pt"）。排版顺序：框矮于一行先撑高，溢出再右扩成不滚动单行，仍溢出且多行加滚动条；溢出与否不改字号。字体按（粗体, 12pt/9pt）缓存，短框撑高到当前字号行高。
 - **用户反馈（2026-12-19 晚）：翻译窗口美化 + 文本翻译慢 + 快捷键弹出两个窗口**——翻译窗口按上条重做无边框卡片式界面（探针离屏截图核过 idle/输入/流式/完成/错误/语言浮层与 7px 拉伸命中测试，真实屏幕抓图核过占位字显示）；文本翻译慢拆解见上（模型首字延迟为主，已发布 1.1.23 非流式空等完整句；本地已 SSE 流式且 `TextModel` 换 mini，实测首字/整句约减半）；「两个窗口」用真实 `TranslationManager.ShowWindow()` 探针连续触发只有 1 个 `TranslateForm`，复用逻辑正常，现有代码路径无法复现。
 
 ## 退出这条路上谁在问

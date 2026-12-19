@@ -58,6 +58,16 @@ internal static class FocusGate
     ];
 
     /// <summary>
+    /// 挂着的焦点询问最多等这么久：超过后非文本闸按放行处理，免得一次问不到（卡在目标进程的 UIA 调用上、
+    /// 或者答案在天上丢了）把人一直锁在非文本态里，非得点一次托盘再点回来才松。
+    /// </summary>
+    internal const long UnansweredMs = 2000;
+
+    /// <summary>挂着的询问是不是已经等到头；<paramref name="pendingSince"/> 为 0 表示眼下没有悬着的询问。</summary>
+    public static bool PendingExpired(long now, long pendingSince) =>
+        pendingSince != 0 && now - pendingSince >= UnansweredMs;
+
+    /// <summary>
     /// 有 TextPattern 一律放行；没有 TextPattern 时只有 ControlType 明确落在非文本集合里才 Block，
     /// 其它一律 Allow，读不到控件类型算 Unknown（也是放行）。宁可漏挡，也不把正常打字对象关在外面。
     /// </summary>

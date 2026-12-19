@@ -83,6 +83,17 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private const long ReprobeMs = 250;
     private long _lastReprobeTick;
 
+    /// <summary>
+    /// 眼下这次焦点询问是什么时刻发出去的（TickCount64）；0 表示没有悬着的询问。
+    /// 一直等不到回执时非文本闸最多再压 <see cref="FocusGate.UnansweredMs"/> 就按放行处理（见 OnKeyDown）。
+    /// </summary>
+    private long _unansweredProbeSince;
+
+    /// <summary>同一判定反复回来、被忽略的前台事件反复报时，排查日志最多这么久记一行；闸门真变了才每次都记。</summary>
+    private const long LogThrottleMs = 3000;
+    private long _lastVerdictLogTick;
+    private long _lastIgnoredLogTick;
+
     private readonly FocusProbe _focusProbe = new();
 
     private nint _lastUserForeground;
@@ -190,6 +201,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _hook.Install();
 
         // 窗口事件钩子只管前台换人和窗口里换焦点控件：开机时已经在前台的那个窗口自己补一次，不等事件。
+        _focusProbe.Trace = InputLog.Write;
         _focus = new FocusWatcher { OnForeground = OnForegroundChanged, OnFocus = OnFocusChanged };
         _focus.Install();
         _lastUserForeground = Native.GetForegroundWindow();
@@ -250,6 +262,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 浮层收起后若不再来前台事件，闸就一直回不来了。
         if (WindowInfo.IsOwnProcess(hwnd) && WindowInfo.HasNoActivate(hwnd))
         {
+            LogIgnoredForeground(() => $"自家不抢焦点的浮层 {WindowInfo.Describe(hwnd)}");
             return;
         }
 
@@ -259,6 +272,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 原来的前台窗口就一直打不了字，非得再点一次才行。
         if (hwnd != Native.GetForegroundWindow())
         {
+            LogIgnoredForeground(() => $"后台窗口的假前台事件 {WindowInfo.Describe(hwnd)}（此刻真前台 {WindowInfo.Describe(Native.GetForegroundWindow())}）");
             return;
         }
 
@@ -267,12 +281,14 @@ internal sealed class ImeApplicationContext : ApplicationContext
         var foregroundDetail = _voice.HasSession ? WindowInfo.Describe(hwnd) : null;
         _voice.Cancel("前台窗口变了", foregroundDetail);
         var serial = ++_foregroundSerial;
+        _unansweredProbeSince = 0;
         if (hwnd == 0 || WindowInfo.IsOwnProcess(hwnd) || WindowInfo.IsShellWindow(hwnd))
         {
             // 档位的事不参与，但整窗放行和语义闸门都要松开：在游戏里打开设置界面，
             // 那格的程序名还得照常打字。
             _foregroundGate = ForegroundGate.Compose;
             _gateArmed = false;
+            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：自家或 shell 窗口不参与，闸={GateName(_foregroundGate)}");
             return;
         }
 
@@ -282,6 +298,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         {
             EnterBlocked(ForegroundGate.Hidden);
             _gateArmed = false;
+            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：看不见，闸={GateName(_foregroundGate)}");
             return;
         }
 
@@ -295,6 +312,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         {
             EnterBlocked(ForegroundGate.PassThrough);
             _gateArmed = false;
+            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：规则表整窗放行，闸={GateName(_foregroundGate)}");
             return;
         }
 
@@ -302,6 +320,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 语义闸门默认放行，只问规则表不管的窗口：表里勾了档位的程序就是用户点名的输入对象，
         // 不再用 UIA 猜它收不收文本。答案在后台回来，对不上这轮代数就丢掉。
         _gateArmed = rule is null;
+        InputLog.Write(
+            $"前台换成 {WindowInfo.Describe(hwnd)}：{(rule is null ? "语义闸门装" : $"规则表 {rule.Mode} 只定档不装语义闸门")}，闸={GateName(_foregroundGate)}");
         if (_gateArmed)
         {
             StartFocusProbe(serial);
@@ -368,34 +388,85 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _foregroundGate = gate;
     }
 
-    /// <summary>把一次「问当前焦点能不能收文本」丢给后台线程；答案回到 UI 线程再核对代数，过期的直接丢。</summary>
-    private void StartFocusProbe(int serial)
+    /// <summary>被当没看见的前台事件（自家浮层、后台窗口的假前台）按节流记排查日志，免得刷屏。</summary>
+    private void LogIgnoredForeground(Func<string> what)
     {
-        _focusProbe.Request(verdict => Post(() => ApplyFocusVerdict(serial, verdict)));
+        var now = Environment.TickCount64;
+        if (now - _lastIgnoredLogTick < LogThrottleMs)
+        {
+            return;
+        }
+
+        _lastIgnoredLogTick = now;
+        InputLog.Write($"忽略前台事件：{what()}");
     }
 
-    private void ApplyFocusVerdict(int serial, FocusVerdict verdict)
+    private static string GateName(ForegroundGate gate) => gate switch
+    {
+        ForegroundGate.Compose => "组码",
+        ForegroundGate.PassThrough => "整窗放行",
+        ForegroundGate.Hidden => "隐藏前台",
+        _ => "非文本焦点",
+    };
+
+    private static string DescribeAnswer(FocusAnswer answer)
+    {
+        var verdict = answer.Verdict switch
+        {
+            FocusVerdict.Allow => "放行",
+            FocusVerdict.Block => "拦截",
+            _ => "问不出来",
+        };
+        var basis = answer.HasTextPattern ? "带 TextPattern"
+            : answer.ControlType is { } type ? $"控件类型 {type}"
+            : "焦点元素或控件类型取不到";
+        return $"{verdict}（{basis}，{answer.ElapsedMs} ms）";
+    }
+
+    /// <summary>
+    /// 把一次「问当前焦点能不能收文本」丢给后台线程；答案回到 UI 线程再核对代数，过期的直接丢。
+    /// 记下这次询问是什么时刻发出去的：一直等不到回执时给非文本闸兜底（见 OnKeyDown）。
+    /// </summary>
+    private void StartFocusProbe(int serial)
+    {
+        if (_unansweredProbeSince == 0)
+        {
+            _unansweredProbeSince = Environment.TickCount64;
+        }
+
+        _focusProbe.Request(answer => Post(() => ApplyFocusVerdict(serial, answer)));
+    }
+
+    private void ApplyFocusVerdict(int serial, FocusAnswer answer)
     {
         if (serial != _foregroundSerial || !_gateArmed)
         {
             return;
         }
 
-        // 问不出来（目标忙、没实现无障碍、焦点切换的那一下 UIA 还没转过弯）时保持原判：
-        // 初始态是放行，所以等于不挡；已经关闸时也不会因为一次问不到就误开闸。
-        if (verdict == FocusVerdict.Unknown)
+        // 回执到了（不管说什么）就算这次询问有了下文，超时计时归零。
+        _unansweredProbeSince = 0;
+        var before = _foregroundGate;
+        if (answer.Verdict == FocusVerdict.Block)
         {
-            return;
-        }
-
-        // 只有说得很死的非文本焦点才关闸。
-        if (verdict == FocusVerdict.Block)
-        {
+            // 只有说得很死的非文本焦点才关闸。
             EnterBlocked(ForegroundGate.NonText);
+        }
+        else
+        {
+            // Allow 放行；问不出来（目标忙、没实现无障碍、焦点切换的那一下 UIA 还没转过弯）也按放行处理，
+            // 已经关着的闸同样松开——不能因为目标程序 UIA 一直答不上来把用户永远锁在非文本态里。
+            _foregroundGate = ForegroundGate.Compose;
+        }
+
+        var now = Environment.TickCount64;
+        if (_foregroundGate == before && now - _lastVerdictLogTick < LogThrottleMs)
+        {
             return;
         }
 
-        _foregroundGate = ForegroundGate.Compose;
+        _lastVerdictLogTick = now;
+        InputLog.Write($"焦点判定 {DescribeAnswer(answer)}（代数 {serial}）→ 闸={GateName(_foregroundGate)}");
     }
 
     /// <summary>
@@ -582,10 +653,14 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 整窗放行、看不见的前台、非文本焦点都不归输入法切档。
         if (_foregroundGate != ForegroundGate.Compose)
         {
+            InputLog.Write($"单敲切档被拦：闸={GateName(_foregroundGate)}");
             return;
         }
 
         var decision = _controller.ToggleChineseMode();
+        InputLog.Write(_controller.Enabled
+            ? $"单敲切档 → {(_controller.ChineseMode ? "中文" : "英文")}"
+            : "单敲切档：输入法停用中，不切");
         Post(() => Apply(decision));
     }
 
@@ -632,8 +707,19 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 焦点明确落在按钮、列表项这类不收文本的控件上：键照常落进程序，不组码不出候选。
         if (_foregroundGate == ForegroundGate.NonText)
         {
-            ReprobeFocusOnKey();
-            return false;
+            // 焦点询问一直没回执（卡在目标进程的 UIA 调用上、或答案在半路丢了）时不能把人锁在这儿：
+            // 等够 FocusGate.UnansweredMs 就按放行处理，这一键照常组码，不必点托盘再点回来。
+            if (FocusGate.PendingExpired(Environment.TickCount64, _unansweredProbeSince))
+            {
+                InputLog.Write($"焦点询问 {FocusGate.UnansweredMs} ms 没回执，闸=非文本焦点 → 组码（按放行处理）");
+                _foregroundGate = ForegroundGate.Compose;
+                _unansweredProbeSince = 0;
+            }
+            else
+            {
+                ReprobeFocusOnKey();
+                return false;
+            }
         }
 
         // 闸门开着时敲键也顺带补问一次（限频）：有的程序焦点换了不发焦点事件，
@@ -893,10 +979,11 @@ internal static class Program
             return 0;
         }
 
-        // 每次启动在两份排查日志里各记一行当前构建，换一台机器看日志时先知道跑的是哪个版本。
+        // 每次启动在三份排查日志里各记一行当前构建，换一台机器看日志时先知道跑的是哪个版本。
         var startup = $"启动：Bob 五笔 {UpdateChecker.CurrentBuild()}";
         VoiceLog.Write(startup);
         TranslateLog.Write(startup);
+        InputLog.Write(startup);
 
         var dictPath = ResolveDictPath(args);
         if (dictPath is null)

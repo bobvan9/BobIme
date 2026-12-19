@@ -77,4 +77,18 @@ public class FocusGateTests
     [InlineData(59999)]
     public void UnlistedControlType_Allows(int controlType) =>
         Assert.Equal(FocusVerdict.Allow, FocusGate.Verdict(controlType, hasTextPattern: false));
+
+    [Fact]
+    public void No_pending_probe_never_expires() =>
+        Assert.False(FocusGate.PendingExpired(now: 100_000, pendingSince: 0));
+
+    [Fact]
+    public void Pending_probe_expires_after_unanswered_window()
+    {
+        const long start = 100_000;
+        Assert.False(FocusGate.PendingExpired(start, start));
+        Assert.False(FocusGate.PendingExpired(start + FocusGate.UnansweredMs - 1, start));
+        Assert.True(FocusGate.PendingExpired(start + FocusGate.UnansweredMs, start));
+        Assert.True(FocusGate.PendingExpired(start + FocusGate.UnansweredMs + 5_000, start));
+    }
 }
