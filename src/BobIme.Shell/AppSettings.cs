@@ -437,7 +437,7 @@ public sealed class AppSettings
     /// <summary>译成什么语言：<c>auto</c>（中文译成英文、其他译成中文）或语言代码，见 <see cref="TranslateProtocol"/>。</summary>
     public string TranslateTarget { get; set; } = TranslateProtocol.AutoTarget;
 
-    /// <summary>截图翻译结果层的统一字号（磅），默认 10，可在设置里自行调整。</summary>
+    /// <summary>截图翻译结果层的最小字号（磅），默认 10，可在设置里自行调整；结果层按返回字数放大到填满选区（上不封顶），缩到该字号仍放不下才滚动。</summary>
     public int TranslateOverlayFontPt { get; set; } = TranslateLayout.DefaultOverlayFontPt;
 
     /// <summary>候选窗每页几条，1–9 的数字键按这个数选词。</summary>

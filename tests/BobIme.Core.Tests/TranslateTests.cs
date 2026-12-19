@@ -625,32 +625,22 @@ public class TranslateTests
     }
 
     [Fact]
-    public void FitOverlayFontPt_UsesMaxWhenItAlreadyFits()
+    public void FitOverlayFontPt_GrowsPastTheConfiguredMaximumToFillTheBlock()
     {
-        var calls = new List<int>();
-
-        var chosen = TranslateLayout.FitOverlayFontPt(18, pt =>
-        {
-            calls.Add(pt);
-            return false;
-        });
-
-        Assert.Equal(18, chosen);
-        Assert.Equal([18], calls);
+        // 设置值是「最小字号」：放得下就继续放大，上不封顶（超过可设范围上限 72 也照样放大）。
+        Assert.Equal(40, TranslateLayout.FitOverlayFontPt(10, pt => pt > 40));
+        Assert.Equal(150, TranslateLayout.FitOverlayFontPt(10, pt => pt > 150));
+        Assert.Equal(72, TranslateLayout.FitOverlayFontPt(72, pt => pt > 72));
+        Assert.Equal(100, TranslateLayout.FitOverlayFontPt(18, pt => pt > 100));
     }
 
     [Fact]
-    public void FitOverlayFontPt_PicksTheLargestFittingIntegerPointSize()
+    public void FitOverlayFontPt_ClampsMinimumAndReturnsItWhenEvenThatOverflows()
     {
-        Assert.Equal(11, TranslateLayout.FitOverlayFontPt(18, pt => pt > 11));
-        Assert.Equal(7, TranslateLayout.FitOverlayFontPt(8, pt => pt > 7));
-    }
-
-    [Fact]
-    public void FitOverlayFontPt_FallsBackToMinimumWhenEvenSixPointsOverflows()
-    {
-        Assert.Equal(TranslateLayout.MinOverlayFontPt, TranslateLayout.FitOverlayFontPt(10, _ => true));
         Assert.Equal(TranslateLayout.MinOverlayFontPt, TranslateLayout.FitOverlayFontPt(1, _ => true));
+        Assert.Equal(10, TranslateLayout.FitOverlayFontPt(10, _ => true));
+        Assert.Equal(TranslateLayout.MinOverlayFontPt, TranslateLayout.FitOverlayFontPt(1, pt => pt > 3));
+        Assert.Equal(11, TranslateLayout.FitOverlayFontPt(8, pt => pt > 11));
     }
 
     [Fact]
@@ -660,15 +650,19 @@ public class TranslateTests
         TranslateLayout.WrappedText WrappedAt(int pt) =>
             TranslateLayout.WrapAtFont(text, 240, TranslateLayout.OverlayFontPx(pt, 96), 100, FakeMeasure);
 
-        var chosen = TranslateLayout.FitOverlayFontPt(18, pt => WrappedAt(pt).Overflows);
+        var chosen = TranslateLayout.FitOverlayFontPt(TranslateLayout.MinOverlayFontPt, pt => WrappedAt(pt).Overflows);
 
-        Assert.InRange(chosen, TranslateLayout.MinOverlayFontPt, 17);
+        Assert.True(chosen >= TranslateLayout.MinOverlayFontPt);
         Assert.False(WrappedAt(chosen).Overflows);
         Assert.True(WrappedAt(chosen + 1).Overflows);
+
+        var shortChosen = TranslateLayout.FitOverlayFontPt(10, pt =>
+            TranslateLayout.WrapAtFont("Short", 1000, TranslateLayout.OverlayFontPx(pt, 96), 1000, FakeMeasure).Overflows);
+        Assert.True(shortChosen > TranslateLayout.MaxOverlayFontPt, $"expected growth past 72pt, got {shortChosen}pt");
     }
 
     [Fact]
-    public void OverlayLayout_AutoFitsWholeSelectionLongTextDownToSixPointsAndScrolls()
+    public void OverlayLayout_LongTextKeepsMinimumFontAndScrolls()
     {
         RunSta(() =>
         {
@@ -684,9 +678,9 @@ public class TranslateTests
             using var screen = Graphics.FromHwnd(IntPtr.Zero);
             Assert.Equal(10, IntField(form, "_overlayFontPt"));
             Assert.Equal(TranslateLayout.OverlayFontPx(10, screen.DpiY), FormField(form, "_overlayFontPx"), 3);
-            Assert.Equal(TranslateLayout.MinOverlayFontPt, form.FittedFontPt);
+            Assert.Equal(TranslateLayout.DefaultOverlayFontPt, form.FittedFontPt);
             Assert.Equal("Microsoft YaHei UI", font.Name);
-            Assert.Equal(TranslateLayout.OverlayFontPx(TranslateLayout.MinOverlayFontPt, screen.DpiY), font.Size, 3);
+            Assert.Equal(TranslateLayout.OverlayFontPx(TranslateLayout.DefaultOverlayFontPt, screen.DpiY), font.Size, 3);
             Assert.Equal(new RectangleF(0, 0, 240, 100), box);
             Assert.Equal(new RectangleF(0, 0, 240, 100), cover);
             Assert.Equal(0f, (float)DrawnProp(block, "TextTop"));
@@ -696,7 +690,7 @@ public class TranslateTests
     }
 
     [Fact]
-    public void OverlayLayout_ShrinksWholeSelectionOnlyAsMuchAsNeededAndKeepsNoScrollbar()
+    public void OverlayLayout_StopsShrinkingAtMinimumFontAndScrollsWhenItNoLongerFits()
     {
         RunSta(() =>
         {
@@ -704,21 +698,50 @@ public class TranslateTests
             using var form = new TranslateOverlayForm(WhiteCrop(240, 100), new Rectangle(0, 0, 240, 100), [Block(0, 0, 1000, 1000, text)]);
             var drawn = DrawnBlocks(form)[0]!;
             var font = (Font)DrawnProp(drawn, "Font");
-            var lineHeight = (float)DrawnProp(drawn, "LineHeight");
-            var contentHeight = (float)DrawnProp(drawn, "ContentHeight");
 
             using var screen = Graphics.FromHwnd(IntPtr.Zero);
             Assert.Equal(10, IntField(form, "_overlayFontPt"));
-            Assert.InRange(form.FittedFontPt, TranslateLayout.MinOverlayFontPt, 9);
+            Assert.Equal(TranslateLayout.DefaultOverlayFontPt, form.FittedFontPt);
             Assert.Equal(TranslateLayout.OverlayFontPx(form.FittedFontPt, screen.DpiY), font.Size, 3);
-            Assert.False((bool)DrawnProp(drawn, "Scrollable"));
-            Assert.True(contentHeight <= 100.5f, $"expected text to fit the 100px selection, got height {contentHeight}");
-            Assert.True(lineHeight <= contentHeight);
+            Assert.True((bool)DrawnProp(drawn, "Scrollable"));
         });
     }
 
     [Fact]
-    public void OverlayLayout_UsesConfiguredFontPointSizeAndClampsOutOfRange()
+    public void OverlayLayout_GrowsFontToFillSelectionWithoutUpperCap()
+    {
+        RunSta(() =>
+        {
+            using var screen = Graphics.FromHwnd(IntPtr.Zero);
+            using (var form = new TranslateOverlayForm(WhiteCrop(240, 100), new Rectangle(0, 0, 240, 100), [Block(0, 0, 1000, 1000, "Short")]))
+            {
+                var drawn = DrawnBlocks(form)[0]!;
+                var font = (Font)DrawnProp(drawn, "Font");
+                var contentHeight = (float)DrawnProp(drawn, "ContentHeight");
+
+                Assert.True(form.FittedFontPt > TranslateLayout.DefaultOverlayFontPt, $"expected the font to grow, got {form.FittedFontPt}pt");
+                Assert.Equal(TranslateLayout.OverlayFontPx(form.FittedFontPt, screen.DpiY), font.Size, 3);
+                Assert.False((bool)DrawnProp(drawn, "Scrollable"));
+                Assert.True(contentHeight <= 100.5f, $"expected text to fit the 100px selection, got height {contentHeight}");
+                Assert.True(contentHeight > 60f, $"expected text to fill the 100px selection, got height {contentHeight}");
+            }
+
+            using (var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [Block(0, 0, 1000, 1000, "Short")]))
+            {
+                var drawn = DrawnBlocks(form)[0]!;
+                var font = (Font)DrawnProp(drawn, "Font");
+                var contentHeight = (float)DrawnProp(drawn, "ContentHeight");
+
+                Assert.True(form.FittedFontPt > TranslateLayout.MaxOverlayFontPt, $"expected the font to grow past 72pt, got {form.FittedFontPt}pt");
+                Assert.Equal(TranslateLayout.OverlayFontPx(form.FittedFontPt, screen.DpiY), font.Size, 3);
+                Assert.False((bool)DrawnProp(drawn, "Scrollable"));
+                Assert.True(contentHeight <= 1000.5f, $"expected text to fit the 1000px selection, got height {contentHeight}");
+            }
+        });
+    }
+
+    [Fact]
+    public void OverlayLayout_MinimumFontIsClampedAndGrowsToFillSelection()
     {
         RunSta(() =>
         {
@@ -732,8 +755,8 @@ public class TranslateTests
 
                 Assert.Equal(18, IntField(form, "_overlayFontPt"));
                 Assert.Equal(expectedPx, FormField(form, "_overlayFontPx"), 3);
-                Assert.Equal(18, form.FittedFontPt);
-                Assert.Equal(expectedPx, font.Size, 3);
+                Assert.True(form.FittedFontPt > 18, $"expected growth beyond the 18pt minimum, got {form.FittedFontPt}pt");
+                Assert.Equal(TranslateLayout.OverlayFontPx(form.FittedFontPt, screen.DpiY), font.Size, 3);
                 Assert.Equal("Microsoft YaHei UI", font.Name);
                 Assert.False((bool)DrawnProp(drawn[0]!, "Scrollable"));
             }
@@ -742,22 +765,22 @@ public class TranslateTests
             {
                 var font = (Font)DrawnProp(DrawnBlocks(huge)[0]!, "Font");
                 Assert.Equal(TranslateLayout.MaxOverlayFontPt, IntField(huge, "_overlayFontPt"));
-                Assert.Equal(TranslateLayout.MaxOverlayFontPt, huge.FittedFontPt);
-                Assert.Equal(TranslateLayout.OverlayFontPx(TranslateLayout.MaxOverlayFontPt, screen.DpiY), font.Size, 3);
+                Assert.True(huge.FittedFontPt > TranslateLayout.MaxOverlayFontPt, $"expected growth past 72pt, got {huge.FittedFontPt}pt");
+                Assert.Equal(TranslateLayout.OverlayFontPx(huge.FittedFontPt, screen.DpiY), font.Size, 3);
             }
 
             using (var tiny = new TranslateOverlayForm(WhiteCrop(240, 100), new Rectangle(0, 0, 240, 100), [Block(0, 0, 1000, 1000, "Short")], 1))
             {
                 var font = (Font)DrawnProp(DrawnBlocks(tiny)[0]!, "Font");
                 Assert.Equal(TranslateLayout.MinOverlayFontPt, IntField(tiny, "_overlayFontPt"));
-                Assert.Equal(TranslateLayout.MinOverlayFontPt, tiny.FittedFontPt);
-                Assert.Equal(TranslateLayout.OverlayFontPx(TranslateLayout.MinOverlayFontPt, screen.DpiY), font.Size, 3);
+                Assert.True(tiny.FittedFontPt > TranslateLayout.MinOverlayFontPt, $"expected growth beyond the 6pt minimum, got {tiny.FittedFontPt}pt");
+                Assert.Equal(TranslateLayout.OverlayFontPx(tiny.FittedFontPt, screen.DpiY), font.Size, 3);
             }
         });
     }
 
     [Fact]
-    public void OverlayLayout_AutoFitsShortBoxDownToMinimumFontWithoutScrollbar()
+    public void OverlayLayout_ShortBoxKeepsMinimumFontWithoutScrollbar()
     {
         RunSta(() =>
         {
@@ -766,8 +789,8 @@ public class TranslateTests
             var drawn = DrawnBlocks(form)[0]!;
             var font = (Font)DrawnProp(drawn, "Font");
 
-            Assert.Equal(TranslateLayout.MinOverlayFontPt, form.FittedFontPt);
-            Assert.Equal(TranslateLayout.OverlayFontPx(TranslateLayout.MinOverlayFontPt, screen.DpiY), font.Size, 3);
+            Assert.Equal(TranslateLayout.DefaultOverlayFontPt, form.FittedFontPt);
+            Assert.Equal(TranslateLayout.OverlayFontPx(TranslateLayout.DefaultOverlayFontPt, screen.DpiY), font.Size, 3);
             Assert.False((bool)DrawnProp(drawn, "Scrollable"));
         });
     }
@@ -833,7 +856,7 @@ public class TranslateTests
             Assert.Single(drawn);
             var second = drawn[0]!;
             Assert.NotSame(first, second);
-            Assert.Equal(TranslateLayout.MinOverlayFontPt, form.FittedFontPt);
+            Assert.Equal(TranslateLayout.DefaultOverlayFontPt, form.FittedFontPt);
             Assert.True((bool)DrawnProp(second, "Scrollable"));
             Assert.True((float)DrawnProp(second, "MaxScroll") > 20f);
             Assert.Equal(parchment.ToArgb(), ((Color)DrawnProp(second, "Background")).ToArgb());
@@ -990,20 +1013,13 @@ public class TranslateTests
 
             Assert.True(iconPixels > 100, $"expected copy/close icons drawn at top-right, got {iconPixels} pixels");
 
-            // 原来的底部提示条（点击复制译文 Esc / 右键关闭）和「复制全部」都不再画了。
-            var bottomNonBackground = 0;
-            for (var y = 125; y < 155; y++)
-            {
-                for (var x = 30; x < 290; x++)
-                {
-                    if (frame.GetPixel(x, y).ToArgb() != parchment.ToArgb())
-                    {
-                        bottomNonBackground++;
-                    }
-                }
-            }
-
-            Assert.Equal(0, bottomNonBackground);
+            // 原来的底部提示条（点击复制译文 Esc / 右键关闭）和「复制全部」都不再画了：
+            // 译文现在会放大到填满整个选区，不能再靠「底部条带无像素」判断，改查画药丸/提示文案的成员已经移除。
+            const BindingFlags any = BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            Assert.Null(typeof(TranslateOverlayForm).GetMethod("DrawPills", any));
+            Assert.Null(typeof(TranslateOverlayForm).GetMethod("LayoutPills", any));
+            Assert.Null(typeof(TranslateOverlayForm).GetField("CopyAllText", any));
+            Assert.Null(typeof(TranslateOverlayForm).GetField("HintText", any));
         });
     }
 

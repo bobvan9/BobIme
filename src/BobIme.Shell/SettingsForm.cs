@@ -370,7 +370,7 @@ internal sealed class SettingsForm : Form
         AddRow("截图翻译", KeyPanel(_translateShotKey));
         AddRow("翻译窗口", KeyPanel(_translateWindowKey));
         AddRow("翻译语言", _translateTarget);
-        AddRow("截图翻译字号", Flow(_translateFontPt, new Label
+        AddRow("最小字号", Flow(_translateFontPt, new Label
         {
             Text = $"pt（{TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}，默认 {TranslateLayout.DefaultOverlayFontPt}）",
             AutoSize = true,
@@ -378,7 +378,7 @@ internal sealed class SettingsForm : Form
             Margin = new Padding(2, 4, 0, 0),
         }));
         AddRow("", Note(
-            $"截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给豆包视觉大模型识别，等待期间选区先原地清空成截图背景色并显示旋转等待图案，停留稍久的阶段会在下方显示一行状态（已发送、等待豆包响应；已响应、正在接收译文及已收到字数），转瞬即逝的阶段不显示，译完后在同一位置一次性换成译文；整次框选作为一个文字块，以「截图翻译字号」为最大字号（默认 {TranslateLayout.DefaultOverlayFontPt}pt，可设 {TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}pt），按实际折行自动选能完整放进选区且不超过上限的最大整数字号，最小缩到 {TranslateLayout.MinOverlayFontPt}pt，{TranslateLayout.MinOverlayFontPt}pt 仍放不下才出现滚动条；译文块右上角有复制、关闭两个图标，点复制图标或按 Ctrl+C 复制译文，点关闭图标、按 Esc、右键或点选区外空白处关闭；翻译失败或没认出可翻文字时，原因直接显示在这一块里。"
+            $"截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给豆包视觉大模型识别，等待期间选区先原地清空成截图背景色并显示旋转等待图案，停留稍久的阶段会在下方显示一行状态（已发送、等待豆包响应；已响应、正在接收译文及已收到字数），转瞬即逝的阶段不显示，译完后在同一位置一次性换成译文；整次框选作为一个文字块，按返回的字符数和实际折行自动放大到能填满整个选区的最大整数字号（上不封顶），「最小字号」是缩小的下限（默认 {TranslateLayout.DefaultOverlayFontPt}pt，可设 {TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}pt），缩到最小字号仍放不下才出现滚动条；译文块右上角有复制、关闭两个图标，点复制图标或按 Ctrl+C 复制译文，点关闭图标、按 Esc、右键或点选区外空白处关闭；翻译失败或没认出可翻文字时，原因直接显示在这一块里。"
             + "翻译窗口：按下快捷键弹出小窗，输入或粘贴文字，译成所选语言。"
             + "两个快捷键都要带 Ctrl / Alt / Shift，启用后归翻译用，打字时不再输入它们；跟别的快捷键撞了保存时会提示。"
             + "翻译语言选「自动」时，中文译成英文、其他语言译成中文。"));

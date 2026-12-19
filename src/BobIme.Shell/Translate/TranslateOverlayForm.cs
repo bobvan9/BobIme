@@ -9,8 +9,8 @@ namespace BobIme.Shell.Translate;
 /// 等待阶段（构造时 `waiting: true`、空块表）不画原图，整个选区先填成采样背景色并在中央画旋转等待环；
 /// 稍久的阶段会在环下方显示一行状态（已发送、等待响应；已响应、正在接收译文及已收到字数），
 /// 很快被下一阶段顶替的转瞬状态不显示，字数更新限频，块太小放不下就不显示；
-/// 译文回来后在同一窗口原地切换（先按整块只采样一次背景色和前景色盖掉原文，再以设置里的字号为上限（默认 10pt），
-/// 按实际折行自动选能整块放下的最大整数字号（最小 6pt）画全部译文；到 6pt 仍放不下才折行并显示这一块自己的滚动条）。
+/// 译文回来后在同一窗口原地切换（先按整块只采样一次背景色和前景色盖掉原文，再以设置里的字号为最小字号（默认 10pt），
+/// 按实际折行自动选能填满整个选区的最大整数字号（上不封顶）；缩到最小字号仍放不下才折行并显示这一块自己的滚动条）。
 /// 结果态右上角有复制、关闭两个图标（点图标或点文字复制译文，点关闭/Esc/右键/点选区外关闭），顶部几行文字会避让图标；
 /// 翻译过程中的错误直接以文字显示在方块里，不再弹另外的提示条。
 /// 自己拿焦点（为了接 Esc / Ctrl+C），挂到钩子的临时放行名单上。
@@ -208,7 +208,7 @@ internal sealed class TranslateOverlayForm : Form
         };
     }
 
-    /// <summary>整选区单块实际用的字号（不超过构造时传入的设定字号）。</summary>
+    /// <summary>整选区单块实际用的字号（不小于构造时传入的最小字号，可放大到填满选区）。</summary>
     internal int FittedFontPt => _fittedFontPt;
 
     /// <summary>等待阶段结束、裁图所有权转交给结果层后由调度层调用。</summary>
@@ -784,12 +784,18 @@ internal sealed class TranslateOverlayForm : Form
             Math.Max(1f, contentRight - pad),
             Math.Max(1f, height - pad * 2f));
         var text = _errorText ?? "";
+        // 错误提示不跟着译文放大填满整块：以 max(最小字号, 12pt) 为上限，放得下就用它，放不下再往下缩到 6pt。
         var maxPt = Math.Clamp(
             Math.Max(_overlayFontPt, ErrorMinFontPt),
             TranslateLayout.MinOverlayFontPt,
             TranslateLayout.MaxOverlayFontPt);
-        var fitPt = TranslateLayout.FitOverlayFontPt(maxPt, pt =>
+        var fitPt = TranslateLayout.FitOverlayFontPt(TranslateLayout.MinOverlayFontPt, pt =>
         {
+            if (pt > maxPt)
+            {
+                return true;
+            }
+
             var px = TranslateLayout.OverlayFontPx(pt, _dpiY);
             var measure = MeasureFor(g, FontFor(false, px));
             return TranslateLayout.WrapAtFont(text, content.Width, px, content.Height, measure).Overflows;
@@ -1208,7 +1214,7 @@ internal sealed class TranslateOverlayForm : Form
         }
 
         var (background, foreground) = StyleFor(block, rect);
-        // 整选区唯一一块以设定字号为上限，用实际折行选能放下的最大整数磅值（最小 6pt）；通用多块路径仍用设定字号。
+        // 整选区唯一一块以设定字号为最小字号，用实际折行选能填满整个选区的最大整数磅值（上不封顶）；通用多块路径仍用设定字号。
         var fillsSelection = rect.Width >= imageBounds.Width - 0.01f && rect.Height >= imageBounds.Height - 0.01f;
         var fontPx = _overlayFontPx;
         Func<int, float>? widths = null;

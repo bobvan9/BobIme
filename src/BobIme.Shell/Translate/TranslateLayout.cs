@@ -5,20 +5,20 @@ using System.Runtime.InteropServices;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、统一字号上限与整选区自动选字号、背景取色、
+/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、最小字号与整选区自动选字号、背景取色、
 /// 按给定字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）。
 /// 文字绘制、颜色选择、滚动条这些留在 <c>TranslateOverlayForm</c> 里做。
 /// </summary>
 public static class TranslateLayout
 {
-    /// <summary>截图翻译结果层默认字号（磅），可在设置里自行调整。</summary>
+    /// <summary>截图翻译结果层的最小字号（磅），默认 10，可在设置里自行调整；结果层会放大到填满选区，这是缩小的下限。</summary>
     public const int DefaultOverlayFontPt = 10;
 
-    /// <summary>截图翻译结果层可设字号上限与下限（磅）。</summary>
+    /// <summary>可设最小字号的上限与下限（磅）。</summary>
     public const int MinOverlayFontPt = 6;
     public const int MaxOverlayFontPt = 72;
 
-    /// <summary>把越界字号夹回可设范围，设置读取和结果层构造共用。</summary>
+    /// <summary>把越界的最小字号夹回可设范围，设置读取和结果层构造共用。</summary>
     public static int ClampOverlayFontPt(int fontPt) =>
         Math.Clamp(fontPt, MinOverlayFontPt, MaxOverlayFontPt);
 
@@ -343,32 +343,41 @@ public static class TranslateLayout
         return 0.2126 * Linear(color.R) + 0.7152 * Linear(color.G) + 0.0722 * Linear(color.B);
     }
 
+    /// <summary>自动选字号的搜索保护上限（磅）：远大于任何屏幕能放下的字号，避免判断函数恒不溢出时死循环。</summary>
+    private const int FitSearchCeilingPt = 2048;
+
     /// <summary>
-    /// 整选区自动选字号：在 [MinOverlayFontPt, maxFontPt]（上限先夹回 6–72）里挑能让 <paramref name="overflowsAtPt"/>
-    /// 返回 false 的最大整数磅值；连最小字号都溢出时返回 MinOverlayFontPt，由结果层加滚动条。
-    /// 调用方用实际折行测量作判断（不是按字数估算）。
+    /// 整选区自动选字号：以 <paramref name="minFontPt"/>（先夹回 6–72）为最小字号，向上找能让
+    /// <paramref name="overflowsAtPt"/> 返回 false 的最大整数磅值（填满选区，上不封顶）；
+    /// 连最小字号都溢出时返回最小字号，由结果层加滚动条。调用方用实际折行测量作判断（不是按字数估算）。
     /// </summary>
-    public static int FitOverlayFontPt(int maxFontPt, Func<int, bool> overflowsAtPt)
+    public static int FitOverlayFontPt(int minFontPt, Func<int, bool> overflowsAtPt)
     {
-        var max = ClampOverlayFontPt(maxFontPt);
-        if (!overflowsAtPt(max))
+        var min = ClampOverlayFontPt(minFontPt);
+        if (overflowsAtPt(min))
         {
-            return max;
+            return min;
         }
 
-        if (max == MinOverlayFontPt || overflowsAtPt(MinOverlayFontPt))
+        var lo = min;
+        var hi = Math.Min(FitSearchCeilingPt, min * 2);
+        while (hi < FitSearchCeilingPt && !overflowsAtPt(hi))
         {
-            return MinOverlayFontPt;
+            lo = hi;
+            hi = Math.Min(FitSearchCeilingPt, hi * 2);
         }
 
-        var lo = MinOverlayFontPt;
-        var hi = max - 1;
-        while (lo < hi)
+        if (!overflowsAtPt(hi))
         {
-            var mid = (lo + hi + 1) / 2;
+            return hi;
+        }
+
+        while (lo < hi - 1)
+        {
+            var mid = lo + (hi - lo) / 2;
             if (overflowsAtPt(mid))
             {
-                hi = mid - 1;
+                hi = mid;
             }
             else
             {

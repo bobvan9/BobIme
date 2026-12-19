@@ -256,7 +256,7 @@ internal sealed class TranslationManager : IDisposable
         var cts = new CancellationTokenSource();
         _pendingShot = cts;
         CloseResultOverlay();
-        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，字号上限 {_overlayFontPt}pt，发给 {TranslateProtocol.VisionModel}");
+        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，最小字号 {_overlayFontPt}pt，发给 {TranslateProtocol.VisionModel}");
         Bitmap? owned = crop;
         TranslateOverlayForm? overlay = null;
 
@@ -308,7 +308,7 @@ internal sealed class TranslationManager : IDisposable
             overlay.UpdateDrawable([single]);
             overlay.TakeCropOwnership();
             owned = null;
-            TranslateLog.Write($"截图翻译：整选区一次显示，字号 {overlay.FittedFontPt}pt（设定上限 {_overlayFontPt}pt）");
+            TranslateLog.Write($"截图翻译：整选区一次显示，字号 {overlay.FittedFontPt}pt（最小字号 {_overlayFontPt}pt）");
         }
         catch (OperationCanceledException)
         {
