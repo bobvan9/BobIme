@@ -5,9 +5,9 @@ namespace BobIme.Shell.Translate;
 
 /// <summary>
 /// 路线一的结果层：把框选的截图原样铺在框选区域上，每次截图翻译只画一个覆盖整个框选区域的文字块：
-/// 先按整块只采样一次背景色和前景色盖掉原文，再用设置里统一的字号（默认 10pt）画全部译文（不缩字、不分块设字号）；
-/// 放不下就折行，仍溢出就用这一块自己的滚动条；点文字复制整块译文，Ctrl+C 或右上角「复制全部」复制全部译文，
-/// Esc、右键或点击覆盖层外任何地方关闭。
+/// 先按整块只采样一次背景色和前景色盖掉原文，再以设置里的字号为上限（默认 10pt），按实际折行自动选能整块放下的
+/// 最大整数字号（最小 6pt）画全部译文；到 6pt 仍放不下才折行并显示这一块自己的滚动条。
+/// 点文字复制整块译文，Ctrl+C 或右上角「复制全部」复制全部译文，Esc、右键或点击覆盖层外任何地方关闭。
 /// 自己拿焦点（为了接 Esc / Ctrl+C），挂到钩子的临时放行名单上。
 /// 传进来的框选位图归它所有，关掉时释放。
 /// </summary>
@@ -45,6 +45,8 @@ internal sealed class TranslateOverlayForm : Form
     private readonly Dictionary<(bool Bold, float FontPx), Font> _fonts = new();
     private readonly int _overlayFontPt;
     private float _overlayFontPx;
+    private float _dpiY = 96f;
+    private int _fittedFontPt;
     private readonly Font _pillFont = TranslateUi.BodyFont();
     private readonly System.Windows.Forms.Timer _toastTimer = new() { Interval = ToastMs };
     private string? _toast;
@@ -116,6 +118,7 @@ internal sealed class TranslateOverlayForm : Form
         _crop = crop;
         _drawable = new List<TranslateBlock>(drawableBlocks);
         _overlayFontPt = TranslateLayout.ClampOverlayFontPt(fontPt);
+        _fittedFontPt = _overlayFontPt;
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -135,6 +138,9 @@ internal sealed class TranslateOverlayForm : Form
             Invalidate();
         };
     }
+
+    /// <summary>整选区单块实际用的字号（不超过构造时传入的设定字号）。</summary>
+    internal int FittedFontPt => _fittedFontPt;
 
     protected override void OnShown(EventArgs e)
     {
@@ -157,7 +163,7 @@ internal sealed class TranslateOverlayForm : Form
         }
     }
 
-    /// <summary>流式翻译中途更新文字块：新增块只排版自己并复算受影响的旧块，重排块表时才整表重建（已滚动的块保留滚动位置）。</summary>
+    /// <summary>更新文字块：新增块只排版自己并复算受影响的旧块，重排块表时才整表重建（已滚动的块保留滚动位置）。</summary>
     public void UpdateDrawable(IReadOnlyList<TranslateBlock> drawableBlocks)
     {
         var common = 0;
@@ -359,6 +365,7 @@ internal sealed class TranslateOverlayForm : Form
         using var g = Graphics.FromImage(_crop);
         using var screen = Graphics.FromHwnd(IntPtr.Zero);
         UpdateFontSizes(screen.DpiY);
+        _fittedFontPt = _overlayFontPt;
         var imageBounds = new RectangleF(0, 0, _crop.Width, _crop.Height);
         var blocks = BlockRects(_drawable);
         _drawn.Clear();
@@ -373,6 +380,7 @@ internal sealed class TranslateOverlayForm : Form
 
     private void UpdateFontSizes(float dpiY)
     {
+        _dpiY = dpiY;
         _overlayFontPx = TranslateLayout.OverlayFontPx(_overlayFontPt, dpiY);
     }
 
@@ -494,8 +502,15 @@ internal sealed class TranslateOverlayForm : Form
         }
 
         var (background, foreground) = StyleFor(block, rect);
-        // 全层统一用设置里的字号，不按原文字号、模型估算字号或框高回退/放大。
+        // 整选区唯一一块以设定字号为上限，用实际折行选能放下的最大整数磅值（最小 6pt）；通用多块路径仍用设定字号。
+        var fillsSelection = rect.Width >= imageBounds.Width - 0.01f && rect.Height >= imageBounds.Height - 0.01f;
         var fontPx = _overlayFontPx;
+        if (fillsSelection)
+        {
+            _fittedFontPt = FitSelectionFontPt(block, rect, g);
+            fontPx = TranslateLayout.OverlayFontPx(_fittedFontPt, _dpiY);
+        }
+
         var fitted = FitAtFont(index, rect, blocks, imageBounds, block.Translation, block.Bold, fontPx, background, g);
         var box = fitted.Box;
         var wrapped = fitted.Wrapped;
@@ -526,6 +541,16 @@ internal sealed class TranslateOverlayForm : Form
 
         UpdateScrollbar(drawn);
         return drawn;
+    }
+
+    private int FitSelectionFontPt(TranslateBlock block, RectangleF box, Graphics g)
+    {
+        return TranslateLayout.FitOverlayFontPt(_overlayFontPt, pt =>
+        {
+            var fontPx = TranslateLayout.OverlayFontPx(pt, _dpiY);
+            var measure = MeasureFor(g, FontFor(block.Bold, fontPx));
+            return TranslateLayout.WrapAtFont(block.Translation, box.Width, fontPx, box.Height, measure).Overflows;
+        });
     }
 
     private (RectangleF Box, TranslateLayout.WrappedText Wrapped) FitAtFont(
@@ -560,7 +585,7 @@ internal sealed class TranslateOverlayForm : Form
 
     private (Color Background, Color Foreground) StyleFor(TranslateBlock block, RectangleF rect)
     {
-        // 流式更新时只有译文在变，同一区块只采样一次背景/前景。
+        // 同一区块重排（译文变化）时沿用首次整块采样的背景/前景。
         var key = StyleKey(block);
         if (_styles.TryGetValue(key, out var style))
         {

@@ -410,45 +410,6 @@ public static class TranslateProtocol
         return ParseJsonBlocks(content);
     }
 
-    /// <summary>
-    /// 边收到流式正文边按行解析路线一文字块：把增量正文攒起来，遇到完整换行就尝试解析该行，
-    /// 只返回这次新解析出来的块；不完整的半行留在缓冲里等下一个增量。空行、坏行直接跳过。
-    /// </summary>
-    public sealed class BlockLineStream
-    {
-        private readonly StringBuilder _pending = new();
-
-        public IReadOnlyList<TranslateBlock> Push(string delta)
-        {
-            if (delta.Length == 0)
-            {
-                return Array.Empty<TranslateBlock>();
-            }
-
-            _pending.Append(delta);
-            List<TranslateBlock>? added = null;
-            while (true)
-            {
-                var buffered = _pending.ToString();
-                var newline = buffered.IndexOf('\n');
-                if (newline < 0)
-                {
-                    break;
-                }
-
-                var line = buffered[..newline];
-                _pending.Remove(0, newline + 1);
-                if (TryParseBlockLine(line, out var block))
-                {
-                    added ??= new List<TranslateBlock>();
-                    added.Add(block);
-                }
-            }
-
-            return (IReadOnlyList<TranslateBlock>?)added ?? Array.Empty<TranslateBlock>();
-        }
-    }
-
     private static List<TranslateBlock> ParseBlockLines(string content)
     {
         var result = new List<TranslateBlock>();

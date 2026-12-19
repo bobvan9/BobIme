@@ -6,8 +6,8 @@ using System.Text;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 调火山方舟（豆包）多模态大模型：截图翻译把整张截图转成 PNG data URL 连同提示词发给模型，
-/// 按行解析流式返回的文字块，边到边回调给界面；翻译窗口发纯文本，把译文增量通过 <see cref="IProgress{T}"/> 报出去。
+/// 路线一截图翻译把整张截图转成 PNG data URL 连同提示词发给模型，等整段回复收完再解析文字块（不逐行回调界面）；
+/// 翻译窗口发纯文本，把译文增量通过 <see cref="IProgress{T}"/> 报出去。
 /// 超时 90 秒（覆盖整个流式响应，遇到服务慢时不至于被 40 秒掐掉）；所有失败都包成 <see cref="TranslateException"/>（Message 直接给人看）。
 /// 服务端如果忽略 stream 直接回整包 JSON，也能按非流式解析兜底。
 /// 日志只记场景、尺寸/长度、token 用量、耗时、首字耗时、错误码、finish_reason 和响应摘录，不记 Key，也不记图片字节。
@@ -20,14 +20,13 @@ internal static class DoubaoTranslateClient
 
     /// <summary>
     /// 路线一截图翻译：整张截图一次请求，返回模型给出的文字块（可能为空表，由调用方决定怎么提示）。
-    /// 传入 <paramref name="onPartial"/> 时每解析出一条完整的文字块就回调一次当前累计的块表（在后台线程上调用）。
+    /// 回复仍按 SSE 流式收完（复用 <see cref="StreamAsync"/> 的吞吐与使用量统计），但不向外回调半截结果。
     /// </summary>
     public static async Task<IReadOnlyList<TranslateBlock>> TranslateScreenshotAsync(
         Bitmap crop,
         string target,
         string apiKey,
-        CancellationToken ct,
-        Action<IReadOnlyList<TranslateBlock>>? onPartial = null)
+        CancellationToken ct)
     {
         const string scene = "截图翻译";
         var prompt = TranslateProtocol.BuildScreenshotPrompt(target);
@@ -35,25 +34,7 @@ internal static class DoubaoTranslateClient
         var dataUrl = "data:image/png;base64," + Convert.ToBase64String(png);
         var body = TranslateProtocol.BuildVisionRequestJson(prompt, dataUrl);
 
-        var lineStream = new TranslateProtocol.BlockLineStream();
-        var partial = new List<TranslateBlock>();
-        Action<string>? onDelta = null;
-        if (onPartial is not null)
-        {
-            onDelta = delta =>
-            {
-                var added = lineStream.Push(delta);
-                if (added.Count == 0)
-                {
-                    return;
-                }
-
-                partial.AddRange(added);
-                onPartial(partial.ToArray());
-            };
-        }
-
-        var (reply, elapsed, firstDeltaMs) = await StreamAsync(scene, body, apiKey, onDelta, ct).ConfigureAwait(false);
+        var (reply, elapsed, firstDeltaMs) = await StreamAsync(scene, body, apiKey, onDelta: null, ct).ConfigureAwait(false);
 
         IReadOnlyList<TranslateBlock> blocks;
         try

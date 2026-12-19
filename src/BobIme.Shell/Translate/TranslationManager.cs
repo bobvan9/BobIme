@@ -257,75 +257,15 @@ internal sealed class TranslationManager : IDisposable
         _pendingShot = cts;
         CloseResultOverlay();
         ShowNotice("正在翻译…", error: false, screenRegion);
-        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，字号 {_overlayFontPt}pt，发给 {TranslateProtocol.VisionModel}");
+        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，字号上限 {_overlayFontPt}pt，发给 {TranslateProtocol.VisionModel}");
         Bitmap? owned = crop;
-        var partial = new List<TranslateBlock>();
-        var finished = false;
-        var dismissed = false;
-
-        void Apply(IReadOnlyList<TranslateBlock> blocks)
-        {
-            var single = TranslateLayout.SingleBlock(blocks, crop.Size);
-            if (single is null)
-            {
-                return;
-            }
-
-            var drawable = new[] { single };
-            if (_resultOverlay is { IsDisposed: false } existing)
-            {
-                existing.UpdateDrawable(drawable);
-                return;
-            }
-
-            if (owned is null)
-            {
-                return;
-            }
-
-            CloseNotice();
-            var overlay = new TranslateOverlayForm(crop, screenRegion, drawable, _overlayFontPt);
-            owned = null;
-            var handle = overlay.Handle;
-            _hook.AddPassThrough(handle);
-            _resultOverlay = overlay;
-            _resultOverlayHandle = handle;
-            overlay.FormClosed += (_, _) =>
-            {
-                dismissed = true;
-                EndResultOverlay(overlay, close: false);
-                if (!finished && ReferenceEquals(_pendingShot, cts))
-                {
-                    cts.Cancel();
-                }
-            };
-            overlay.Show();
-        }
 
         try
         {
-            var blocks = await Task.Run(() => DoubaoTranslateClient.TranslateScreenshotAsync(
-                crop,
-                _target,
-                _apiKey,
-                cts.Token,
-                added => _post(() =>
-                {
-                    if (finished || dismissed || !ReferenceEquals(_pendingShot, cts))
-                    {
-                        return;
-                    }
-
-                    if (owned is null && _resultOverlay is null)
-                    {
-                        return;
-                    }
-
-                    partial.AddRange(added);
-                    Apply(partial);
-                })), cts.Token);
-            finished = true;
-            if (!ReferenceEquals(_pendingShot, cts) || dismissed)
+            var blocks = await Task.Run(
+                () => DoubaoTranslateClient.TranslateScreenshotAsync(crop, _target, _apiKey, cts.Token),
+                cts.Token);
+            if (!ReferenceEquals(_pendingShot, cts))
             {
                 return;
             }
@@ -336,51 +276,46 @@ internal sealed class TranslationManager : IDisposable
                 TranslateLog.Write(
                     $"截图翻译：模型返回 {blocks.Count} 块，没有可画的"
                     + $"（target={_target}；{TranslateLayout.DescribeUndrawable(blocks, crop.Size)}）");
-                CloseResultOverlay();
                 CloseNotice();
                 ShowNotice("没有找到需要翻译的文字：可能已经是目标语言，或者文字框太小了。", error: true, screenRegion);
                 return;
             }
 
-            var drawable = new[] { single };
-            if (_resultOverlay is { IsDisposed: false } resultOverlay)
-            {
-                resultOverlay.UpdateDrawable(drawable);
-            }
-            else if (owned is not null)
-            {
-                Apply(blocks);
-            }
+            // 等整次翻译完成后再一次性显示：整选区合成唯一区块交给结果层，由结果层按设定字号上限自动选字号。
+            CloseNotice();
+            var overlay = new TranslateOverlayForm(crop, screenRegion, [single], _overlayFontPt);
+            owned = null;
+            var handle = overlay.Handle;
+            _hook.AddPassThrough(handle);
+            _resultOverlay = overlay;
+            _resultOverlayHandle = handle;
+            overlay.FormClosed += (_, _) => EndResultOverlay(overlay, close: false);
+            overlay.Show();
+            TranslateLog.Write($"截图翻译：整选区一次显示，字号 {overlay.FittedFontPt}pt（设定上限 {_overlayFontPt}pt）");
         }
         catch (OperationCanceledException)
         {
-            finished = true;
-            // 被新的一次截图翻译、用户关掉覆盖层或退出顶掉了
+            // 被新的一次截图翻译或退出顶掉了
         }
         catch (TranslateException ex)
         {
-            finished = true;
             if (ReferenceEquals(_pendingShot, cts))
             {
-                CloseResultOverlay();
                 CloseNotice();
                 ShowNotice(ex.Message, error: true, screenRegion);
             }
         }
         catch (Exception ex)
         {
-            finished = true;
             TranslateLog.Write($"截图翻译：意外出错 {ex.GetType().Name} {ex.Message}");
             if (ReferenceEquals(_pendingShot, cts))
             {
-                CloseResultOverlay();
                 CloseNotice();
                 ShowNotice($"翻译失败：{ex.Message}", error: true, screenRegion);
             }
         }
         finally
         {
-            finished = true;
             owned?.Dispose();
             if (ReferenceEquals(_pendingShot, cts))
             {

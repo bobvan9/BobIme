@@ -378,7 +378,7 @@ internal sealed class SettingsForm : Form
             Margin = new Padding(2, 4, 0, 0),
         }));
         AddRow("", Note(
-            $"截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给豆包视觉大模型识别并翻译；整次框选作为一个文字块，译文统一按「截图翻译字号」全部显示在这块区域里（默认 {TranslateLayout.DefaultOverlayFontPt}pt，可设 {TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}pt），放不下可滚动，点文字复制译文，Ctrl+C 或「复制全部」复制全部译文，Esc 或右键关闭。"
+            $"截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给豆包视觉大模型识别，等整段翻译完成后一次性显示；整次框选作为一个文字块，以「截图翻译字号」为最大字号（默认 {TranslateLayout.DefaultOverlayFontPt}pt，可设 {TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}pt），按实际折行自动选能完整放进选区且不超过上限的最大整数字号，最小缩到 {TranslateLayout.MinOverlayFontPt}pt，{TranslateLayout.MinOverlayFontPt}pt 仍放不下才出现滚动条；点文字复制译文，Ctrl+C 或「复制全部」复制全部译文，Esc 或右键关闭。"
             + "翻译窗口：按下快捷键弹出小窗，输入或粘贴文字，译成所选语言。"
             + "两个快捷键都要带 Ctrl / Alt / Shift，启用后归翻译用，打字时不再输入它们；跟别的快捷键撞了保存时会提示。"
             + "翻译语言选「自动」时，中文译成英文、其他语言译成中文。"));

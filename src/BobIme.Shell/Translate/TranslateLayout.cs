@@ -3,8 +3,8 @@ using System.Drawing;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、统一字号、背景取色、
-/// 按给定字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）、点击命中哪一块。
+/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、统一字号上限与整选区自动选字号、背景取色、
+/// 按给定字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）。
 /// 文字绘制、颜色选择、滚动条这些留在 <c>TranslateOverlayForm</c> 里做。
 /// </summary>
 public static class TranslateLayout
@@ -271,10 +271,46 @@ public static class TranslateLayout
         return 0.2126 * Linear(color.R) + 0.7152 * Linear(color.G) + 0.0722 * Linear(color.B);
     }
 
+    /// <summary>
+    /// 整选区自动选字号：在 [MinOverlayFontPt, maxFontPt]（上限先夹回 6–72）里挑能让 <paramref name="overflowsAtPt"/>
+    /// 返回 false 的最大整数磅值；连最小字号都溢出时返回 MinOverlayFontPt，由结果层加滚动条。
+    /// 调用方用实际折行测量作判断（不是按字数估算）。
+    /// </summary>
+    public static int FitOverlayFontPt(int maxFontPt, Func<int, bool> overflowsAtPt)
+    {
+        var max = ClampOverlayFontPt(maxFontPt);
+        if (!overflowsAtPt(max))
+        {
+            return max;
+        }
+
+        if (max == MinOverlayFontPt || overflowsAtPt(MinOverlayFontPt))
+        {
+            return MinOverlayFontPt;
+        }
+
+        var lo = MinOverlayFontPt;
+        var hi = max - 1;
+        while (lo < hi)
+        {
+            var mid = (lo + hi + 1) / 2;
+            if (overflowsAtPt(mid))
+            {
+                hi = mid - 1;
+            }
+            else
+            {
+                lo = mid;
+            }
+        }
+
+        return lo;
+    }
+
     public sealed record WrappedText(IReadOnlyList<string> Lines, float LineHeight, float ContentHeight, bool Overflows);
 
     /// <summary>
-    /// 按给定字号折行（不缩字）：返回行表、单行高、总高，以及总高是否超过框高（+0.5 容差）。超了就由结果层加滚动条。
+    /// 按给定字号折行：返回行表、单行高、总高，以及总高是否超过框高（+0.5 容差）。超了就由结果层加滚动条。
     /// </summary>
     public static WrappedText WrapAtFont(string text, float width, float fontPx, float boxHeight, Func<string, float, SizeF> measure)
     {
