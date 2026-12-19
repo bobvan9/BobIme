@@ -437,6 +437,9 @@ public sealed class AppSettings
     /// <summary>译成什么语言：<c>auto</c>（中文译成英文、其他译成中文）或语言代码，见 <see cref="TranslateProtocol"/>。</summary>
     public string TranslateTarget { get; set; } = TranslateProtocol.AutoTarget;
 
+    /// <summary>截图翻译结果层的统一字号（磅），默认 10，可在设置里自行调整。</summary>
+    public int TranslateOverlayFontPt { get; set; } = TranslateLayout.DefaultOverlayFontPt;
+
     /// <summary>候选窗每页几条，1–9 的数字键按这个数选词。</summary>
     public int PageSize { get; set; } = 9;
 
@@ -494,6 +497,7 @@ public sealed class AppSettings
         TranslateScreenshotKey = TranslateScreenshotKey,
         TranslateWindowKey = TranslateWindowKey,
         TranslateTarget = TranslateTarget,
+        TranslateOverlayFontPt = TranslateOverlayFontPt,
         PageSize = PageSize,
         PageKeys = PageKeys,
         CandidatePlacement = CandidatePlacement,
@@ -553,7 +557,7 @@ public sealed class AppSettings
 
         // 随便一份 json 都能反序列化成「全是默认值的那一份」，先认一个只有我们才写的属性名。
         // 手改的精简文件只会留几项，所以任意一项对上就算这份配置。
-        string[] markers = ["startupMode", "chinesePunctuation", "englishToggle", "windowRules", "wordOrders", "translateEnabled"];
+        string[] markers = ["startupMode", "chinesePunctuation", "englishToggle", "windowRules", "wordOrders", "translateEnabled", "translateOverlayFontPt"];
         if (!markers.Any(marker => text.Contains(marker, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
@@ -606,6 +610,7 @@ public sealed class AppSettings
             : VoiceResourceId.Trim();
 
         TranslateTarget = TranslateProtocol.NormalizeTarget(TranslateTarget);
+        TranslateOverlayFontPt = TranslateLayout.ClampOverlayFontPt(TranslateOverlayFontPt);
 
         WindowRules = [.. WindowRule.Normalize(WindowRules)];
         WordOrders = [.. WordOrder.Normalize(WordOrders)];

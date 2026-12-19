@@ -23,6 +23,7 @@ internal sealed class TranslationManager : IDisposable
     private KeyBinding _screenshotKey = KeyBinding.None;
     private KeyBinding _windowKey = KeyBinding.None;
     private string _target = TranslateProtocol.AutoTarget;
+    private int _overlayFontPt = TranslateLayout.DefaultOverlayFontPt;
     private string _apiKey = "";
 
     // 钩子线程只碰这一个：按住快捷键的连发不重复触发。
@@ -56,6 +57,7 @@ internal sealed class TranslationManager : IDisposable
         _screenshotKey = _enabled ? settings.TranslateScreenshotKey : KeyBinding.None;
         _windowKey = _enabled ? settings.TranslateWindowKey : KeyBinding.None;
         _target = settings.TranslateTarget;
+        _overlayFontPt = TranslateLayout.ClampOverlayFontPt(settings.TranslateOverlayFontPt);
         _apiKey = apiKey?.Trim() ?? "";
     }
 
@@ -255,7 +257,7 @@ internal sealed class TranslationManager : IDisposable
         _pendingShot = cts;
         CloseResultOverlay();
         ShowNotice("正在翻译…", error: false, screenRegion);
-        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，发给 {TranslateProtocol.VisionModel}");
+        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，字号 {_overlayFontPt}pt，发给 {TranslateProtocol.VisionModel}");
         Bitmap? owned = crop;
         var partial = new List<TranslateBlock>();
         var finished = false;
@@ -282,7 +284,7 @@ internal sealed class TranslationManager : IDisposable
             }
 
             CloseNotice();
-            var overlay = new TranslateOverlayForm(crop, screenRegion, drawable);
+            var overlay = new TranslateOverlayForm(crop, screenRegion, drawable, _overlayFontPt);
             owned = null;
             var handle = overlay.Handle;
             _hook.AddPassThrough(handle);

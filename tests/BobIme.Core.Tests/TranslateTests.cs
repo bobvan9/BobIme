@@ -597,13 +597,19 @@ public class TranslateTests
     }
 
     [Fact]
-    public void OverlayFont_IsAlwaysTenPointsRegardlessOfOriginalTextSize()
+    public void OverlayFont_DefaultsToTenPointsAndConvertsConfiguredSizeByDpi()
     {
-        Assert.Equal(10f, TranslateLayout.OverlayFontPt);
+        Assert.Equal(10, TranslateLayout.DefaultOverlayFontPt);
+        Assert.Equal(6, TranslateLayout.MinOverlayFontPt);
+        Assert.Equal(72, TranslateLayout.MaxOverlayFontPt);
 
-        // 按屏幕 DPI 换成 GDI+ Pixel 字体：96 DPI 下 10pt≈13.33px，120 DPI 下≈16.67px。
-        Assert.Equal(13.333f, TranslateLayout.OverlayFontPx(96f), 3);
-        Assert.Equal(16.667f, TranslateLayout.OverlayFontPx(120f), 3);
+        // 按屏幕 DPI 换成 GDI+ Pixel 字体：96 DPI 下 10pt≈13.33px，120 DPI 下≈16.67px；任意设定字号同一公式。
+        Assert.Equal(13.333f, TranslateLayout.OverlayFontPx(TranslateLayout.DefaultOverlayFontPt, 96f), 3);
+        Assert.Equal(16.667f, TranslateLayout.OverlayFontPx(TranslateLayout.DefaultOverlayFontPt, 120f), 3);
+        Assert.Equal(20f, TranslateLayout.OverlayFontPx(15, 96f), 3);
+        Assert.Equal(6, TranslateLayout.ClampOverlayFontPt(1));
+        Assert.Equal(72, TranslateLayout.ClampOverlayFontPt(999));
+        Assert.Equal(18, TranslateLayout.ClampOverlayFontPt(18));
     }
 
     [Fact]
@@ -640,7 +646,7 @@ public class TranslateTests
     }
 
     [Fact]
-    public void OverlayLayout_UsesTenPointFontAndOneScrollbarForTheWholeSelection()
+    public void OverlayLayout_UsesDefaultTenPointFontAndOneScrollbarForTheWholeSelection()
     {
         RunSta(() =>
         {
@@ -653,6 +659,9 @@ public class TranslateTests
             var box = (RectangleF)DrawnProp(block, "Box");
             var cover = (RectangleF)DrawnProp(block, "Cover");
 
+            using var screen = Graphics.FromHwnd(IntPtr.Zero);
+            Assert.Equal(10, IntField(form, "_overlayFontPt"));
+            Assert.Equal(TranslateLayout.OverlayFontPx(10, screen.DpiY), FormField(form, "_overlayFontPx"), 3);
             Assert.Equal("Microsoft YaHei UI", font.Name);
             Assert.Equal(FormField(form, "_overlayFontPx"), font.Size, 3);
             Assert.Equal(new RectangleF(0, 0, 240, 100), box);
@@ -660,6 +669,43 @@ public class TranslateTests
             Assert.Equal(0f, (float)DrawnProp(block, "TextTop"));
             Assert.True((bool)DrawnProp(block, "Scrollable"));
             Assert.True((float)DrawnProp(block, "MaxScroll") > 0f);
+        });
+    }
+
+    [Fact]
+    public void OverlayLayout_UsesConfiguredFontPointSizeAndClampsOutOfRange()
+    {
+        RunSta(() =>
+        {
+            var text = string.Concat(Enumerable.Repeat("pack my box with five dozen liquor jugs and move it to the old dock now ", 8));
+            using var screen = Graphics.FromHwnd(IntPtr.Zero);
+            using (var form = new TranslateOverlayForm(WhiteCrop(240, 100), new Rectangle(0, 0, 240, 100), [Block(0, 0, 1000, 1000, text)], 18))
+            {
+                var drawn = DrawnBlocks(form);
+                Assert.Single(drawn);
+                var font = (Font)DrawnProp(drawn[0]!, "Font");
+                var expectedPx = TranslateLayout.OverlayFontPx(18, screen.DpiY);
+
+                Assert.Equal(18, IntField(form, "_overlayFontPt"));
+                Assert.Equal(expectedPx, FormField(form, "_overlayFontPx"), 3);
+                Assert.Equal(expectedPx, font.Size, 3);
+                Assert.Equal("Microsoft YaHei UI", font.Name);
+                Assert.True((bool)DrawnProp(drawn[0]!, "Scrollable"));
+            }
+
+            using (var huge = new TranslateOverlayForm(WhiteCrop(240, 100), new Rectangle(0, 0, 240, 100), [Block(0, 0, 1000, 1000, "Short")], 999))
+            {
+                var font = (Font)DrawnProp(DrawnBlocks(huge)[0]!, "Font");
+                Assert.Equal(TranslateLayout.MaxOverlayFontPt, IntField(huge, "_overlayFontPt"));
+                Assert.Equal(TranslateLayout.OverlayFontPx(TranslateLayout.MaxOverlayFontPt, screen.DpiY), font.Size, 3);
+            }
+
+            using (var tiny = new TranslateOverlayForm(WhiteCrop(240, 100), new Rectangle(0, 0, 240, 100), [Block(0, 0, 1000, 1000, "Short")], 1))
+            {
+                var font = (Font)DrawnProp(DrawnBlocks(tiny)[0]!, "Font");
+                Assert.Equal(TranslateLayout.MinOverlayFontPt, IntField(tiny, "_overlayFontPt"));
+                Assert.Equal(TranslateLayout.OverlayFontPx(TranslateLayout.MinOverlayFontPt, screen.DpiY), font.Size, 3);
+            }
         });
     }
 
@@ -688,7 +734,7 @@ public class TranslateTests
             var box = (RectangleF)DrawnProp(drawn, "Box");
             var font = (Font)DrawnProp(drawn, "Font");
 
-            // 固定 10pt 下 12px 高的窄框装不下一行：先撑到一行高再向右扩成单行。
+            // 默认 10pt 下 12px 高的窄框装不下一行：先撑到一行高再向右扩成单行。
             Assert.Equal(FormField(form, "_overlayFontPx"), font.Size, 3);
             Assert.True(box.Width > 150f, $"expected a widened box, got width {box.Width}");
             Assert.True(box.Height >= font.GetHeight(), $"expected the box to grow to one line, got height {box.Height}");
@@ -755,6 +801,11 @@ public class TranslateTests
 
     private static float FormField(TranslateOverlayForm form, string name) =>
         (float)typeof(TranslateOverlayForm)
+            .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(form)!;
+
+    private static int IntField(TranslateOverlayForm form, string name) =>
+        (int)typeof(TranslateOverlayForm)
             .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(form)!;
 
@@ -1198,6 +1249,8 @@ public class TranslateTests
         Assert.Equal(KeyBinding.Combo(A, ctrl: true, alt: true), settings.TranslateScreenshotKey);
         Assert.Equal(KeyBinding.Combo(T, ctrl: true, alt: true), settings.TranslateWindowKey);
         Assert.Equal(TranslateProtocol.AutoTarget, settings.TranslateTarget);
+        Assert.Equal(10, settings.TranslateOverlayFontPt);
+        Assert.Equal(TranslateLayout.DefaultOverlayFontPt, settings.TranslateOverlayFontPt);
         Assert.Null(settings.FindToggleConflict());
     }
 
@@ -1213,6 +1266,7 @@ public class TranslateTests
                 TranslateScreenshotKey = KeyBinding.Combo(S, ctrl: true, shift: true),
                 TranslateWindowKey = KeyBinding.Combo(Q, ctrl: true, alt: true),
                 TranslateTarget = "ja",
+                TranslateOverlayFontPt = 18,
             };
 
             settings.Save(path);
@@ -1223,9 +1277,32 @@ public class TranslateTests
             Assert.Equal(settings.TranslateScreenshotKey, loaded.TranslateScreenshotKey);
             Assert.Equal(settings.TranslateWindowKey, loaded.TranslateWindowKey);
             Assert.Equal("ja", loaded.TranslateTarget);
+            Assert.Equal(18, loaded.TranslateOverlayFontPt);
             Assert.DoesNotContain("apiKey", text, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("translateKey", text, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("translate-key", text, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(-3, 6)]
+    [InlineData(3, 6)]
+    [InlineData(18, 18)]
+    [InlineData(999, 72)]
+    public void TranslateOverlayFont_IsClampedWhenLoadingHandEditedSettings(int saved, int expected)
+    {
+        var path = TempFile(".json");
+        try
+        {
+            File.WriteAllText(path, $$"""{"translateOverlayFontPt": {{saved}}}""");
+
+            Assert.True(AppSettings.TryLoadFrom(path, out var imported));
+            Assert.Equal(expected, imported.TranslateOverlayFontPt);
+            Assert.Equal(expected, AppSettings.Load(path).TranslateOverlayFontPt);
         }
         finally
         {
@@ -1300,18 +1377,22 @@ public class TranslateTests
             TranslateScreenshotKey = KeyBinding.Combo(S, ctrl: true, alt: true),
             TranslateWindowKey = KeyBinding.Combo(Q, ctrl: true, alt: true),
             TranslateTarget = "de",
+            TranslateOverlayFontPt = 18,
         };
         var draft = live.Clone();
         draft.TranslateEnabled = false;
         draft.TranslateTarget = "fr";
         draft.TranslateScreenshotKey = KeyBinding.None;
+        draft.TranslateOverlayFontPt = 14;
 
         Assert.True(live.TranslateEnabled);
         Assert.Equal(KeyBinding.Combo(S, ctrl: true, alt: true), live.TranslateScreenshotKey);
         Assert.Equal("de", live.TranslateTarget);
+        Assert.Equal(18, live.TranslateOverlayFontPt);
         Assert.False(draft.TranslateEnabled);
         Assert.Equal(KeyBinding.Combo(Q, ctrl: true, alt: true), draft.TranslateWindowKey);
         Assert.Equal("fr", draft.TranslateTarget);
+        Assert.Equal(14, draft.TranslateOverlayFontPt);
     }
 
     [Fact]
@@ -1331,6 +1412,23 @@ public class TranslateTests
     }
 
     // ---- 快捷键分发 ----
+
+    [Fact]
+    public void Configure_PassesTranslateOverlayFontToTheManager()
+    {
+        using var hook = new LowLevelKeyboardHook { OnKeyDown = _ => false };
+        using var manager = new TranslationManager(_ => { }, hook, _ => { });
+        var field = typeof(TranslationManager).GetField("_overlayFontPt", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        manager.Configure(new AppSettings { TranslateEnabled = true, TranslateOverlayFontPt = 18 }, "key");
+        Assert.Equal(18, (int)field.GetValue(manager)!);
+
+        manager.Configure(new AppSettings { TranslateEnabled = true, TranslateOverlayFontPt = 999 }, "key");
+        Assert.Equal(TranslateLayout.MaxOverlayFontPt, (int)field.GetValue(manager)!);
+
+        manager.Configure(new AppSettings(), "key");
+        Assert.Equal(TranslateLayout.DefaultOverlayFontPt, (int)field.GetValue(manager)!);
+    }
 
     [Fact]
     public void Hotkeys_AreIgnoredWhileTranslationIsOff()

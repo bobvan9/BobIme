@@ -3,17 +3,25 @@ using System.Drawing;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、固定字号、背景取色、
+/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、统一字号、背景取色、
 /// 按给定字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）、点击命中哪一块。
 /// 文字绘制、颜色选择、滚动条这些留在 <c>TranslateOverlayForm</c> 里做。
 /// </summary>
 public static class TranslateLayout
 {
-    /// <summary>结果层译文统一用的字号（磅），不随原文字号、模型估算值或原框大小变化。</summary>
-    public const float OverlayFontPt = 10f;
+    /// <summary>截图翻译结果层默认字号（磅），可在设置里自行调整。</summary>
+    public const int DefaultOverlayFontPt = 10;
 
-    /// <summary>把固定字号按屏幕 DPI 换算成 GDI+ Pixel 字体的像素大小；排版和绘制共用，避免两边 DPI 不一致。</summary>
-    public static float OverlayFontPx(float dpiY) => ToPixel(OverlayFontPt, dpiY);
+    /// <summary>截图翻译结果层可设字号上限与下限（磅）。</summary>
+    public const int MinOverlayFontPt = 6;
+    public const int MaxOverlayFontPt = 72;
+
+    /// <summary>把越界字号夹回可设范围，设置读取和结果层构造共用。</summary>
+    public static int ClampOverlayFontPt(int fontPt) =>
+        Math.Clamp(fontPt, MinOverlayFontPt, MaxOverlayFontPt);
+
+    /// <summary>把设定字号（磅）按屏幕 DPI 换算成 GDI+ Pixel 字体的像素大小；排版和绘制共用，避免两边 DPI 不一致。</summary>
+    public static float OverlayFontPx(float fontPt, float dpiY) => ToPixel(fontPt, dpiY);
 
     private static float ToPixel(float pt, float dpiY) => pt * dpiY / 72f;
 
@@ -24,7 +32,7 @@ public static class TranslateLayout
     public static bool IsNoOp(TranslateBlock block) =>
         string.Equals(block.Text.Trim(), block.Translation.Trim(), StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>这块要不要画译文：不是无改动、像素框宽高都 ≥ 4；原文字号不参与判断，译文统一 10pt。</summary>
+    /// <summary>这块要不要画译文：不是无改动、像素框宽高都 ≥ 4；原文字号不参与判断，译文统一用设定字号。</summary>
     public static bool IsDrawable(TranslateBlock block, Size image) => UndrawableReason(block, image).Length == 0;
 
     /// <summary>这块为什么画不了（给排查日志看）：译文同原文、框太小几条都列出来；能画就是空串。</summary>
@@ -89,7 +97,7 @@ public static class TranslateLayout
 
     /// <summary>
     /// 把模型返回的文字块合成整次框选唯一的区块：覆盖整张截图（0,0,1000,1000），按模型输出顺序把可画块的译文
-    /// 用换行拼接起来，不带分块颜色/粗体/原字号，结果层只按这一整块采样一次背景和前景、统一用 10pt 排版。
+    /// 用换行拼接起来，不带分块颜色/粗体/原字号，结果层只按这一整块采样一次背景和前景、按设定字号统一排版。
     /// 没有任何可画块时返回 null。
     /// </summary>
     public static TranslateBlock? SingleBlock(IReadOnlyList<TranslateBlock> blocks, Size image)
@@ -279,7 +287,7 @@ public static class TranslateLayout
     /// <summary>
     /// 原框比一行译文还矮时，以原框中心为基准把高度撑到一行高（夹在图片范围内）。
     /// 固定字号后小字原框可能装不下一行，撑开而不是裁掉半行或缩字；要先撑高再右扩，
-    /// 10pt 行高比多数原文字框高，不先撑高的话单行永远判超框、右扩永远不会成功。
+    /// 默认 10pt 行高比多数原文字框高，不先撑高的话单行永远判超框、右扩永远不会成功。
     /// </summary>
     public static RectangleF GrowToMinHeight(RectangleF box, float minHeight, RectangleF bounds)
     {

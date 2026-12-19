@@ -111,6 +111,14 @@ internal sealed class SettingsForm : Form
     private readonly KeyBox _translateShotKey = new();
     private readonly KeyBox _translateWindowKey = new();
     private readonly ComboBox _translateTarget = Picker();
+    private readonly NumericUpDown _translateFontPt = new()
+    {
+        Minimum = TranslateLayout.MinOverlayFontPt,
+        Maximum = TranslateLayout.MaxOverlayFontPt,
+        Increment = 1,
+        TextAlign = HorizontalAlignment.Left,
+        Width = 64,
+    };
     private readonly TextBox _translateApiKey = new()
     {
         UseSystemPasswordChar = true,
@@ -362,8 +370,15 @@ internal sealed class SettingsForm : Form
         AddRow("截图翻译", KeyPanel(_translateShotKey));
         AddRow("翻译窗口", KeyPanel(_translateWindowKey));
         AddRow("翻译语言", _translateTarget);
+        AddRow("截图翻译字号", Flow(_translateFontPt, new Label
+        {
+            Text = $"pt（{TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}，默认 {TranslateLayout.DefaultOverlayFontPt}）",
+            AutoSize = true,
+            ForeColor = HintColor,
+            Margin = new Padding(2, 4, 0, 0),
+        }));
         AddRow("", Note(
-            "截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给豆包视觉大模型识别并翻译；整次框选作为一个文字块，译文统一 10pt 全部显示在这块区域里，放不下可滚动，点文字复制译文，Ctrl+C 或「复制全部」复制全部译文，Esc 或右键关闭。"
+            $"截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给豆包视觉大模型识别并翻译；整次框选作为一个文字块，译文统一按「截图翻译字号」全部显示在这块区域里（默认 {TranslateLayout.DefaultOverlayFontPt}pt，可设 {TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}pt），放不下可滚动，点文字复制译文，Ctrl+C 或「复制全部」复制全部译文，Esc 或右键关闭。"
             + "翻译窗口：按下快捷键弹出小窗，输入或粘贴文字，译成所选语言。"
             + "两个快捷键都要带 Ctrl / Alt / Shift，启用后归翻译用，打字时不再输入它们；跟别的快捷键撞了保存时会提示。"
             + "翻译语言选「自动」时，中文译成英文、其他语言译成中文。"));
@@ -878,6 +893,7 @@ internal sealed class SettingsForm : Form
         _translateShotKey.Binding = settings.TranslateScreenshotKey;
         _translateWindowKey.Binding = settings.TranslateWindowKey;
         SelectTarget(settings.TranslateTarget);
+        _translateFontPt.Value = TranslateLayout.ClampOverlayFontPt(settings.TranslateOverlayFontPt);
         _pageSize.Value = settings.PageSize;
         Select(_pageKeys, settings.PageKeys);
         Select(_candidatePlacement, settings.CandidatePlacement);
@@ -1038,6 +1054,7 @@ internal sealed class SettingsForm : Form
         draft.TranslateScreenshotKey = _translateShotKey.Binding;
         draft.TranslateWindowKey = _translateWindowKey.Binding;
         draft.TranslateTarget = (_translateTarget.SelectedItem as LangOption)?.Value ?? TranslateProtocol.AutoTarget;
+        draft.TranslateOverlayFontPt = (int)_translateFontPt.Value;
         draft.PageSize = (int)_pageSize.Value;
         draft.PageKeys = (PageKeySet)((Option)_pageKeys.SelectedItem!).Value;
         draft.CandidatePlacement = (CandidatePlacement)((Option)_candidatePlacement.SelectedItem!).Value;
