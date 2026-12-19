@@ -253,6 +253,15 @@ internal sealed class ImeApplicationContext : ApplicationContext
             return;
         }
 
+        // 后台窗口（不是当前前台的那个）内部改焦点、刷新、弹不带激活的浮层时，系统也会夹带一条
+        // EVENT_SYSTEM_FOREGROUND，事件里报的是那个后台窗口，GetForegroundWindow() 却仍是原前台。
+        // 只认此刻真正的前台：否则后台窗口若是「看不见」的就误关整窗闸门、且再没有真前台事件来松开，
+        // 原来的前台窗口就一直打不了字，非得再点一次才行。
+        if (hwnd != Native.GetForegroundWindow())
+        {
+            return;
+        }
+
         // 录音途中切走窗口（包括弹出自家设置、点任务栏）：说的字不知道该落哪，直接取消。
         // 真有会话时才去读事件窗口的详情，平时换前台不读窗口信息、不写日志。
         var foregroundDetail = _voice.HasSession ? WindowInfo.Describe(hwnd) : null;

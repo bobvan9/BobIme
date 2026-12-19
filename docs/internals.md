@@ -224,6 +224,14 @@
   浮层收起后不再来前台事件，闸就一直回不来了（同样不可激活的 RustDesk Tao 窗靠 `IsUnseen` 挡）。
   `FocusGateTests` 30 条，共 619。活体验证（WinForms 探针窗，TextBox/Button 交替聚焦 + 发键）：
   TextBox 出候选、Button 放键且 `KeyDown` 数数 +1、不出候选，多轮一致。
+- **后台窗口的假前台事件**（2026-12-19「在 A 窗口输入，B 窗口刷新了一下，A 没失焦却打不了字，非得再点一次 A」）：
+  两进程 WinEvent 探针复现——后台进程 B 里 `button.Focus()` / `listBox.Focus()`、显示/收起不带激活的浮层
+  （`WS_EX_NOACTIVATE`，甚至 `vis=False`）时，系统都投了一条 `EVENT_SYSTEM_FOREGROUND`，事件 `hwnd` 是 B 或那个浮层，
+  而此刻 `GetForegroundWindow()` 仍是 A（探针里 `same=False`），A 里焦点的 UIA 元素也照旧是带 TextPattern 的输入框。
+  旧代码只信事件 `hwnd`：B 若是看不见的窗口或 NOACTIVATE 浮层，就落进 `ForegroundGate.Hidden` 且 `_gateArmed=false`，
+  之后没有真前台事件来松闸，A 就一直不组码，直到再点 A 来一条真事件（真切换时探针里 `same=True`）。
+  修法：`OnForegroundChanged` 在自家 NOACTIVATE 浮层过滤之后核一道 `hwnd != Native.GetForegroundWindow()` 直接返回；
+  顺带也挡住后台事件误取消语音、误改 `_lastUserForeground` 与按程序定档的顶档/还档。
 - 开机时已经在前台的那个窗口不等事件，构造函数里自己补一次 `OnForegroundChanged`。
 - 表为空等于没这个功能；`FocusWatcher` 装不上也只是规则表不生效，输入法本身照常用。
 
