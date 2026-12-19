@@ -198,6 +198,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _translateKey = TranslateCredential.Load();
         _translate = new TranslationManager(Post, _hook, PrepareForTranslate);
         _translate.Configure(_settings, _translateKey);
+        _hook.DeferAlt = ShouldDeferAlt;
+        _hook.DeferAltWithShift = ShouldDeferAltWithShift;
         _hook.Install();
 
         // 窗口事件钩子只管前台换人和窗口里换焦点控件：开机时已经在前台的那个窗口自己补一次，不等事件。
@@ -676,6 +678,44 @@ internal sealed class ImeApplicationContext : ApplicationContext
         catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
         {
         }
+    }
+
+    /// <summary>
+    /// 钩子线程调用：当前生效的快捷键里有没有不带 Ctrl 的 Alt 组合键。
+    /// 有就先把物理 Alt 扣住，等下一个键判完是不是我们的组合键，免得目标程序只收到 Alt 就弹菜单。
+    /// </summary>
+    private bool ShouldDeferAlt()
+    {
+        if (_foregroundGate == ForegroundGate.PassThrough)
+        {
+            return false;
+        }
+
+        if (_controller.Enabled && _voice.UsesPlainAltTrigger)
+        {
+            return true;
+        }
+
+        return _translate.UsesPlainAltShortcut || _controller.HasActivePlainAltCombo;
+    }
+
+    /// <summary>
+    /// 当前生效的快捷键里有没有带 Shift 的 Alt 组合键。没有的话，Alt 扣着时一看到 Shift
+    /// 就先把 Alt 补下去，Alt+Shift 切输入语言照常生效；有的话得继续等主键，不能漏 Alt 给目标程序。
+    /// </summary>
+    private bool ShouldDeferAltWithShift()
+    {
+        if (_foregroundGate == ForegroundGate.PassThrough)
+        {
+            return false;
+        }
+
+        if (_controller.Enabled && _voice.UsesShiftedPlainAltTrigger)
+        {
+            return true;
+        }
+
+        return _translate.UsesShiftedPlainAltShortcut || _controller.HasActiveShiftedPlainAltCombo;
     }
 
     private bool OnKeyDown(KeyEvent key)

@@ -144,6 +144,29 @@ public sealed class ImeController
     /// <summary>丢掉当前编码，不产出任何文本。</summary>
     public void Reset() => _engine.Clear();
 
+    /// <summary>当前有没有生效的「Alt 不带 Ctrl」组合键；钩子据此决定是否先把物理 Alt 扣住。</summary>
+    internal bool HasActivePlainAltCombo => HasActivePlainAltComboMatching(shifted: false);
+
+    internal bool HasActiveShiftedPlainAltCombo => HasActivePlainAltComboMatching(shifted: true);
+
+    private bool HasActivePlainAltComboMatching(bool shifted)
+    {
+        var settings = Settings;
+        bool Match(KeyBinding binding) => shifted ? binding.IsShiftedPlainAltCombo : binding.IsPlainAltCombo;
+        if (Match(settings.EnabledToggle))
+        {
+            return true;
+        }
+
+        if (!Enabled)
+        {
+            return false;
+        }
+
+        return Match(settings.EnglishToggle)
+            || (ChineseMode && Match(settings.PunctuationToggle));
+    }
+
     public KeyDecision OnKeyDown(KeyEvent key)
     {
         var settings = Settings;

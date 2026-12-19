@@ -59,6 +59,12 @@ internal sealed class TranslationManager : IDisposable
         _apiKey = apiKey?.Trim() ?? "";
     }
 
+    /// <summary>当前翻译快捷键里有没有生效的「Alt 不带 Ctrl」组合键；钩子据此决定是否先把物理 Alt 扣住。</summary>
+    internal bool UsesPlainAltShortcut => _screenshotKey.IsPlainAltCombo || _windowKey.IsPlainAltCombo;
+
+    internal bool UsesShiftedPlainAltShortcut =>
+        _screenshotKey.IsShiftedPlainAltCombo || _windowKey.IsShiftedPlainAltCombo;
+
     /// <summary>钩子线程调用：返回 true 表示这个 keydown 被翻译的快捷键吞掉。</summary>
     public bool OnKeyDown(KeyEvent key)
     {
@@ -257,12 +263,13 @@ internal sealed class TranslationManager : IDisposable
 
         void Apply(IReadOnlyList<TranslateBlock> blocks)
         {
-            var drawable = TranslateLayout.Drawable(blocks, crop.Size);
-            if (drawable.Count == 0)
+            var single = TranslateLayout.SingleBlock(blocks, crop.Size);
+            if (single is null)
             {
                 return;
             }
 
+            var drawable = new[] { single };
             if (_resultOverlay is { IsDisposed: false } existing)
             {
                 existing.UpdateDrawable(drawable);
@@ -321,8 +328,8 @@ internal sealed class TranslationManager : IDisposable
                 return;
             }
 
-            var drawable = TranslateLayout.Drawable(blocks, crop.Size);
-            if (drawable.Count == 0)
+            var single = TranslateLayout.SingleBlock(blocks, crop.Size);
+            if (single is null)
             {
                 TranslateLog.Write(
                     $"截图翻译：模型返回 {blocks.Count} 块，没有可画的"
@@ -333,6 +340,7 @@ internal sealed class TranslationManager : IDisposable
                 return;
             }
 
+            var drawable = new[] { single };
             if (_resultOverlay is { IsDisposed: false } resultOverlay)
             {
                 resultOverlay.UpdateDrawable(drawable);

@@ -11,12 +11,12 @@ public class HookInjectionTests
 {
     private static nint Fire(
         LowLevelKeyboardHook hook, uint vk, nint extraInfo,
-        uint flags = Native.LLKHF_INJECTED, int message = Native.WM_KEYDOWN)
+        uint flags = Native.LLKHF_INJECTED, int message = Native.WM_KEYDOWN, uint scan = 0x1E)
     {
         var raw = new Native.KBDLLHOOKSTRUCT
         {
             vkCode = vk,
-            scanCode = 0x1E,
+            scanCode = scan,
             flags = flags,
             dwExtraInfo = extraInfo,
         };
@@ -31,6 +31,10 @@ public class HookInjectionTests
             Marshal.FreeHGlobal(memory);
         }
     }
+
+    private static nint Physical(LowLevelKeyboardHook hook, uint vk, uint scan = 0x1E, bool up = false) =>
+        Fire(hook, vk, 0, flags: 0,
+            message: up ? Native.WM_KEYUP : Native.WM_KEYDOWN, scan: scan);
 
     [Fact]
     public void Own_text_insertion_events_carry_the_self_tag_and_keep_unicode_flags()
@@ -101,5 +105,209 @@ public class HookInjectionTests
 
         Assert.Equal(0, result);
         Assert.Equal(['B'], seen);
+    }
+
+    [Fact]
+    public void Plain_alt_combo_is_deferred_so_target_gets_no_alt_or_key()
+    {
+        const uint LAlt = 0xA4;
+        const uint D = 0x44;
+        var seen = new List<KeyEvent>();
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            DeferAlt = () => true,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+            OnKeyDown = key =>
+            {
+                seen.Add(key);
+                return key.Vk == D && key.Alt && !key.Ctrl && !key.Shift;
+            },
+        };
+
+        Assert.Equal(1, Physical(hook, LAlt, 0x38));
+        Assert.Equal(1, Physical(hook, D, 0x20));
+        Assert.Equal(1, Physical(hook, D, 0x20, up: true));
+        Assert.Equal(1, Physical(hook, LAlt, 0x38, up: true));
+
+        Assert.Empty(replay);
+        var combo = Assert.Single(seen, key => key.Vk == D);
+        Assert.True(combo.Alt);
+        Assert.False(combo.Ctrl);
+        Assert.False(combo.Shift);
+    }
+
+    [Fact]
+    public void Unmatched_alt_chord_replays_alt_down_before_passing_the_key()
+    {
+        const uint LAlt = 0xA4;
+        const uint E = 0x45;
+        var seen = new List<KeyEvent>();
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            DeferAlt = () => true,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+            OnKeyDown = key =>
+            {
+                seen.Add(key);
+                return false;
+            },
+        };
+
+        Assert.Equal(1, Physical(hook, LAlt, 0x38));
+        Assert.Equal(0, Physical(hook, E, 0x12));
+        Assert.Equal(0, Physical(hook, E, 0x12, up: true));
+        Assert.Equal(0, Physical(hook, LAlt, 0x38, up: true));
+
+        var replayed = Assert.Single(replay);
+        Assert.Equal((LAlt, 0x38u, true), replayed);
+        Assert.True(seen.Single(key => key.Vk == E).Alt);
+    }
+
+    [Fact]
+    public void Bare_alt_is_replayed_down_and_up_when_no_key_follows()
+    {
+        const uint LAlt = 0xA4;
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            DeferAlt = () => true,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+            OnKeyDown = _ => false,
+        };
+
+        Assert.Equal(1, Physical(hook, LAlt, 0x38));
+        Assert.Equal(1, Physical(hook, LAlt, 0x38, up: true));
+
+        Assert.Equal([(LAlt, 0x38u, true), (LAlt, 0x38u, false)], replay);
+    }
+
+    [Fact]
+    public void Claimed_alt_keeps_swallowing_repeats_after_alt_is_released()
+    {
+        const uint LAlt = 0xA4;
+        const uint D = 0x44;
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            DeferAlt = () => true,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+            OnKeyDown = key => key.Vk == D && key.Alt,
+        };
+
+        Assert.Equal(1, Physical(hook, LAlt, 0x38));
+        Assert.Equal(1, Physical(hook, D, 0x20));
+        Assert.Equal(1, Physical(hook, LAlt, 0x38, up: true));
+        Assert.Equal(1, Physical(hook, D, 0x20));
+        Assert.Equal(1, Physical(hook, D, 0x20, up: true));
+
+        Assert.Empty(replay);
+    }
+
+    [Fact]
+    public void Ctrl_plus_alt_combo_matches_without_the_altdown_flag_and_skips_deferral()
+    {
+        const uint LCtrl = 0xA2;
+        const uint LAlt = 0xA4;
+        const uint A = 0x41;
+        var seen = new List<KeyEvent>();
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            DeferAlt = () => true,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+            OnKeyDown = key =>
+            {
+                seen.Add(key);
+                return key.Vk == A && key.Ctrl && key.Alt;
+            },
+        };
+
+        Assert.Equal(0, Physical(hook, LCtrl, 0x1D));
+        Assert.Equal(0, Physical(hook, LAlt, 0x38));
+        Assert.Equal(1, Physical(hook, A, 0x1E));
+        Assert.Equal(1, Physical(hook, A, 0x1E, up: true));
+        Assert.Equal(0, Physical(hook, LAlt, 0x38, up: true));
+        Assert.Equal(0, Physical(hook, LCtrl, 0x1D, up: true));
+
+        Assert.Empty(replay);
+        Assert.True(seen.Single(key => key.Vk == A).Alt);
+        Assert.True(seen.Single(key => key.Vk == A).Ctrl);
+    }
+
+    [Fact]
+    public void Alt_shift_releases_alt_before_passing_shift_when_shift_is_not_part_of_a_shortcut()
+    {
+        const uint LAlt = 0xA4;
+        const uint LShift = 0xA0;
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            DeferAlt = () => true,
+            DeferAltWithShift = () => false,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+            OnKeyDown = _ => false,
+        };
+
+        Assert.Equal(1, Physical(hook, LAlt, 0x38));
+        Assert.Empty(replay);
+        Assert.Equal(0, Physical(hook, LShift, 0x2A));
+        Assert.Equal([(LAlt, 0x38u, true)], replay);
+        Assert.Equal(0, Physical(hook, LShift, 0x2A, up: true));
+        Assert.Equal(0, Physical(hook, LAlt, 0x38, up: true));
+        Assert.Single(replay);
+    }
+
+    [Fact]
+    public void Shifted_alt_combo_keeps_alt_deferred_for_the_main_key()
+    {
+        const uint LAlt = 0xA4;
+        const uint LShift = 0xA0;
+        const uint D = 0x44;
+        var seen = new List<KeyEvent>();
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            DeferAlt = () => true,
+            DeferAltWithShift = () => true,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+            OnKeyDown = key =>
+            {
+                seen.Add(key);
+                return key.Vk == D && key.Alt && key.Shift;
+            },
+        };
+
+        Assert.Equal(1, Physical(hook, LAlt, 0x38));
+        Assert.Equal(0, Physical(hook, LShift, 0x2A));
+        Assert.Equal(1, Physical(hook, D, 0x20));
+        Assert.Equal(0, Physical(hook, LShift, 0x2A, up: true));
+        Assert.Equal(1, Physical(hook, D, 0x20, up: true));
+        Assert.Equal(1, Physical(hook, LAlt, 0x38, up: true));
+
+        Assert.Empty(replay);
+        var combo = Assert.Single(seen, key => key.Vk == D);
+        Assert.True(combo.Alt);
+        Assert.True(combo.Shift);
+    }
+
+    [Fact]
+    public void Mouse_press_while_alt_is_deferred_replays_alt_down_before_the_mouse_event()
+    {
+        const uint LAlt = 0xA4;
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            DeferAlt = () => true,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+            OnKeyDown = _ => false,
+        };
+
+        Assert.Equal(1, Physical(hook, LAlt, 0x38));
+        Assert.Equal(0, hook.MouseProc(0, Native.WM_LBUTTONDOWN, 0));
+        Assert.Equal([(LAlt, 0x38u, true)], replay);
+        Assert.Equal(0, Physical(hook, LAlt, 0x38, up: true));
+        Assert.Single(replay);
     }
 }

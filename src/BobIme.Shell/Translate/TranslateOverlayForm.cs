@@ -4,15 +4,16 @@ using System.Runtime.InteropServices;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 路线一的结果层：把框选的截图原样铺在框选区域上，每个文字块先用采样到的背景色盖掉原文、再默认用 12pt 画译文
-/// （原框高度连一行 12pt 都放不下时改用 9pt）；放不下的译文折行、能右扩就右扩，仍溢出就加滚动条（和字号无关）；
-/// 点某块文字复制它的译文，Ctrl+C 或右上角「复制全部」复制全部译文，Esc、右键或点击覆盖层外任何地方关闭。
+/// 路线一的结果层：把框选的截图原样铺在框选区域上，每次截图翻译只画一个覆盖整个框选区域的文字块：
+/// 先按整块只采样一次背景色和前景色盖掉原文，再用统一的 10pt 画全部译文（不缩字、不分块设字号）；
+/// 放不下就折行，仍溢出就用这一块自己的滚动条；点文字复制整块译文，Ctrl+C 或右上角「复制全部」复制全部译文，
+/// Esc、右键或点击覆盖层外任何地方关闭。
 /// 自己拿焦点（为了接 Esc / Ctrl+C），挂到钩子的临时放行名单上。
 /// 传进来的框选位图归它所有，关掉时释放。
 /// </summary>
 internal sealed class TranslateOverlayForm : Form
 {
-    private const string HintText = "点击某块文字复制译文　Esc / 右键关闭";
+    private const string HintText = "点击复制译文　Esc / 右键关闭";
     private const string HintTextShort = "点击复制译文　Esc 关闭";
     private const string CopyAllText = "复制全部";
     private const int ToastMs = 1800;
@@ -43,7 +44,6 @@ internal sealed class TranslateOverlayForm : Form
     private readonly Dictionary<TranslateBlock, (Color Background, Color Foreground)> _styles = new();
     private readonly Dictionary<(bool Bold, float FontPx), Font> _fonts = new();
     private float _overlayFontPx;
-    private float _fallbackFontPx;
     private readonly Font _pillFont = TranslateUi.BodyFont();
     private readonly System.Windows.Forms.Timer _toastTimer = new() { Interval = ToastMs };
     private string? _toast;
@@ -183,7 +183,7 @@ internal sealed class TranslateOverlayForm : Form
         {
             if (drawn.Scrollable)
             {
-                _scrollOffsets[drawn.Block] = drawn.ScrollOffset;
+                _scrollOffsets[ScrollKey(drawn.Block)] = drawn.ScrollOffset;
             }
         }
 
@@ -368,7 +368,6 @@ internal sealed class TranslateOverlayForm : Form
     private void UpdateFontSizes(float dpiY)
     {
         _overlayFontPx = TranslateLayout.OverlayFontPx(dpiY);
-        _fallbackFontPx = TranslateLayout.OverlayFallbackFontPx(dpiY);
     }
 
     private void AppendLayout(int firstAdded)
@@ -489,8 +488,8 @@ internal sealed class TranslateOverlayForm : Form
         }
 
         var (background, foreground) = StyleFor(block, rect);
-        // 默认 12pt；只有原框高度连一行 12pt 都放不下才回退 9pt，译文溢不溢出、要不要滚动条都不影响字号。
-        var fontPx = rect.Height + 0.5f >= FontFor(block.Bold, _overlayFontPx).GetHeight(g) ? _overlayFontPx : _fallbackFontPx;
+        // 全层统一 10pt，不按原文字号、模型估算字号或框高回退/放大。
+        var fontPx = _overlayFontPx;
         var fitted = FitAtFont(index, rect, blocks, imageBounds, block.Translation, block.Bold, fontPx, background, g);
         var box = fitted.Box;
         var wrapped = fitted.Wrapped;
@@ -502,7 +501,9 @@ internal sealed class TranslateOverlayForm : Form
         }
 
         var cover = RectangleF.Intersect(RectangleF.Inflate(box, TranslateLayout.CoverInflate, TranslateLayout.CoverInflate), imageBounds);
-        var textTop = box.Top + Math.Max(0f, (box.Height - wrapped.ContentHeight) / 2f);
+        // 整次框选只有一块，译文从区块左上角开始排；普通小块仍在框内垂直居中。
+        var fillsImage = box.Width >= imageBounds.Width - 0.01f && box.Height >= imageBounds.Height - 0.01f;
+        var textTop = box.Top + (fillsImage ? 0f : Math.Max(0f, (box.Height - wrapped.ContentHeight) / 2f));
         var drawn = new DrawnBlock(
             block, cover, box, background, foreground, font, wrapped.Lines, wrapped.LineHeight, box.Left, textTop, wrapped.ContentHeight, scrollable);
         if (scrollable)
@@ -511,7 +512,7 @@ internal sealed class TranslateOverlayForm : Form
             {
                 drawn.ScrollOffset = Math.Clamp(saved, 0f, drawn.MaxScroll);
             }
-            else if (_scrollOffsets.TryGetValue(block, out var remembered))
+            else if (_scrollOffsets.TryGetValue(ScrollKey(block), out var remembered))
             {
                 drawn.ScrollOffset = Math.Clamp(remembered, 0f, drawn.MaxScroll);
             }
@@ -553,7 +554,9 @@ internal sealed class TranslateOverlayForm : Form
 
     private (Color Background, Color Foreground) StyleFor(TranslateBlock block, RectangleF rect)
     {
-        if (_styles.TryGetValue(block, out var style))
+        // 流式更新时只有译文在变，同一区块只采样一次背景/前景。
+        var key = StyleKey(block);
+        if (_styles.TryGetValue(key, out var style))
         {
             return style;
         }
@@ -563,9 +566,13 @@ internal sealed class TranslateOverlayForm : Form
             ? guessed
             : TranslateLayout.ContrastColor(background);
         style = (background, foreground);
-        _styles[block] = style;
+        _styles[key] = style;
         return style;
     }
+
+    private static TranslateBlock StyleKey(TranslateBlock block) => block with { Translation = "" };
+
+    private static TranslateBlock ScrollKey(TranslateBlock block) => block with { Translation = "" };
 
     private RectangleF? TryWidenToFitAtFont(
         int index,
@@ -837,7 +844,8 @@ internal sealed class TranslateOverlayForm : Form
         var allBottom = new Rectangle(allX, Math.Max(PillTop, ClientSize.Height - allHeight - PillTop), allWidth, allHeight);
         var topOverlap = OverlapArea(hintTop) + (_copyAllVisible ? OverlapArea(allTop) : 0);
         var bottomOverlap = OverlapArea(hintBottom) + (_copyAllVisible ? OverlapArea(allBottom) : 0);
-        if (bottomOverlap < topOverlap)
+        // 单块铺满选区时上、下重叠面积打平：提示落底，别压住从左上角开始的第一行译文。
+        if (bottomOverlap <= topOverlap)
         {
             _hintPill = hintBottom;
             _copyAllRect = allBottom;

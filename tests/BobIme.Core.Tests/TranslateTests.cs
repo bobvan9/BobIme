@@ -15,6 +15,7 @@ public class TranslateTests
 {
     private const uint A = 0x41;
     private const uint B = 0x42;
+    private const uint D = 0x44;
     private const uint Q = 0x51;
     private const uint S = 0x53;
     private const uint T = 0x54;
@@ -596,97 +597,83 @@ public class TranslateTests
     }
 
     [Fact]
-    public void OverlayFont_DefaultsToTwelvePointsWithNinePointFallbackRegardlessOfOriginalTextSize()
+    public void OverlayFont_IsAlwaysTenPointsRegardlessOfOriginalTextSize()
     {
-        Assert.Equal(12f, TranslateLayout.OverlayFontPt);
-        Assert.Equal(9f, TranslateLayout.OverlayFallbackFontPt);
+        Assert.Equal(10f, TranslateLayout.OverlayFontPt);
 
-        // 按屏幕 DPI 换成 GDI+ Pixel 字体：96 DPI 下 12pt=16px、9pt=12px；120 DPI 下 20px、15px。
-        Assert.Equal(16f, TranslateLayout.OverlayFontPx(96f), 3);
-        Assert.Equal(20f, TranslateLayout.OverlayFontPx(120f), 3);
-        Assert.Equal(12f, TranslateLayout.OverlayFallbackFontPx(96f), 3);
-        Assert.Equal(15f, TranslateLayout.OverlayFallbackFontPx(120f), 3);
+        // 按屏幕 DPI 换成 GDI+ Pixel 字体：96 DPI 下 10pt≈13.33px，120 DPI 下≈16.67px。
+        Assert.Equal(13.333f, TranslateLayout.OverlayFontPx(96f), 3);
+        Assert.Equal(16.667f, TranslateLayout.OverlayFontPx(120f), 3);
     }
 
     [Fact]
-    public void OverlayLayout_UsesTwelvePointFontWhenTheBlockHasRoom()
+    public void SingleBlock_MergesBlocksIntoOneFullSelectionBlockInOrder()
+    {
+        var image = new Size(1000, 1000);
+        var first = Block(20, 30, 500, 80, "第一段");
+        var second = new TranslateBlock(20, 100, 500, 160, "", "Second paragraph", Color.Red, 42f, true, Color.Blue);
+        var same = new TranslateBlock(20, 200, 500, 260, "原样", " 原样 ", null, 20f, false, null);
+        var tiny = new TranslateBlock(0, 0, 2, 300, "原文", "tiny", null, 20f, false, null);
+
+        var single = TranslateLayout.SingleBlock([first, second, same, tiny], image);
+
+        Assert.NotNull(single);
+        Assert.Equal(new RectangleF(0, 0, 1000, 1000), single.ToPixelRect(image));
+        Assert.Equal("", single.Text);
+        Assert.Equal("第一段\nSecond paragraph", single.Translation);
+        Assert.Null(single.TextColor);
+        Assert.Null(single.BackgroundColor);
+        Assert.Equal(0f, single.FontSizePx);
+        Assert.False(single.Bold);
+        Assert.True(TranslateLayout.IsDrawable(single, image));
+    }
+
+    [Fact]
+    public void SingleBlock_ReturnsNullWhenNothingIsDrawable()
+    {
+        var image = new Size(1000, 1000);
+        var same = new TranslateBlock(20, 200, 500, 260, "原样", "原样", null, 20f, false, null);
+        var tiny = new TranslateBlock(0, 0, 2, 300, "原文", "tiny", null, 20f, false, null);
+
+        Assert.Null(TranslateLayout.SingleBlock([], image));
+        Assert.Null(TranslateLayout.SingleBlock([same, tiny], image));
+    }
+
+    [Fact]
+    public void OverlayLayout_UsesTenPointFontAndOneScrollbarForTheWholeSelection()
     {
         RunSta(() =>
         {
-            var block = Block(20, 20, 600, 90, "Hello world");
-            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [block]);
+            var text = string.Concat(Enumerable.Repeat("pack my box with five dozen liquor jugs and move it to the old dock now ", 8));
+            using var form = new TranslateOverlayForm(WhiteCrop(240, 100), new Rectangle(0, 0, 240, 100), [Block(0, 0, 1000, 1000, text)]);
+            var drawn = DrawnBlocks(form);
+            Assert.Single(drawn);
+            var block = drawn[0]!;
+            var font = (Font)DrawnProp(block, "Font");
+            var box = (RectangleF)DrawnProp(block, "Box");
+            var cover = (RectangleF)DrawnProp(block, "Cover");
+
+            Assert.Equal("Microsoft YaHei UI", font.Name);
+            Assert.Equal(FormField(form, "_overlayFontPx"), font.Size, 3);
+            Assert.Equal(new RectangleF(0, 0, 240, 100), box);
+            Assert.Equal(new RectangleF(0, 0, 240, 100), cover);
+            Assert.Equal(0f, (float)DrawnProp(block, "TextTop"));
+            Assert.True((bool)DrawnProp(block, "Scrollable"));
+            Assert.True((float)DrawnProp(block, "MaxScroll") > 0f);
+        });
+    }
+
+    [Fact]
+    public void OverlayLayout_KeepsTenPointFontWhenBoxIsShorterThanOneLine()
+    {
+        RunSta(() =>
+        {
+            using var form = new TranslateOverlayForm(WhiteCrop(240, 10), new Rectangle(0, 0, 240, 10), [Block(0, 0, 1000, 1000, "Short line")]);
             var drawn = DrawnBlocks(form)[0]!;
             var font = (Font)DrawnProp(drawn, "Font");
 
             Assert.Equal(FormField(form, "_overlayFontPx"), font.Size, 3);
             Assert.False((bool)DrawnProp(drawn, "Scrollable"));
-        });
-    }
-
-    [Fact]
-    public void OverlayLayout_FallsBackToNinePointWhenTheBoxCannotHoldOneTwelvePointLine()
-    {
-        RunSta(() =>
-        {
-            const string text = "Hello world";
-            var (_, line12, line9) = MeasureOverlayFont(text);
-
-            // 框高在 9pt 行高和 12pt 行高之间：12pt 连一行都放不下 → 回退 9pt；和要不要滚动无关。
-            var boxHeight = (int)MathF.Ceiling((line9 + line12) / 2f);
-            Assert.True(line9 <= boxHeight && boxHeight < line12);
-            var block = Block(20, 20, 600, 20 + boxHeight, text);
-            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [block]);
-            var drawn = DrawnBlocks(form)[0]!;
-            var font = (Font)DrawnProp(drawn, "Font");
-
-            Assert.Equal(FormField(form, "_fallbackFontPx"), font.Size, 3);
-            Assert.False((bool)DrawnProp(drawn, "Scrollable"));
-        });
-    }
-
-    [Fact]
-    public void OverlayLayout_KeepsTwelvePointWithScrollbarWhenTextOverflows()
-    {
-        RunSta(() =>
-        {
-            const string text = "pack my box with five dozen liquor jugs and move it to the old dock now";
-            var (width12, line12, _) = MeasureOverlayFont(text);
-
-            // 框高够一行 12pt，但窄到要折成多行、贴右缘没空间右扩：保持 12pt，溢出的部分用滚动条，不因为要滚动而缩字。
-            var boxWidth = (int)MathF.Round(width12 * 0.5f);
-            var boxHeight = (int)MathF.Ceiling(line12);
-            var boxRight = 990;
-            var block = Block(boxRight - boxWidth, 10, boxRight, 10 + boxHeight, text);
-            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [block]);
-            var drawn = DrawnBlocks(form)[0]!;
-            var font = (Font)DrawnProp(drawn, "Font");
-
-            Assert.Equal(FormField(form, "_overlayFontPx"), font.Size, 3);
-            Assert.True((bool)DrawnProp(drawn, "Scrollable"));
-            Assert.True((float)DrawnProp(drawn, "MaxScroll") > 0f);
-        });
-    }
-
-    [Fact]
-    public void OverlayLayout_ShortBoxUsesNinePointAndStillScrollsWhenTextOverflows()
-    {
-        RunSta(() =>
-        {
-            const string text = "pack my box with five dozen liquor jugs and move it to the old dock now";
-            var (width12, line12, line9) = MeasureOverlayFont(text);
-
-            // 框高只够一行 9pt（12pt 一行放不下 → 9pt），译文又折成多行、贴右缘扩不开：9pt 照样加滚动条。
-            var boxWidth = (int)MathF.Round(width12 * 0.5f);
-            var boxHeight = (int)MathF.Ceiling((line9 + line12) / 2f);
-            var boxRight = 990;
-            var block = Block(boxRight - boxWidth, 10, boxRight, 10 + boxHeight, text);
-            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [block]);
-            var drawn = DrawnBlocks(form)[0]!;
-            var font = (Font)DrawnProp(drawn, "Font");
-
-            Assert.Equal(FormField(form, "_fallbackFontPx"), font.Size, 3);
-            Assert.True((bool)DrawnProp(drawn, "Scrollable"));
-            Assert.True((float)DrawnProp(drawn, "MaxScroll") > 0f);
         });
     }
 
@@ -701,25 +688,69 @@ public class TranslateTests
             var box = (RectangleF)DrawnProp(drawn, "Box");
             var font = (Font)DrawnProp(drawn, "Font");
 
-            // 12px 高的窄框连 12pt 一行都放不下 → 9pt；9pt 一行也矮于框高 → 先撑到一行高再向右扩成单行。
-            Assert.Equal(FormField(form, "_fallbackFontPx"), font.Size, 3);
+            // 固定 10pt 下 12px 高的窄框装不下一行：先撑到一行高再向右扩成单行。
+            Assert.Equal(FormField(form, "_overlayFontPx"), font.Size, 3);
             Assert.True(box.Width > 150f, $"expected a widened box, got width {box.Width}");
             Assert.True(box.Height >= font.GetHeight(), $"expected the box to grow to one line, got height {box.Height}");
             Assert.False((bool)DrawnProp(drawn, "Scrollable"));
         });
     }
 
-    private static (float Width, float Line12, float Line9) MeasureOverlayFont(string text)
+    [Fact]
+    public void Overlay_OneBlockSamplesBackgroundOnceAndPreservesScrollWhileStreaming()
     {
-        using var metrics = new Bitmap(1, 1);
-        using var g = Graphics.FromImage(metrics);
-        using var screen = Graphics.FromHwnd(IntPtr.Zero);
-        var dpiY = screen.DpiY;
-        using var large = new Font("Microsoft YaHei UI", TranslateLayout.OverlayFontPx(dpiY), FontStyle.Regular, GraphicsUnit.Pixel);
-        using var small = new Font("Microsoft YaHei UI", TranslateLayout.OverlayFallbackFontPx(dpiY), FontStyle.Regular, GraphicsUnit.Pixel);
-        var format = (StringFormat)StringFormat.GenericTypographic.Clone();
-        format.FormatFlags |= StringFormatFlags.NoWrap;
-        return (g.MeasureString(text, large, new PointF(0, 0), format).Width, large.GetHeight(g), small.GetHeight(g));
+        RunSta(() =>
+        {
+            var parchment = Color.FromArgb(255, 200, 180, 140);
+            var patch = Color.FromArgb(255, 30, 90, 200);
+            var crop = WhiteCrop(300, 200);
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.Clear(parchment);
+                using var brush = new SolidBrush(patch);
+                g.FillRectangle(brush, 180, 20, 100, 60);
+            }
+
+            var modelBlocks = new[]
+            {
+                Block(600, 100, 950, 400, "Right paragraph"),
+                Block(20, 100, 500, 300, "Left paragraph"),
+            };
+            var single = TranslateLayout.SingleBlock(modelBlocks, crop.Size);
+            Assert.NotNull(single);
+            using var form = new TranslateOverlayForm(crop, new Rectangle(0, 0, 300, 200), [single]);
+            var drawn = DrawnBlocks(form);
+            Assert.Single(drawn);
+            var first = drawn[0]!;
+            Assert.Equal("Right paragraph\nLeft paragraph", ((TranslateBlock)DrawnProp(first, "Block")).Translation);
+            Assert.Equal(new RectangleF(0, 0, 300, 200), (RectangleF)DrawnProp(first, "Box"));
+            Assert.Equal(parchment.ToArgb(), ((Color)DrawnProp(first, "Background")).ToArgb());
+            Assert.Equal(TranslateLayout.ContrastColor(parchment).ToArgb(), ((Color)DrawnProp(first, "Foreground")).ToArgb());
+
+            // 流式追加译文只重排这一块，即使裁图已被改动也沿用首次整块采样结果，滚动位置也不丢。
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.Clear(patch);
+            }
+
+            var longer = single with { Translation = single.Translation + "\n" + string.Concat(Enumerable.Repeat("more words to scroll ", 40)) };
+            form.UpdateDrawable([longer]);
+            Assert.Single(drawn);
+            var second = drawn[0]!;
+            Assert.NotSame(first, second);
+            Assert.True((bool)DrawnProp(second, "Scrollable"));
+            Assert.True((float)DrawnProp(second, "MaxScroll") > 20f);
+            Assert.Equal(parchment.ToArgb(), ((Color)DrawnProp(second, "Background")).ToArgb());
+            DrawnSet(second, "ScrollOffset", 10f);
+
+            var longerAgain = longer with { Translation = longer.Translation + "\nlast line" };
+            form.UpdateDrawable([longerAgain]);
+            Assert.Single(drawn);
+            var third = drawn[0]!;
+            Assert.Equal(parchment.ToArgb(), ((Color)DrawnProp(third, "Background")).ToArgb());
+            Assert.Equal(10f, (float)DrawnProp(third, "ScrollOffset"), 2);
+            Assert.Equal(FormField(form, "_overlayFontPx"), ((Font)DrawnProp(third, "Font")).Size, 3);
+        });
     }
 
     private static float FormField(TranslateOverlayForm form, string name) =>
@@ -1364,6 +1395,44 @@ public class TranslateTests
 
         Assert.True(manager.OnKeyDown(Key(S, ctrl: true, shift: true)));
         Assert.Single(posted);
+    }
+
+    [Fact]
+    public void AltOnlyTranslationKey_IsMarkedAsPlainAltAndDispatches()
+    {
+        using var hook = new LowLevelKeyboardHook { OnKeyDown = _ => false };
+        var posted = new List<Action>();
+        using var manager = new TranslationManager(posted.Add, hook, _ => { });
+        manager.Configure(new AppSettings
+        {
+            TranslateEnabled = true,
+            TranslateScreenshotKey = KeyBinding.Combo(D, alt: true),
+            TranslateWindowKey = KeyBinding.None,
+        }, "key");
+
+        Assert.True(manager.UsesPlainAltShortcut);
+        Assert.False(manager.UsesShiftedPlainAltShortcut);
+        Assert.True(manager.OnKeyDown(Key(D, alt: true)));
+        Assert.Single(posted);
+
+        manager.Configure(new AppSettings
+        {
+            TranslateEnabled = true,
+            TranslateScreenshotKey = KeyBinding.Combo(D, alt: true, shift: true),
+        }, "key");
+        Assert.True(manager.UsesPlainAltShortcut);
+        Assert.True(manager.UsesShiftedPlainAltShortcut);
+
+        manager.Configure(new AppSettings { TranslateEnabled = true }, "key");
+        Assert.False(manager.UsesPlainAltShortcut);
+        Assert.False(manager.UsesShiftedPlainAltShortcut);
+
+        manager.Configure(new AppSettings
+        {
+            TranslateEnabled = false,
+            TranslateScreenshotKey = KeyBinding.Combo(D, alt: true),
+        }, "key");
+        Assert.False(manager.UsesPlainAltShortcut);
     }
 
     private static KeyEvent Key(uint vk, bool ctrl = false, bool alt = false, bool shift = false) =>

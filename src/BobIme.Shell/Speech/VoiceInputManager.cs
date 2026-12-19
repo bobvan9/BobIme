@@ -107,6 +107,11 @@ internal sealed class VoiceInputManager : IDisposable
         }
     }
 
+    /// <summary>当前触发键是不是「Alt 不带 Ctrl」组合键；钩子据此决定是否先把物理 Alt 扣住。</summary>
+    internal bool UsesPlainAltTrigger => _hotkey.Trigger.IsPlainAltCombo;
+
+    internal bool UsesShiftedPlainAltTrigger => _hotkey.Trigger.IsShiftedPlainAltCombo;
+
     /// <summary>钩子线程调用：返回 true 表示这个 keydown 被语音吞掉，不再传下去。</summary>
     public bool OnKeyDown(KeyEvent key)
     {

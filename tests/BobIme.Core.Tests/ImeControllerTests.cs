@@ -523,6 +523,66 @@ public class ImeControllerTests
     }
 
     [Fact]
+    public void HasActivePlainAltCombo_MirrorsWhichToggleIsLive()
+    {
+        var controller = NewController();
+        Assert.False(controller.HasActivePlainAltCombo);
+
+        controller.Settings = new AppSettings
+        {
+            EnabledToggle = KeyBinding.Combo(0x44, alt: true),
+        };
+        Assert.True(controller.HasActivePlainAltCombo);
+        controller.Enabled = false;
+        Assert.True(controller.HasActivePlainAltCombo);
+
+        controller.Settings = new AppSettings
+        {
+            EnglishToggle = KeyBinding.Combo(0x44, alt: true),
+        };
+        Assert.False(controller.HasActivePlainAltCombo);
+        controller.Enabled = true;
+        Assert.True(controller.HasActivePlainAltCombo);
+        controller.SetChineseMode(false);
+        Assert.True(controller.HasActivePlainAltCombo);
+
+        controller.Settings = new AppSettings
+        {
+            PunctuationToggle = KeyBinding.Combo(0x44, alt: true),
+        };
+        Assert.False(controller.HasActivePlainAltCombo);
+        controller.SetChineseMode(true);
+        Assert.True(controller.HasActivePlainAltCombo);
+    }
+
+    [Fact]
+    public void HasActiveShiftedPlainAltCombo_OnlyCountsShiftBindings()
+    {
+        var controller = NewController();
+        controller.Settings = new AppSettings
+        {
+            EnabledToggle = KeyBinding.Combo(0x44, alt: true),
+        };
+        Assert.True(controller.HasActivePlainAltCombo);
+        Assert.False(controller.HasActiveShiftedPlainAltCombo);
+
+        controller.Settings = new AppSettings
+        {
+            EnabledToggle = KeyBinding.Combo(0x44, alt: true, shift: true),
+        };
+        Assert.True(controller.HasActiveShiftedPlainAltCombo);
+
+        controller.Settings = new AppSettings
+        {
+            EnglishToggle = KeyBinding.Combo(0x44, alt: true, shift: true),
+        };
+        controller.Enabled = false;
+        Assert.False(controller.HasActiveShiftedPlainAltCombo);
+        controller.Enabled = true;
+        Assert.True(controller.HasActiveShiftedPlainAltCombo);
+    }
+
+    [Fact]
     public void CtrlSpace_StillSwitchesOffInEnglishMode()
     {
         var controller = NewController();

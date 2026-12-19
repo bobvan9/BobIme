@@ -103,6 +103,14 @@ public readonly record struct KeyBinding
 
     public bool IsCombo => !Tap && !IsNone;
 
+    /// <summary>
+    /// 带 Alt 但不带 Ctrl 的组合键（可以再带 Shift）：按下时系统会把 Alt 当菜单键，目标程序只看见 Alt 就会进菜单。
+    /// </summary>
+    public bool IsPlainAltCombo => IsCombo && Alt && !Ctrl;
+
+    /// <summary>带 Shift 的那种 Alt 组合键：要先等 Shift 按完，不能一看到 Shift 就把 Alt 放给目标程序。</summary>
+    public bool IsShiftedPlainAltCombo => IsPlainAltCombo && Shift;
+
     public static KeyBinding Combo(uint vk, bool ctrl = false, bool alt = false, bool shift = false) =>
         new() { Vk = vk, Ctrl = ctrl, Alt = alt, Shift = shift };
 

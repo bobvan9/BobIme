@@ -630,11 +630,27 @@ public class SettingsTests
 
     [Theory]
     [InlineData(Keys.A | Keys.Control, 0x41, true, false, false)]
+    [InlineData(Keys.D | Keys.Alt, 0x44, false, true, false)]
     [InlineData(Keys.F12 | Keys.Control | Keys.Alt, 0x7B, true, true, false)]
     [InlineData(Keys.OemPeriod | Keys.Control | Keys.Shift, 0xBE, true, false, true)]
     [InlineData(Keys.Space | Keys.Shift, 0x20, false, false, true)]
     public void CaptureBoxKeyData_BecomesACombo(Keys keyData, uint vk, bool ctrl, bool alt, bool shift) =>
         Assert.Equal(KeyBinding.Combo(vk, ctrl, alt, shift), KeyBinding.FromKeyData(keyData));
+
+    [Fact]
+    public void Plain_alt_combo_means_alt_without_ctrl()
+    {
+        Assert.True(KeyBinding.Combo(0x44, alt: true).IsPlainAltCombo);
+        Assert.False(KeyBinding.Combo(0x44, alt: true).IsShiftedPlainAltCombo);
+        Assert.True(KeyBinding.Combo(0x44, alt: true, shift: true).IsPlainAltCombo);
+        Assert.True(KeyBinding.Combo(0x44, alt: true, shift: true).IsShiftedPlainAltCombo);
+        Assert.False(KeyBinding.Combo(0x41, ctrl: true, alt: true).IsPlainAltCombo);
+        Assert.False(KeyBinding.Combo(0x41, ctrl: true, alt: true, shift: true).IsShiftedPlainAltCombo);
+        Assert.False(KeyBinding.Combo(0x41, ctrl: true).IsPlainAltCombo);
+        Assert.False(KeyBinding.TapOf(0xA4).IsPlainAltCombo);
+        Assert.False(KeyBinding.TapOf(0xA0).IsShiftedPlainAltCombo);
+        Assert.False(KeyBinding.None.IsPlainAltCombo);
+    }
 
     [Theory]
     [InlineData(Keys.B)]
