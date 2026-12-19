@@ -310,4 +310,42 @@ public class HookInjectionTests
         Assert.Equal(0, Physical(hook, LAlt, 0x38, up: true));
         Assert.Single(replay);
     }
+
+    [Fact]
+    public void Swallowed_key_recovers_when_its_keyup_was_missed()
+    {
+        const uint D = 0x44;
+        var seen = new List<uint>();
+        var hook = new LowLevelKeyboardHook
+        {
+            OnKeyDown = key =>
+            {
+                seen.Add(key.Vk);
+                return key.Vk == D;
+            },
+        };
+        var now = 10_000L;
+        hook.Clock = () => now;
+
+        // D 按下被吞掉，抬起没传到钩子。
+        Assert.Equal(1, Physical(hook, D, 0x20));
+
+        // 自动连发间隔内继续吞，不再进 OnKeyDown。
+        now += 300;
+        Assert.Equal(1, Physical(hook, D, 0x20));
+        Assert.Single(seen);
+
+        // 远超过连发间隔的同键按下是上一次抬起丢了之后的新按下，放回 OnKeyDown 正常判定。
+        now += 1500;
+        Assert.Equal(1, Physical(hook, D, 0x20));
+        Assert.Equal(2, seen.Count);
+
+        // 新按下之后的连发仍吞；抬起送到后照常走新按下。
+        now += 100;
+        Assert.Equal(1, Physical(hook, D, 0x20));
+        Assert.Equal(2, seen.Count);
+        Assert.Equal(1, Physical(hook, D, 0x20, up: true));
+        Assert.Equal(1, Physical(hook, D, 0x20));
+        Assert.Equal(3, seen.Count);
+    }
 }

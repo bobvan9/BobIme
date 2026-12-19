@@ -2,6 +2,7 @@ using System.Collections;
 using System.Drawing;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using BobIme.Shell;
 using BobIme.Shell.Interop;
@@ -16,6 +17,7 @@ public class TranslateTests
     private const uint A = 0x41;
     private const uint B = 0x42;
     private const uint D = 0x44;
+    private const uint E = 0x45;
     private const uint Q = 0x51;
     private const uint S = 0x53;
     private const uint T = 0x54;
@@ -1916,6 +1918,146 @@ public class TranslateTests
             TranslateScreenshotKey = KeyBinding.Combo(D, alt: true),
         }, "key");
         Assert.False(manager.UsesPlainAltShortcut);
+    }
+
+    [Fact]
+    public void Hotkeys_ReArmOnNewPressAfterMissedKeyUp()
+    {
+        using var hook = new LowLevelKeyboardHook { OnKeyDown = _ => false };
+        var posted = new List<Action>();
+        using var manager = new TranslationManager(posted.Add, hook, _ => { });
+        manager.Configure(new AppSettings
+        {
+            TranslateEnabled = true,
+            TranslateScreenshotKey = KeyBinding.Combo(D, alt: true),
+            TranslateWindowKey = KeyBinding.Combo(E, alt: true),
+        }, "key");
+        var now = 10_000L;
+        manager.Clock = () => now;
+
+        // 第一下 Alt+D 命中并派活，可它的抬起没传到钩子（这里不调 OnKeyUp）。
+        Assert.True(manager.OnKeyDown(Key(D, alt: true)));
+        Assert.Single(posted);
+
+        // 按住不放的自动连发（相隔远小于 1.5 s）不算新按下，继续不重复派。
+        now += 300;
+        Assert.True(manager.OnKeyDown(Key(D, alt: true)));
+        now += 300;
+        Assert.True(manager.OnKeyDown(Key(D, alt: true)));
+        Assert.Single(posted);
+
+        // 隔了 1.5 s 以上又来 Alt+D：只能是抬起丢了之后的新按下，要重新派活，不能一直被「还按着」的记号吞掉没反应。
+        now += 1500;
+        Assert.True(manager.OnKeyDown(Key(D, alt: true)));
+        Assert.Equal(2, posted.Count);
+
+        // 新按下之后的连发又不重复；这次抬起正常送到，清掉记号。
+        now += 100;
+        Assert.True(manager.OnKeyDown(Key(D, alt: true)));
+        Assert.Equal(2, posted.Count);
+        manager.OnKeyUp(Key(D));
+
+        // 记号清掉后立刻再按也是新按下，不必等满 1.5 s。
+        now += 50;
+        Assert.True(manager.OnKeyDown(Key(D, alt: true)));
+        Assert.Equal(3, posted.Count);
+        manager.OnKeyUp(Key(D));
+
+        // 另一个快捷键（Alt+E）弹翻译窗口后 KeyUp 照常清记号，回来 Alt+D 立即生效。
+        Assert.True(manager.OnKeyDown(Key(E, alt: true)));
+        Assert.Equal(4, posted.Count);
+        manager.OnKeyUp(Key(E));
+        now += 10;
+        Assert.True(manager.OnKeyDown(Key(D, alt: true)));
+        Assert.Equal(5, posted.Count);
+    }
+
+    [Fact]
+    public void AltHotkey_RecoversAfterMissedKeyUpThroughTheRealHook()
+    {
+        // 用户报的「按 Alt+D 没反应」：Alt+D 的 keydown 被吞掉，可 D 和 Alt 的抬起都没传到钩子
+        // （钩子回调超时被系统跳过、锁屏/UAC 换桌面等）。旧代码随后每次 Alt+D 都被钩子的 _swallowed
+        // 和调度层的 _heldVk 当成「还按着」吞掉、不派活；隔了远超连发间隔的新按下必须重新派活。
+        TranslationManager? manager = null;
+        var replay = new List<(uint Vk, uint Scan, bool Down)>();
+        using var hook = new LowLevelKeyboardHook
+        {
+            OnKeyDown = key => manager!.OnKeyDown(key),
+            OnKeyUp = key => manager!.OnKeyUp(key),
+            DeferAlt = () => manager!.UsesPlainAltShortcut,
+            ReplayKey = (vk, scan, down) => replay.Add((vk, scan, down)),
+        };
+        var posted = new List<Action>();
+        manager = new TranslationManager(posted.Add, hook, _ => { });
+        var now = 10_000L;
+        hook.Clock = () => now;
+        manager.Clock = () => now;
+        manager.Configure(new AppSettings
+        {
+            TranslateEnabled = true,
+            TranslateScreenshotKey = KeyBinding.Combo(D, alt: true),
+            TranslateWindowKey = KeyBinding.Combo(E, alt: true),
+        }, "key");
+
+        const uint LAlt = 0xA4;
+
+        // 按 Alt+D：物理 Alt 被扣住，D 命中并派活；这一次抬起没传到钩子（不补发 keyup）。
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38));
+        Assert.Equal(1, FireKey(hook, D, scan: 0x20));
+        Assert.Single(posted);
+
+        // 隔了 2 秒再按 Alt+D：新按下照样派活，不会被残留的吞键记号一直吞掉。
+        now += 2_000;
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38));
+        Assert.Equal(1, FireKey(hook, D, scan: 0x20));
+        Assert.Equal(2, posted.Count);
+
+        // 这次抬起送到：D 抬起清掉调度层记号，Alt 抬起清掉扣着的 Alt。
+        Assert.Equal(1, FireKey(hook, D, scan: 0x20, up: true));
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38, up: true));
+
+        // 之后正常节奏：立刻再按 Alt+D 生效，按住连发不重复派；Alt+E 弹翻译窗口照常。
+        now += 100;
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38));
+        Assert.Equal(1, FireKey(hook, D, scan: 0x20));
+        Assert.Equal(3, posted.Count);
+        now += 200;
+        Assert.Equal(1, FireKey(hook, D, scan: 0x20));
+        Assert.Equal(3, posted.Count);
+        Assert.Equal(1, FireKey(hook, D, scan: 0x20, up: true));
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38, up: true));
+
+        now += 50;
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38));
+        Assert.Equal(1, FireKey(hook, E, scan: 0x12));
+        Assert.Equal(4, posted.Count);
+        Assert.Equal(1, FireKey(hook, E, scan: 0x12, up: true));
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38, up: true));
+
+        // Alt+E 的抬起把记号清掉后，马上按 Alt+D 就有反应。
+        now += 10;
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38));
+        Assert.Equal(1, FireKey(hook, D, scan: 0x20));
+        Assert.Equal(5, posted.Count);
+        Assert.Equal(1, FireKey(hook, D, scan: 0x20, up: true));
+        Assert.Equal(1, FireKey(hook, LAlt, scan: 0x38, up: true));
+
+        Assert.Empty(replay);
+    }
+
+    private static nint FireKey(LowLevelKeyboardHook hook, uint vk, bool up = false, uint scan = 0x1E)
+    {
+        var raw = new Native.KBDLLHOOKSTRUCT { vkCode = vk, scanCode = scan, flags = 0, dwExtraInfo = 0 };
+        var memory = Marshal.AllocHGlobal(Marshal.SizeOf<Native.KBDLLHOOKSTRUCT>());
+        try
+        {
+            Marshal.StructureToPtr(raw, memory, false);
+            return hook.Proc(0, up ? Native.WM_KEYUP : Native.WM_KEYDOWN, memory);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(memory);
+        }
     }
 
     private static KeyEvent Key(uint vk, bool ctrl = false, bool alt = false, bool shift = false) =>

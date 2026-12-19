@@ -58,10 +58,17 @@ internal static class WindowInfo
     /// 成了前台只可能是被程序或系统推上去的。系统仍可能把这类窗口点成前台，
     /// 这时键发进去没人接，光标也无从谈起。
     /// </summary>
-    public static bool IsUnseen(nint hwnd)
+    public static bool IsUnseen(nint hwnd) => IsUnseen(hwnd, out _);
+
+    /// <summary>
+    /// 和 <see cref="IsUnseen(nint)"/> 同一次采样，顺带给出是哪条判据把它当成看不见的（排查日志跟在「看不见」后面）；
+    /// 看得见时 <paramref name="why"/> 为空串。
+    /// </summary>
+    public static bool IsUnseen(nint hwnd, out string why)
     {
         if (hwnd == 0)
         {
+            why = "句柄为空";
             return true;
         }
 
@@ -78,16 +85,26 @@ internal static class WindowInfo
             Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN),
             Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN),
             Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
-        return Unseen(visible, iconic, cloaked, bounds, virtualScreen, exStyle);
+        why = UnseenWhy(visible, iconic, cloaked, bounds, virtualScreen, exStyle);
+        return why.Length > 0;
     }
 
     /// <summary>判据单独摆出来，单测直接喂矩形和样式位，不用真去开窗口。</summary>
     internal static bool Unseen(
         bool visible, bool iconic, bool cloaked, Rectangle bounds, Rectangle screen, long exStyle) =>
-        !visible || iconic || cloaked
-        || bounds.Width <= 0 || bounds.Height <= 0 || !bounds.IntersectsWith(screen)
-        || (bounds.Width < MinTypingSide && bounds.Height < MinTypingSide)
-        || (exStyle & Native.WS_EX_NOACTIVATE) != 0;
+        UnseenWhy(visible, iconic, cloaked, bounds, screen, exStyle).Length > 0;
+
+    /// <summary>哪条判据把窗口当成看不见的（排查日志用）；看得见返回空串。</summary>
+    internal static string UnseenWhy(
+        bool visible, bool iconic, bool cloaked, Rectangle bounds, Rectangle screen, long exStyle) =>
+        !visible ? "不可见"
+        : iconic ? "最小化"
+        : cloaked ? "被 DWM 隐藏"
+        : bounds.Width <= 0 || bounds.Height <= 0 ? $"尺寸 {bounds.Width}x{bounds.Height}"
+        : !bounds.IntersectsWith(screen) ? "在屏幕外"
+        : bounds.Width < MinTypingSide && bounds.Height < MinTypingSide ? $"过小 {bounds.Width}x{bounds.Height}"
+        : (exStyle & Native.WS_EX_NOACTIVATE) != 0 ? "NOACTIVATE"
+        : "";
 
     /// <summary>窗口类名，例如 <c>Shell_TrayWnd</c>；读不到就是 <c>null</c>。</summary>
     public static string? ClassName(nint hwnd)

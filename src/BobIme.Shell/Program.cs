@@ -282,6 +282,15 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 真有会话时才去读事件窗口的详情，平时换前台不读窗口信息、不写日志。
         var foregroundDetail = _voice.HasSession ? WindowInfo.Describe(hwnd) : null;
         _voice.Cancel("前台窗口变了", foregroundDetail);
+        ApplyForeground(hwnd);
+    }
+
+    /// <summary>
+    /// 换前台的正文：按 <paramref name="hwnd"/> 重判闸门、规则表和档位。除了前台事件，
+    /// 隐藏前台恢复可见后的重判也走这里（见 <see cref="TryRecoverHiddenGate"/>）。
+    /// </summary>
+    private void ApplyForeground(nint hwnd)
+    {
         var serial = ++_foregroundSerial;
         _unansweredProbeSince = 0;
         if (hwnd == 0 || WindowInfo.IsOwnProcess(hwnd) || WindowInfo.IsShellWindow(hwnd))
@@ -296,11 +305,11 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         // 系统会把停在屏幕外或藏起来的窗口（WPF 辅助窗、最小化的程序）点成前台：
         // 键发进去没人接，光标也找不到。这时组码只会白白吞键，候选窗还会按鼠标位弹到屏幕角上。
-        if (WindowInfo.IsUnseen(hwnd))
+        if (WindowInfo.IsUnseen(hwnd, out var unseenWhy))
         {
             EnterBlocked(ForegroundGate.Hidden);
             _gateArmed = false;
-            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：看不见，闸={GateName(_foregroundGate)}");
+            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：看不见（{unseenWhy}），闸={GateName(_foregroundGate)}");
             return;
         }
 
@@ -388,6 +397,26 @@ internal sealed class ImeApplicationContext : ApplicationContext
         }
 
         _foregroundGate = gate;
+    }
+
+    /// <summary>
+    /// 隐藏前台是换前台那一瞬间拍的照：从最小化/任务栏恢复、桌面切换动画里，前台事件到的时候窗口可能
+    /// 还没摆出来，被 <see cref="WindowInfo.IsUnseen(nint)"/> 判成看不见（2026-12-19 晚 Qoder 从任务栏
+    /// 点回来时就这样）；之后用户一直待在这个窗口里，就再也没有前台事件来重判，字母全放走、
+    /// Shift 单敲被拦，看着就是「只能打英文」。敲键、单敲时拿此刻真正的前台再看一眼，已经看得见
+    /// 就按它重走一遍换前台，这一键照常处理，不必切一下窗口才恢复。重判后仍不放行（整窗放行）返回 false。
+    /// </summary>
+    private bool TryRecoverHiddenGate()
+    {
+        var foreground = Native.GetForegroundWindow();
+        if (WindowInfo.IsUnseen(foreground))
+        {
+            return false;
+        }
+
+        InputLog.Write($"隐藏前台重判：{WindowInfo.Describe(foreground)} 已经看得见");
+        ApplyForeground(foreground);
+        return _foregroundGate is not (ForegroundGate.Hidden or ForegroundGate.PassThrough);
     }
 
     /// <summary>被当没看见的前台事件（自家浮层、后台窗口的假前台）按节流记排查日志，免得刷屏。</summary>
@@ -652,7 +681,13 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
     private void OnTapKey()
     {
-        // 整窗放行、看不见的前台、非文本焦点都不归输入法切档。
+        // 整窗放行、看不见的前台、非文本焦点都不归输入法切档；
+        // 看不见的前台先看窗口是不是已经恢复可见（见 TryRecoverHiddenGate），恢复了就照常切档。
+        if (_foregroundGate == ForegroundGate.Hidden)
+        {
+            TryRecoverHiddenGate();
+        }
+
         if (_foregroundGate != ForegroundGate.Compose)
         {
             InputLog.Write($"单敲切档被拦：闸={GateName(_foregroundGate)}");
@@ -739,7 +774,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         }
 
         // 前台窗口看不见（见 OnForegroundChanged）：组了码也没处上屏，键放走。
-        if (_foregroundGate == ForegroundGate.Hidden)
+        // 那个判定是换前台那一瞬间的：恢复中的窗口当时可能还没显出来，敲键时再看一眼，看得见就重判（见 TryRecoverHiddenGate）。
+        if (_foregroundGate == ForegroundGate.Hidden && !TryRecoverHiddenGate())
         {
             return false;
         }

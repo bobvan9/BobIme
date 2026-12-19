@@ -26,8 +26,14 @@ internal sealed class TranslationManager : IDisposable
     private int _overlayFontPt = TranslateLayout.DefaultOverlayFontPt;
     private string _apiKey = "";
 
-    // 钩子线程只碰这一个：按住快捷键的连发不重复触发。
+    // 钩子线程只碰这几个：按住快捷键的连发不重复触发。
+    // 抬起丢了（回调超时/锁屏/UAC 等）时，隔了远超连发间隔的同键按下要当成新按下重新触发，
+    // 否则 _heldVk 一直挂在旧键上，这个快捷键就只剩「吞掉但没反应」。
     private uint _heldVk;
+    private long _heldDownAt;
+
+    /// <summary>测试用：可替换的毫秒时钟。</summary>
+    internal Func<long> Clock { get; set; } = static () => Environment.TickCount64;
 
     private ScreenshotOverlayForm? _overlay;
     private nint _overlayHandle;
@@ -72,9 +78,8 @@ internal sealed class TranslationManager : IDisposable
     {
         if (_screenshotKey.IsCombo && _screenshotKey.Matches(key.Vk, key.Ctrl, key.Alt, key.Shift))
         {
-            if (_heldVk != key.Vk)
+            if (TryArm(key.Vk))
             {
-                _heldVk = key.Vk;
                 _post(BeginScreenshot);
             }
 
@@ -83,9 +88,8 @@ internal sealed class TranslationManager : IDisposable
 
         if (_windowKey.IsCombo && _windowKey.Matches(key.Vk, key.Ctrl, key.Alt, key.Shift))
         {
-            if (_heldVk != key.Vk)
+            if (TryArm(key.Vk))
             {
-                _heldVk = key.Vk;
                 _post(ShowWindow);
             }
 
@@ -93,6 +97,21 @@ internal sealed class TranslationManager : IDisposable
         }
 
         return false;
+    }
+
+    // 返回 true 表示这一下是新的按下、该派活；false 是按住不放的自动连发。
+    private bool TryArm(uint vk)
+    {
+        var now = Clock();
+        if (_heldVk == vk && now - _heldDownAt < LowLevelKeyboardHook.RepeatGapMs)
+        {
+            _heldDownAt = now;
+            return false;
+        }
+
+        _heldVk = vk;
+        _heldDownAt = now;
+        return true;
     }
 
     /// <summary>钩子线程调用：按着的快捷键松开，允许下次再触发。</summary>

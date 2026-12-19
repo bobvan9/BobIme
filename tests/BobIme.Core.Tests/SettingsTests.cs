@@ -927,6 +927,23 @@ public class SettingsTests
             bounds: new Rectangle(x, y, w, h), screen: new Rectangle(-2000, 0, 7120, 1440), exStyle: 0));
 
     [Fact]
+    public void UnseenWhy_NamesTheCriterionThatHidTheWindow()
+    {
+        // 「前台换成 … 看不见（原因）」排查日志靠它说清是哪条判据；2026-12-19 晚 Qoder 从任务栏点回来
+        // 被误判成隐藏前台，当时日志只写「看不见」，分不出是最小化没退干净还是别的。
+        var screen = new Rectangle(0, 0, 5120, 1440);
+        var bounds = new Rectangle(100, 100, 800, 600);
+        Assert.Equal("不可见", WindowInfo.UnseenWhy(false, false, false, bounds, screen, 0));
+        Assert.Equal("最小化", WindowInfo.UnseenWhy(true, true, false, bounds, screen, 0));
+        Assert.Equal("被 DWM 隐藏", WindowInfo.UnseenWhy(true, false, true, bounds, screen, 0));
+        Assert.Equal("尺寸 0x0", WindowInfo.UnseenWhy(true, false, false, new Rectangle(100, 100, 0, 0), screen, 0));
+        Assert.Equal("在屏幕外", WindowInfo.UnseenWhy(true, false, false, new Rectangle(-32000, -32000, 800, 600), screen, 0));
+        Assert.Equal("过小 16x16", WindowInfo.UnseenWhy(true, false, false, new Rectangle(0, 0, 16, 16), screen, 0));
+        Assert.Equal("NOACTIVATE", WindowInfo.UnseenWhy(true, false, false, bounds, screen, Native.WS_EX_NOACTIVATE));
+        Assert.Equal("", WindowInfo.UnseenWhy(true, false, false, bounds, screen, 0));
+    }
+
+    [Fact]
     public void WindowDescription_ForLog_ListsHandleProcessClassAndFlags()
     {
         Assert.Equal(

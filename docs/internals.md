@@ -128,6 +128,13 @@
   放行不等于什么都不记：修饰键账本（`_downModifiers`）在 `Capturing()` 之前照记，已吞过的键抬起仍旧吞掉，
   `OnKeyUp` 回调也照发——不然 Ctrl/Alt 在放行窗口里松开后账本里一直留着「还按着」，回到普通窗口打字全被当成组合键；
   语音的 `_ignoreUntilUp`、翻译的 `_heldVk` 同样靠这次 keyup 清掉。
+- **抬起丢了不赖死**：钩子回调超过 `LowLevelHooksTimeout` 被系统跳过、锁屏/UAC 换桌面等情况下 keyup 收不到，
+  `_swallowed` 和翻译的 `_heldVk` 会留着「还按着」的记号，下一次同键按下被吞掉却没反应（用户报的「按 Alt+D 没反应」）。
+  两处用同一口径的时间兜底（`LowLevelKeyboardHook.RepeatGapMs = 1500`）：系统自动连发两次 keydown 最多隔约 1 秒
+  （首次延迟上限 1 s、间隔上限 0.4 s），`_swallowedAt` 记每次吞键/连发的时间，隔了 1.5 秒以上才来的同键按下当成新按下
+  （`Unswallow` 后重新走 `OnKeyDown`，连发间隔内的照旧吞掉并刷新时间）；`TranslationManager._heldVk` 配 `_heldDownAt`
+  同样超时就重新派活（`TryArm`）。单测：`HookInjectionTests.Swallowed_key_recovers_when_its_keyup_was_missed`、
+  `TranslateTests.Hotkeys_ReArmOnNewPressAfterMissedKeyUp`、`TranslateTests.AltHotkey_RecoversAfterMissedKeyUpThroughTheRealHook`。
 - **纯 Alt 组合键先扣物理 Alt**：快捷键设成 `Alt+D` 时，旧钩子先把物理 Alt 按下放给了目标程序，后面只吞 D，
   记事本等目标只收到一个孤零零的 Alt，于是弹出菜单字母提示（目标进入菜单模式）。现在只要当前有生效的
   「Alt 不带 Ctrl」组合键（`KeyBinding.IsPlainAltCombo`，可再带 Shift），`Program.ShouldDeferAlt` 就返回 true：
@@ -203,6 +210,8 @@
   矩形整个落在虚拟屏之外/零尺寸，两条边都短于 `WindowInfo.MinTypingSide`（32）的辅助小窗，
   或者带 `WS_EX_NOACTIVATE` 的覆盖窗——用户点不到也激活不了，成了前台只可能是被程序或系统推上去的）
   单列成 `ForegroundGate.Hidden`：不组码、不出候选窗，键原样放走（语音、翻译快捷键照样生效）。
+  那是换前台那一瞬间的一次采样，哪条判据判的会写进排查日志（`WindowInfo.IsUnseen(hwnd, out why)` →「看不见（最小化）」），
+  敲键/单敲时还会重判一次，见下面「隐藏前台闸卡死」。
   系统会把停在屏幕外的辅助窗口点成前台——2026-12-19 本机实测：
   BkCad.App 那个 2x2、停在 -32000 的 `WS_VISIBLE` WPF 窗口在 RustDesk/Qoder 窗口最小化之后接过了前台，
   钩子于是把字母全吞掉、候选窗按「鼠标位 +24」弹到屏幕角上（鼠标停在左上角就是左上角），看着像「打不出字」。
@@ -267,12 +276,29 @@
   `HungMs`（1500 ms）下一单另起线程接手（代号 `_generation`，旧线程回来发现代号不是自己就退出、答案不上报；同时最多 `MaxWorkers` = 3 条）；
   回执改带控件类型/是否 TextPattern/耗时（`FocusAnswer`），日志才写得出依据。
   新增输入排查日志 `InputLog`：`%APPDATA%\BobIme\input-yyyy-MM-dd.log`（和语音/翻译日志一样按天、256 KB 轮转、留 7 天，启动时也记版本行）：
-  前台换成（窗口描述 + 规则/闸）、被忽略的前台事件（自家浮层 / 假前台，节流 3 s）、焦点判定（判定 + 依据 + 耗时 + 代数，闸变必记、否则 3 s 节流）、
-  单敲切档（切到哪档 / 被哪一档闸拦）、非文本闸超时放行、探针换线程；不记敲的字、不含任何 Key。
+  前台换成（窗口描述 + 规则/闸，判成看不见时括号里带判据原因）、被忽略的前台事件（自家浮层 / 假前台，节流 3 s）、焦点判定（判定 + 依据 + 耗时 + 代数，闸变必记、否则 3 s 节流）、
+  单敲切档（切到哪档 / 被哪一档闸拦）、隐藏前台重判（先前判成看不见的前台已恢复可见）、非文本闸超时放行、探针换线程；不记敲的字、不含任何 Key。
   单测 `FocusProbeTests` 5 条（答案带耗时、异常算 Unknown 且线程续用、顶替排队、卡住换线程且旧答案不上报、线程数封顶）
   + `FocusGateTests.PendingExpired` 2 条，共 651。活体（debug 构建 + 冒烟窗 `FgSmoke.exe` TextBox）：前台切成 FgSmoke → 判定放行
   （带 TextPattern，0 ms）→ 单敲切档 → 英文，打 `abc` 原样进框 → 单敲切档 → 中文，`g` 被吞、框里仍 `abc`（候选窗被系统报成前台，
   日志记了「忽略前台事件：自家不抢焦点的浮层」）→ `1` 上屏「一」，框里 `abc一`；关窗后前台回 Qoder，日志逐条对得上。
+- **隐藏前台闸卡死**（2026-12-19 深夜「切换回 Qoder 的界面，输入框只能打英文字，无论怎么按 Shift 都没用」）：
+  `input-2026-12-19.log` 第 625–635 行留下全程：22:47:49 前台还在 `rustdesk.exe`，22:47:52.033 变成
+  `explorer.exe Shell_TrayWnd`（点了任务栏按钮），84 ms 后 22:47:52.117 前台换成 Qoder CN（hwnd 0x19D07EA）
+  却被判「看不见，闸=隐藏前台」；之后 22:47:57–23:07:02 八次单敲 Shift 全记「单敲切档被拦：闸=隐藏前台」，
+  字母走 Hidden 分支 `return false` 原样放走——和反馈的「只能打英文、Shift 没用」逐字对上。23:09:56 一次前台变化
+  （探针窗口一闪）把 Qoder 重判成「语义闸门装，闸=组码」才恢复；23:48 探针看那个窗口本身完全正常
+  （可见、没最小化、没 cloaked、矩形 (2799,39)-(4507,1177)、无 NOACTIVATE），说明 `IsUnseen` 判真的是换前台那一瞬的
+  旧状态（从任务栏恢复/动画里最小化还没退干净、窗口还没摆出来之类；当时日志只写「看不见」，分不出是哪一个）。
+  Hidden 和 NonText 一样「进去后只有下一次前台事件/回执才能出来」：`OnKeyDown` 的 Hidden 分支不补问、`OnTapKey` 直接拦、
+  `_gateArmed=false` 连焦点事件也不听，用户一直待在这个窗口里就永远卡着。修法：
+  ① 日志写明判据原因——`WindowInfo.IsUnseen(hwnd, out why)` / `UnseenWhy(...)` 给出 不可见/最小化/被 DWM 隐藏/尺寸/在屏幕外/过小/NOACTIVATE，
+  日志行变成「看不见（最小化），闸=隐藏前台」；② 敲键、单敲时在 Hidden 分支先 `TryRecoverHiddenGate()`：
+  拿此刻 `GetForegroundWindow()` 再判一次 `IsUnseen`，已经看得见就记「隐藏前台重判：… 已经看得见」并按它重走一遍换前台
+  （`OnForegroundChanged` 的正文拆成 `ApplyForeground` 供两处共用，语音取消留在事件入口），这一键照常组码/切档，
+  不必切窗口才恢复；真看不见（2x2 辅窗、Tao 窗）就照旧放行。单测新增 `UnseenWhy_NamesTheCriterionThatHidTheWindow`，**691 测试通过**。
+  ③ 另记：查日志时（23:48）这台机器前台是 `LockApp.exe`（23:24:53 起，锁屏），此桌面无输入 40+ 分钟，
+  23:46:35 那条 `testhost.exe` 假前台事件是跑单测留下的；解锁后再犯，新日志会直接写出看不见的原因。
 - 开机时已经在前台的那个窗口不等事件，构造函数里自己补一次 `OnForegroundChanged`。
 - 表为空等于没这个功能；`FocusWatcher` 装不上也只是规则表不生效，输入法本身照常用。
 
@@ -655,7 +681,9 @@
   - `BlockAt(blocks, image, point)` 倒序命中，没中返回 -1（结果层点击/悬停改用扩宽后的 `DrawnBlock.Box`，`BlockAt` 仍给旧逻辑和单测用）。
 - **调度** `Translate/TranslationManager.cs`（`internal sealed`，`IDisposable`）：
   - 钩子线程 `OnKeyDown(key)`：两个快捷键都是组合键形态（`IsCombo`），`Matches(vk, ctrl, alt, shift)` 命中就吞掉并 `_post` 回界面线程；
-    `_heldVk` 认出按住不放的自动连发只触发一次，`OnKeyUp` 松开清掉。`Program.OnKeyDown` 在整窗放行判断之后、语音之后、`_controller` 之前问它。
+    `_heldVk` 认出按住不放的自动连发只触发一次，`OnKeyUp` 松开清掉；`_heldDownAt` 记最近一次命中的时间，
+    隔了 `LowLevelKeyboardHook.RepeatGapMs`（1.5 s）以上的同键按下当成抬起丢了之后的新按下重新派活（见「钩子与注入事件·抬起丢了不赖死」）。
+    `Program.OnKeyDown` 在整窗放行判断之后、语音之后、`_controller` 之前问它。
   - `Configure(settings, apiKey)` 由 `Program` 在启动和每次保存设置后调用；没启用时两个键都当 `KeyBinding.None`。`_overlayFontPt = ClampOverlayFontPt(settings.TranslateOverlayFontPt)`（默认 10，范围 6–72，作为结果层字号下限），下次截图新建结果层时带过去。`_prepare`（`Program.PrepareForTranslate`）弹窗前收起候选窗、清掉组合、取消语音。
   - `BeginScreenshot()`（快捷键和托盘「截图翻译」共用）：已有框选层在开就不重复开；没填 API Key 不截屏，直接在鼠标旁弹提示条 `MissingKeyNotice`；截屏失败（`Win32Exception` / `ExternalException`）同样提示条 + 日志。
     框选完成后在关框选层之前先 `Clone` 出选区（`Format32bppArgb`）并记下选区的屏幕矩形，再关框选层、释放整张截图。
@@ -714,6 +742,10 @@
 - **用户反馈（2026-12-19 晚）：等待时给阶段状态提示，转瞬即逝的不显示**——用户先问等待时除了动画能否提示 API 是否响应/返回了多少数据，随后要求接入状态提示但省略很快变掉的阶段。改法：`DoubaoTranslateClient` 新增 `TranslateWaitPhase`/`TranslateWaitProgress` 和 `TranslateScreenshotAsync(..., progress)`，发请求前报 `WaitingResponse`、每个 SSE 非空 delta 累计字符数报 `Receiving`；`TranslationManager` 用 `_post` 派回界面线程并核对当前等待层后调 `overlay.SetWaitingProgress`；`TranslateOverlayForm` 用停留阈值 `WaitingStatusDelayMs = 400` ms 才显示新阶段（更快被顶替的阶段不出现）、`WaitingCountUpdateMs = 500` ms 限频刷新已收字数，等待环下方居中画一行状态（已发送，等待豆包响应… / 豆包已响应，正在接收译文（已收到 N 字）…），块太矮隐藏、太窄省略号截断；`UpdateDrawable`/`ShowError` 清空状态文字。离屏探针（420×200 羊皮纸/深底、160×200 窄块、180×80 小块、早期帧）核过：转瞬阶段无字、稳定阶段正常显示、窄块截断、小块隐藏、深底用浅色。**687 测试通过**（新增 `Overlay_WaitingStatusShowsOnlyStableStagesAndThrottlesCountUpdates`、`Overlay_WaitingStatusSkipsStageReplacedBeforeItCanSettle`）。说明文案（README、设置页「翻译」、InfoPages「翻译」）同步补充。
 
 - **用户反馈（2026-12-19 深夜）：设置项改为最小字号，结果层按字数放大填满选区、上不封顶**——此前把「截图翻译字号」当最大字号用，结果层只在 `[6, 设定值]` 里缩小选字号；用户指出逻辑反了：设置应是**最小字号**，截图翻译后按返回的字符数自动选能填满整个方块的最大字号（上不封顶），只有方块太小、字号已缩到设定最小字号还放不下时才开始放滚动条。改法：`TranslateLayout.FitOverlayFontPt(minFontPt, overflowsAtPt)` 改为以最小字号为下限向上找最大不溢出整数磅值（先 2 倍指数探测再二分，保护上限 2048pt），最小字号本身溢出就返回最小字号由结果层滚动；设置范围仍 6–72、默认 10 不变（`AppSettings.TranslateOverlayFontPt` / JSON 键 `translateOverlayFontPt` 不变），设置页标签改为「最小字号」，说明/README/InfoPages/日志「最小字号」同步；错误提示仍不随译文放大（以 max(最小字号, 12) 为上限，放不下往下缩到 6pt）。单测同步改为新语义（放大超 72pt、最小字号仍溢出回最小字号并滚动、最小字号夹取、矮框不滚、长译文重排仍保滚动位置）。
+
+- **用户反馈（2026-12-19 深夜）：按 Alt+D 截图翻译没反应，得先按一次 Alt+E 弹出翻译窗口，再按 Alt+D 才有反应**——查下来是快捷键的「按住连发不重复」记号被一次丢失的 keyup 赖住了：命中 Alt+D 时钩子把 D 记进 `_swallowed`、调度层 `TranslationManager._heldVk = D`，之后 D 的抬起没传到钩子（回调超 `LowLevelHooksTimeout` 被系统跳过——首次截图截 5120×1440 整屏 + 建框选层最慢，或锁屏/UAC 换桌面），再按 Alt+D 时钩子按 `_swallowed.Contains(D)` 直接吞掉（不调 `OnKeyDown`），就算进去了也被 `_heldVk == key.Vk` 跳过，表现就是吞了但没反应；按 Alt+E 命中另一个快捷键会把 `_heldVk` 改成 E、它的抬起又把记号清零，于是 Alt+D 恢复。修法：钩子 `_swallowedAt` 与调度层 `_heldDownAt` 加同一口径的 1.5 s 时间兜底（超过自动连发上限的同键 keydown 当新按下，见「钩子与注入事件·抬起丢了不赖死」），两处都有单测（新 3 条，**690 测试通过**）。另核了本机 `%APPDATA%\BobIme\settings.json`（mtime 08:27:37）里仍是 `ctrl+alt+a`/`ctrl+alt+t`，此后没有成功保存过设置，日志里 21:33 之后也没有翻译窗口/覆盖层成为前台的记录——本机跑的是 1.1.28、内存里的快捷键不是 Alt+D/Alt+E，这条反馈应来自另一台电脑（或那台的设置里另配了 Alt+D/Alt+E）。
+
+- **用户反馈（2026-12-19 深夜 23:47）：切换回 Qoder 的界面，输入框没办法输入中文，只能打英文字，怎么按 Shift 都没用**——查 `input-2026-12-19.log` 第 625–635 行：22:47:52 点任务栏把 Qoder CN 切回前台的那一瞬被 `IsUnseen` 判成「看不见，闸=隐藏前台」，Hidden 闸进去就再也没有前台事件来重判，接着 8 次 Shift 单敲全记「单敲切档被拦：闸=隐藏前台」、字母原样放走，正是「只能打英文」；23:09:56 才被一次前台变化重判回组码。修法：日志写明看不见的判据原因（最小化/不可见/被 DWM 隐藏/在屏幕外/过小/NOACTIVATE），敲键与单敲时在 Hidden 闸里重新看一眼真正的前台，看得见就当场重走换前台并照常处理这一键（`TryRecoverHiddenGate`），不再要切窗口才恢复；未提交未发版（与 Alt+D 修复同一批工作区改动），691 测试通过。详见「按程序定档·隐藏前台闸卡死」。查的时候（23:48）本机停在锁屏（LockApp，23:24:53 起）且桌面 40+ 分钟无输入，日志 23:46:35 后无新行，当时无法活体验证恢复路径；该反馈也可能来自另一台电脑。
 
 ## 退出这条路上谁在问
 

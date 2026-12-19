@@ -12,8 +12,20 @@ internal sealed class LowLevelKeyboardHook : IDisposable
 {
     private readonly Native.HookProc _proc;
     private readonly Native.HookProc _mouseProc;
+
+    /// <summary>
+    /// 按住不放的自动连发两次 keydown 最多隔 1 秒左右（首次延迟上限 1 秒、之后间隔上限 0.4 秒）。
+    /// 已吞键隔了 1.5 秒以上才又来的 keydown 只能是上一次的抬起没传到钩子（回调超时被系统跳过、锁屏/UAC 换桌面等），
+    /// 当成新的一下放回正常判定，否则这个键会被「还按着」的记号一直吞到下一次抬起传到为止。
+    /// </summary>
+    internal const long RepeatGapMs = 1500;
+
+    /// <summary>测试用：可替换的毫秒时钟。</summary>
+    internal Func<long> Clock { get; set; } = static () => Environment.TickCount64;
+
     private readonly HashSet<uint> _downModifiers = [];
     private readonly HashSet<uint> _swallowed = [];
+    private readonly Dictionary<uint, long> _swallowedAt = [];
     private nint _handle;
     private nint _mouseHandle;
     private bool _reentrant;
@@ -141,6 +153,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         var message = (int)wParam;
         var isDown = message is Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN;
         var isUp = message is Native.WM_KEYUP or Native.WM_SYSKEYUP;
+        var now = Clock();
 
         // 自己上屏的 SendInput 事件带 SelfInjectedTag，照常送给目标程序，否则送出的字会被这道闸门吃回去。
         // 只认标记、不认 LLKHF_INJECTED：远程控制软件（RustDesk 等）转发的按键全带注入位，
@@ -179,16 +192,23 @@ internal sealed class LowLevelKeyboardHook : IDisposable
                     return 1;
                 }
 
-                if (_swallowed.Remove(raw.vkCode))
+                if (Unswallow(raw.vkCode))
                 {
                     return 1;
                 }
             }
-            else if (isDown && ((IsAlt(raw.vkCode)
-                    && _altState is AltDeferState.Pending or AltDeferState.Claimed)
-                || _swallowed.Contains(raw.vkCode)))
+            else if (isDown)
             {
-                return 1;
+                if (IsAlt(raw.vkCode) && _altState is AltDeferState.Pending or AltDeferState.Claimed)
+                {
+                    return 1;
+                }
+
+                if (_swallowed.Contains(raw.vkCode))
+                {
+                    _swallowedAt[raw.vkCode] = now;
+                    return 1;
+                }
             }
 
             return Native.CallNextHookEx(_handle, nCode, wParam, lParam);
@@ -205,7 +225,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
             }
 
             // 吞过 keydown 的键要把 keyup 一起吞掉，免得目标程序收到孤立的抬起。
-            if (_swallowed.Remove(raw.vkCode))
+            if (Unswallow(raw.vkCode))
             {
                 return 1;
             }
@@ -216,14 +236,21 @@ internal sealed class LowLevelKeyboardHook : IDisposable
             if (IsAlt(raw.vkCode) && _altState is AltDeferState.Pending or AltDeferState.Claimed)
             {
                 // 主 Alt 已经扣着，另一边的 Alt 也一起扣；等主 Alt 抬起再按状态收尾。
-                _swallowed.Add(raw.vkCode);
+                Swallow(raw.vkCode, now);
                 return 1;
             }
 
             // 被吞键的自动连发继续吞：不然按住快捷键时松开修饰键或组合键本身，连发会漏给目标程序。
+            // 隔了远超连发间隔的按下不是连发，是上一次抬起没传到钩子之后的新按下，撤掉吞键记号重新判定。
             if (_swallowed.Contains(raw.vkCode))
             {
-                return 1;
+                if (now - _swallowedAt[raw.vkCode] < RepeatGapMs)
+                {
+                    _swallowedAt[raw.vkCode] = now;
+                    return 1;
+                }
+
+                Unswallow(raw.vkCode);
             }
 
             _reentrant = true;
@@ -239,7 +266,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
 
             if (swallow)
             {
-                _swallowed.Add(raw.vkCode);
+                Swallow(raw.vkCode, now);
                 if (_altState == AltDeferState.Pending && !IsModifier(raw.vkCode))
                 {
                     _altState = AltDeferState.Claimed;
@@ -268,7 +295,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
                 _deferredAltVk = raw.vkCode;
                 _deferredAltScan = raw.scanCode;
                 _altState = AltDeferState.Pending;
-                _swallowed.Add(raw.vkCode);
+                Swallow(raw.vkCode, now);
                 return 1;
             }
         }
@@ -303,7 +330,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
                 var altVk = _deferredAltVk;
                 var altScan = _deferredAltScan;
                 ClearDeferredAlt();
-                _swallowed.Remove(vk);
+                Unswallow(vk);
                 if (deliverBare)
                 {
                     SendBareAlt(altVk, altScan);
@@ -312,13 +339,13 @@ internal sealed class LowLevelKeyboardHook : IDisposable
                 return true;
             }
             case AltDeferState.Pending:
-                return _swallowed.Remove(vk);
+                return Unswallow(vk);
             case AltDeferState.Claimed when vk == _deferredAltVk:
                 ClearDeferredAlt();
-                _swallowed.Remove(vk);
+                Unswallow(vk);
                 return true;
             case AltDeferState.Claimed:
-                return _swallowed.Remove(vk);
+                return Unswallow(vk);
             case AltDeferState.Replayed when vk == _deferredAltVk:
                 ClearDeferredAlt();
                 return false;
@@ -332,8 +359,20 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         var altVk = _deferredAltVk;
         var altScan = _deferredAltScan;
         _altState = AltDeferState.Replayed;
-        _swallowed.Remove(altVk);
+        Unswallow(altVk);
         SendAlt(altVk, altScan, down: true);
+    }
+
+    private void Swallow(uint vk, long now)
+    {
+        _swallowed.Add(vk);
+        _swallowedAt[vk] = now;
+    }
+
+    private bool Unswallow(uint vk)
+    {
+        _swallowedAt.Remove(vk);
+        return _swallowed.Remove(vk);
     }
 
     private void ClearDeferredAlt()
