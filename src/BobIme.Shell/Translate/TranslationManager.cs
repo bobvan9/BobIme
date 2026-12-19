@@ -256,16 +256,39 @@ internal sealed class TranslationManager : IDisposable
         var cts = new CancellationTokenSource();
         _pendingShot = cts;
         CloseResultOverlay();
-        ShowNotice("正在翻译…", error: false, screenRegion);
         TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，字号上限 {_overlayFontPt}pt，发给 {TranslateProtocol.VisionModel}");
         Bitmap? owned = crop;
+        TranslateOverlayForm? overlay = null;
 
         try
         {
+            // 模型返回前先把选区清空成采样背景色并显示等待环，取代原来的「正在翻译…」白色提示条。
+            overlay = new TranslateOverlayForm(crop, screenRegion, [], _overlayFontPt, waiting: true, ownsCrop: false);
+            var handle = overlay.Handle;
+            _hook.AddPassThrough(handle);
+            _resultOverlay = overlay;
+            _resultOverlayHandle = handle;
+            overlay.FormClosed += (_, _) =>
+            {
+                EndResultOverlay(overlay, close: false);
+                if (ReferenceEquals(_pendingShot, cts))
+                {
+                    cts.Cancel();
+                }
+            };
+            overlay.Show();
+
+            Action<TranslateWaitProgress> onProgress = update => _post(() =>
+            {
+                if (ReferenceEquals(_resultOverlay, overlay) && overlay is { IsDisposed: false })
+                {
+                    overlay.SetWaitingProgress(update);
+                }
+            });
             var blocks = await Task.Run(
-                () => DoubaoTranslateClient.TranslateScreenshotAsync(crop, _target, _apiKey, cts.Token),
+                () => DoubaoTranslateClient.TranslateScreenshotAsync(crop, _target, _apiKey, cts.Token, onProgress),
                 cts.Token);
-            if (!ReferenceEquals(_pendingShot, cts))
+            if (!ReferenceEquals(_pendingShot, cts) || overlay.IsDisposed)
             {
                 return;
             }
@@ -276,33 +299,26 @@ internal sealed class TranslationManager : IDisposable
                 TranslateLog.Write(
                     $"截图翻译：模型返回 {blocks.Count} 块，没有可画的"
                     + $"（target={_target}；{TranslateLayout.DescribeUndrawable(blocks, crop.Size)}）");
-                CloseNotice();
-                ShowNotice("没有找到需要翻译的文字：可能已经是目标语言，或者文字框太小了。", error: true, screenRegion);
+                // 没有可翻文字也是直接在这一块里提示，不另弹提示条；错误态不依赖裁图，finally 里照常释放。
+                overlay.ShowError("没有找到需要翻译的文字：可能已经是目标语言，或者文字框太小了。");
                 return;
             }
 
-            // 等整次翻译完成后再一次性显示：整选区合成唯一区块交给结果层，由结果层按设定字号上限自动选字号。
-            CloseNotice();
-            var overlay = new TranslateOverlayForm(crop, screenRegion, [single], _overlayFontPt);
+            // 等整次翻译完成后在同一结果层上原地换成译文：等待环停掉，选区不闪回原文。
+            overlay.UpdateDrawable([single]);
+            overlay.TakeCropOwnership();
             owned = null;
-            var handle = overlay.Handle;
-            _hook.AddPassThrough(handle);
-            _resultOverlay = overlay;
-            _resultOverlayHandle = handle;
-            overlay.FormClosed += (_, _) => EndResultOverlay(overlay, close: false);
-            overlay.Show();
             TranslateLog.Write($"截图翻译：整选区一次显示，字号 {overlay.FittedFontPt}pt（设定上限 {_overlayFontPt}pt）");
         }
         catch (OperationCanceledException)
         {
-            // 被新的一次截图翻译或退出顶掉了
+            // 被新的一次截图翻译、用户关掉等待层或退出顶掉了
         }
         catch (TranslateException ex)
         {
             if (ReferenceEquals(_pendingShot, cts))
             {
-                CloseNotice();
-                ShowNotice(ex.Message, error: true, screenRegion);
+                ShowOverlayError(overlay, ex.Message, screenRegion);
             }
         }
         catch (Exception ex)
@@ -310,8 +326,7 @@ internal sealed class TranslationManager : IDisposable
             TranslateLog.Write($"截图翻译：意外出错 {ex.GetType().Name} {ex.Message}");
             if (ReferenceEquals(_pendingShot, cts))
             {
-                CloseNotice();
-                ShowNotice($"翻译失败：{ex.Message}", error: true, screenRegion);
+                ShowOverlayError(overlay, $"翻译失败：{ex.Message}", screenRegion);
             }
         }
         finally
@@ -323,6 +338,21 @@ internal sealed class TranslationManager : IDisposable
             }
 
             cts.Dispose();
+        }
+    }
+
+    private void ShowOverlayError(TranslateOverlayForm? overlay, string message, Rectangle screenRegion)
+    {
+        if (overlay is { IsDisposed: false })
+        {
+            overlay.ShowError(message);
+            return;
+        }
+
+        // 等待层都还没建出来（构造前就失败）才退回提示条；用户自己关掉等待层则不再弹东西。
+        if (overlay is null)
+        {
+            ShowNotice(message, error: true, screenRegion);
         }
     }
 

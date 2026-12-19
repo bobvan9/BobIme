@@ -4,7 +4,7 @@ using System.Drawing.Drawing2D;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 截图翻译的小提示条（「正在翻译…」、出错说明）：无边框置顶的小胶囊，停在框选区域上方中间或者鼠标旁边，
+/// 截图翻译的小提示条（缺 API Key、截屏失败等还没开出结果块时的说明；翻译进行中出错都在结果块里显示）：无边框置顶的小胶囊，停在框选区域上方中间或者鼠标旁边，
 /// 点一下或 Esc 关闭，不因失去焦点而关闭。自己拿焦点，挂到钩子的临时放行名单上。
 /// </summary>
 internal sealed class TranslateNoticeForm : Form

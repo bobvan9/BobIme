@@ -853,10 +853,311 @@ public class TranslateTests
         });
     }
 
+    [Fact]
+    public void Overlay_WaitsOnClearedSampledBackgroundWithSpinnerThenRevealsTranslation()
+    {
+        RunSta(() =>
+        {
+            var parchment = Color.FromArgb(255, 200, 180, 140);
+            var ink = Color.FromArgb(255, 20, 20, 20);
+            var crop = WhiteCrop(240, 100);
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.Clear(parchment);
+                using var brush = new SolidBrush(ink);
+                g.FillRectangle(brush, 0, 0, 80, 100);
+            }
+
+            using var form = new TranslateOverlayForm(
+                crop,
+                new Rectangle(0, 0, 240, 100),
+                [],
+                10,
+                waiting: true,
+                ownsCrop: true);
+            Assert.True((bool)FormFieldObject(form, "_waiting")!);
+            Assert.Empty(DrawnBlocks(form));
+            Assert.Equal(parchment.ToArgb(), ((Color)FormFieldObject(form, "_waitingBackground")!).ToArgb());
+            Assert.Equal(TranslateLayout.ContrastColor(parchment).ToArgb(), ((Color)FormFieldObject(form, "_waitingForeground")!).ToArgb());
+
+            using var waiting = new Bitmap(240, 100);
+            form.DrawToBitmap(waiting, new Rectangle(0, 0, 240, 100));
+
+            // 原图左侧的深色内容被整块清成采样背景色。
+            Assert.Equal(parchment.ToArgb(), waiting.GetPixel(5, 5).ToArgb());
+            Assert.Equal(parchment.ToArgb(), waiting.GetPixel(120, 5).ToArgb());
+            var spinnerPixels = 0;
+            for (var y = 20; y < 80; y++)
+            {
+                for (var x = 80; x < 160; x++)
+                {
+                    if (waiting.GetPixel(x, y).ToArgb() != parchment.ToArgb())
+                    {
+                        spinnerPixels++;
+                    }
+                }
+            }
+
+            Assert.True(spinnerPixels > 20, $"expected a spinner in the middle, got {spinnerPixels} pixels");
+
+            using var frame1 = new Bitmap(240, 100);
+            form.DrawToBitmap(frame1, new Rectangle(0, 0, 240, 100));
+            Thread.Sleep(120);
+            using var frame2 = new Bitmap(240, 100);
+            form.DrawToBitmap(frame2, new Rectangle(0, 0, 240, 100));
+            var spun = false;
+            for (var y = 20; y < 80 && !spun; y++)
+            {
+                for (var x = 80; x < 160; x++)
+                {
+                    if (frame1.GetPixel(x, y).ToArgb() != frame2.GetPixel(x, y).ToArgb())
+                    {
+                        spun = true;
+                        break;
+                    }
+                }
+            }
+
+            Assert.True(spun, "expected the waiting spinner to rotate between frames");
+
+            // 译文回来后在同一个结果层上切换：等待态退出、背景沿用首次采样、计时器停掉。
+            form.UpdateDrawable([Block(0, 0, 1000, 1000, "Translated")]);
+            Assert.False((bool)FormFieldObject(form, "_waiting")!);
+            var drawn = DrawnBlocks(form);
+            Assert.Single(drawn);
+            Assert.Equal(parchment.ToArgb(), ((Color)DrawnProp(drawn[0]!, "Background")).ToArgb());
+            Assert.Equal("Translated", ((TranslateBlock)DrawnProp(drawn[0]!, "Block")).Translation);
+            Assert.False(((System.Windows.Forms.Timer)FormFieldObject(form, "_spinnerTimer")!).Enabled);
+        });
+    }
+
+    [Fact]
+    public void Overlay_WaitingKeepsCropAliveUntilOwnershipIsTransferred()
+    {
+        RunSta(() =>
+        {
+            var crop = WhiteCrop(40, 40);
+            using (new TranslateOverlayForm(crop, new Rectangle(0, 0, 40, 40), [], 10, waiting: true, ownsCrop: false))
+            {
+            }
+
+            Assert.Equal(40, crop.Width);
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.Clear(Color.White);
+            }
+
+            crop.Dispose();
+        });
+    }
+
+    [Fact]
+    public void Overlay_ResultDrawsCopyAndCloseIconsTopRightAndNoHintPill()
+    {
+        RunSta(() =>
+        {
+            var parchment = Color.FromArgb(255, 200, 180, 140);
+            var crop = WhiteCrop(320, 160);
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.Clear(parchment);
+            }
+
+            using var form = new TranslateOverlayForm(crop, new Rectangle(0, 0, 320, 160), [Block(0, 0, 1000, 1000, "Translated")]);
+            using var frame = new Bitmap(320, 160);
+            form.DrawToBitmap(frame, new Rectangle(0, 0, 320, 160));
+
+            var copy = (RectangleF)FormFieldObject(form, "_copyButton")!;
+            var close = (RectangleF)FormFieldObject(form, "_closeButton")!;
+            Assert.True(copy.Width > 10f, $"expected a visible copy icon button, got {copy}");
+            Assert.Equal(copy.Width, close.Width, 2);
+            Assert.Equal(copy.Y, close.Y, 2);
+            Assert.True(close.X > copy.Right);
+            Assert.True(close.Right <= 320f - 4f, $"close icon should sit at the top-right, got {close}");
+            Assert.True(close.Bottom < 160f / 2f, $"icons should sit at the top, got {close}");
+
+            var iconPixels = 0;
+            for (var y = 0; y < 60; y++)
+            {
+                for (var x = 220; x < 320; x++)
+                {
+                    if (frame.GetPixel(x, y).ToArgb() != parchment.ToArgb())
+                    {
+                        iconPixels++;
+                    }
+                }
+            }
+
+            Assert.True(iconPixels > 100, $"expected copy/close icons drawn at top-right, got {iconPixels} pixels");
+
+            // 原来的底部提示条（点击复制译文 Esc / 右键关闭）和「复制全部」都不再画了。
+            var bottomNonBackground = 0;
+            for (var y = 125; y < 155; y++)
+            {
+                for (var x = 30; x < 290; x++)
+                {
+                    if (frame.GetPixel(x, y).ToArgb() != parchment.ToArgb())
+                    {
+                        bottomNonBackground++;
+                    }
+                }
+            }
+
+            Assert.Equal(0, bottomNonBackground);
+        });
+    }
+
+    [Fact]
+    public void Overlay_ShowErrorDisplaysMessageInsideBlockInsteadOfNotice()
+    {
+        RunSta(() =>
+        {
+            var parchment = Color.FromArgb(255, 200, 180, 140);
+            var crop = WhiteCrop(360, 160);
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.Clear(parchment);
+            }
+
+            using var form = new TranslateOverlayForm(crop, new Rectangle(0, 0, 360, 160), [], 10, waiting: true, ownsCrop: true);
+            form.ShowError("豆包请求太频繁或额度用完了，请稍后再试");
+
+            Assert.False((bool)FormFieldObject(form, "_waiting")!);
+            Assert.Equal("豆包请求太频繁或额度用完了，请稍后再试", FormFieldObject(form, "_errorText"));
+            Assert.False(((System.Windows.Forms.Timer)FormFieldObject(form, "_spinnerTimer")!).Enabled);
+            Assert.Equal(TranslateUi.ErrorColor.ToArgb(), ((Color)FormFieldObject(form, "_errorForeground")!).ToArgb());
+            Assert.Empty(DrawnBlocks(form));
+
+            using var frame = new Bitmap(360, 160);
+            form.DrawToBitmap(frame, new Rectangle(0, 0, 360, 160));
+            Assert.Equal(parchment.ToArgb(), frame.GetPixel(4, 4).ToArgb());
+            var errorPixels = 0;
+            for (var y = 0; y < 160; y++)
+            {
+                for (var x = 0; x < 360; x++)
+                {
+                    var c = frame.GetPixel(x, y);
+                    if (c.R > 120 && c.R > c.G + 40 && c.R > c.B + 40)
+                    {
+                        errorPixels++;
+                    }
+                }
+            }
+
+            Assert.True(errorPixels > 60, $"expected red error text drawn inside the block, got {errorPixels} pixels");
+            var close = (RectangleF)FormFieldObject(form, "_closeButton")!;
+            Assert.True(close.Width > 10f, "error state should keep the close icon");
+        });
+    }
+
+    [Fact]
+    public void Overlay_WaitingStatusShowsOnlyStableStagesAndThrottlesCountUpdates()
+    {
+        RunSta(() =>
+        {
+            var parchment = Color.FromArgb(255, 200, 180, 140);
+            var crop = WhiteCrop(360, 200);
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.Clear(parchment);
+            }
+
+            using var form = new TranslateOverlayForm(crop, new Rectangle(0, 0, 360, 200), [], 10, waiting: true, ownsCrop: true);
+            form.SetWaitingProgress(new TranslateWaitProgress(TranslateWaitPhase.WaitingResponse, 0));
+            using (var early = new Bitmap(360, 200))
+            {
+                form.DrawToBitmap(early, new Rectangle(0, 0, 360, 200));
+                Assert.Equal(0, CountNonBackground(early, parchment, 20, 128, 340, 155));
+            }
+
+            Assert.Null(FormFieldObject(form, "_waitingStatusText"));
+
+            // 状态持续够久才在等待环下方画出来。
+            Thread.Sleep(TranslateOverlayForm.WaitingStatusDelayMs + 60);
+            using (var shown = new Bitmap(360, 200))
+            {
+                form.DrawToBitmap(shown, new Rectangle(0, 0, 360, 200));
+                Assert.True(CountNonBackground(shown, parchment, 20, 128, 340, 155) > 60);
+            }
+
+            Assert.Equal("已发送，等待豆包响应…", FormFieldObject(form, "_waitingStatusText"));
+
+            // 响应阶段刚露头还不换字，持续够了才换成接收中。
+            form.SetWaitingProgress(new TranslateWaitProgress(TranslateWaitPhase.Receiving, 12));
+            Assert.Equal("已发送，等待豆包响应…", FormFieldObject(form, "_waitingStatusText"));
+            Thread.Sleep(TranslateOverlayForm.WaitingStatusDelayMs + 60);
+            using (var receiving = new Bitmap(360, 200))
+            {
+                form.DrawToBitmap(receiving, new Rectangle(0, 0, 360, 200));
+            }
+
+            Assert.Equal("豆包已响应，正在接收译文（已收到 12 字）…", FormFieldObject(form, "_waitingStatusText"));
+
+            // 字数不是每来一包就刷，隔一会儿才更新一次。
+            form.SetWaitingProgress(new TranslateWaitProgress(TranslateWaitPhase.Receiving, 30));
+            using (var throttled = new Bitmap(360, 200))
+            {
+                form.DrawToBitmap(throttled, new Rectangle(0, 0, 360, 200));
+            }
+
+            Assert.Equal("豆包已响应，正在接收译文（已收到 12 字）…", FormFieldObject(form, "_waitingStatusText"));
+            Thread.Sleep(TranslateOverlayForm.WaitingCountUpdateMs + 60);
+            using (var updated = new Bitmap(360, 200))
+            {
+                form.DrawToBitmap(updated, new Rectangle(0, 0, 360, 200));
+            }
+
+            Assert.Equal("豆包已响应，正在接收译文（已收到 30 字）…", FormFieldObject(form, "_waitingStatusText"));
+        });
+    }
+
+    [Fact]
+    public void Overlay_WaitingStatusSkipsStageReplacedBeforeItCanSettle()
+    {
+        RunSta(() =>
+        {
+            var crop = WhiteCrop(320, 160);
+            using var form = new TranslateOverlayForm(crop, new Rectangle(0, 0, 320, 160), [], 10, waiting: true, ownsCrop: true);
+            form.SetWaitingProgress(new TranslateWaitProgress(TranslateWaitPhase.WaitingResponse, 0));
+            form.SetWaitingProgress(new TranslateWaitProgress(TranslateWaitPhase.Receiving, 8));
+            Thread.Sleep(80);
+            using (var frame = new Bitmap(320, 160))
+            {
+                form.DrawToBitmap(frame, new Rectangle(0, 0, 320, 160));
+            }
+
+            Assert.Null(FormFieldObject(form, "_waitingStatusText"));
+            form.UpdateDrawable([Block(0, 0, 1000, 1000, "Translated")]);
+            Assert.Null(FormFieldObject(form, "_waitingStatusText"));
+        });
+    }
+
+    private static int CountNonBackground(Bitmap frame, Color background, int left, int top, int right, int bottom)
+    {
+        var count = 0;
+        for (var y = top; y < bottom; y++)
+        {
+            for (var x = left; x < right; x++)
+            {
+                if (frame.GetPixel(x, y).ToArgb() != background.ToArgb())
+                {
+                    count++;
+                }
+            }
+        }
+
+        return count;
+    }
+
     private static float FormField(TranslateOverlayForm form, string name) =>
         (float)typeof(TranslateOverlayForm)
             .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(form)!;
+
+    private static object? FormFieldObject(TranslateOverlayForm form, string name) =>
+        typeof(TranslateOverlayForm)
+            .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(form);
 
     private static int IntField(TranslateOverlayForm form, string name) =>
         (int)typeof(TranslateOverlayForm)
@@ -1206,6 +1507,20 @@ public class TranslateTests
         var lines = TranslateLayout.WrapLines("第一行\n第二行", 200, 10, FakeMeasure);
 
         Assert.Equal(["第一行", "第二行"], lines);
+    }
+
+    [Fact]
+    public void WrapLines_CanUseNarrowerWidthsForLeadingLinesToAvoidTopRightIcons()
+    {
+        // px=10 字符宽 6：首行限 4 个字符宽度（24），之后恢复整宽（200）。
+        var lines = TranslateLayout.WrapLines(
+            "aaa bbb ccc ddd",
+            200,
+            10,
+            FakeMeasure,
+            line => line == 0 ? 24 : 200);
+
+        Assert.Equal(["aaa", "bbb ccc ddd"], lines);
     }
 
     [Fact]

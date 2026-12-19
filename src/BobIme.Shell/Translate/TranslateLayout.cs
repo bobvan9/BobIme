@@ -1,4 +1,6 @@
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace BobIme.Shell.Translate;
 
@@ -200,6 +202,76 @@ public static class TranslateLayout
         const int levels = 1 << (8 - shift);
         var mask = (1 << shift) - 1;
         var bins = new int[levels * levels * levels];
+        if (bitmap.PixelFormat == PixelFormat.Format32bppArgb)
+        {
+            var data = bitmap.LockBits(inner, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                if (data.Stride > 0)
+                {
+                    var row = new byte[inner.Width * 4];
+                    for (var y = 0; y < inner.Height; y++)
+                    {
+                        Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, row.Length);
+                        for (var i = 0; i < row.Length; i += 4)
+                        {
+                            var r = row[i + 2] >> shift;
+                            var g = row[i + 1] >> shift;
+                            var b = row[i] >> shift;
+                            bins[(r * levels + g) * levels + b]++;
+                        }
+                    }
+
+                    var fastBestBin = 0;
+                    for (var i = 1; i < bins.Length; i++)
+                    {
+                        if (bins[i] > bins[fastBestBin])
+                        {
+                            fastBestBin = i;
+                        }
+                    }
+
+                    var fastExact = new int[1 << (3 * shift)];
+                    for (var y = 0; y < inner.Height; y++)
+                    {
+                        Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, row.Length);
+                        for (var i = 0; i < row.Length; i += 4)
+                        {
+                            var b = row[i];
+                            var g = row[i + 1];
+                            var r = row[i + 2];
+                            if ((((r >> shift) * levels + (g >> shift)) * levels + (b >> shift)) == fastBestBin)
+                            {
+                                fastExact[((r & mask) << (2 * shift)) | ((g & mask) << shift) | (b & mask)]++;
+                            }
+                        }
+                    }
+
+                    var fastBestExact = 0;
+                    for (var i = 1; i < fastExact.Length; i++)
+                    {
+                        if (fastExact[i] > fastExact[fastBestExact])
+                        {
+                            fastBestExact = i;
+                        }
+                    }
+
+                    var fastR = fastBestBin / (levels * levels);
+                    var fastG = (fastBestBin / levels) % levels;
+                    var fastB = fastBestBin % levels;
+                    return Color.FromArgb(
+                        255,
+                        (fastR << shift) | ((fastBestExact >> (2 * shift)) & mask),
+                        (fastG << shift) | ((fastBestExact >> shift) & mask),
+                        (fastB << shift) | (fastBestExact & mask));
+                }
+            }
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
+        }
+
         for (var y = inner.Top; y < inner.Bottom; y++)
         {
             for (var x = inner.Left; x < inner.Right; x++)
@@ -311,10 +383,18 @@ public static class TranslateLayout
 
     /// <summary>
     /// 按给定字号折行：返回行表、单行高、总高，以及总高是否超过框高（+0.5 容差）。超了就由结果层加滚动条。
+    /// <paramref name="widthForLine"/> 可选：按行号给该行可用宽度（比如顶部几行避让右上角图标，其余行恢复整宽）；
+    /// 返回 null 时所有行都用 <paramref name="width"/>。
     /// </summary>
-    public static WrappedText WrapAtFont(string text, float width, float fontPx, float boxHeight, Func<string, float, SizeF> measure)
+    public static WrappedText WrapAtFont(
+        string text,
+        float width,
+        float fontPx,
+        float boxHeight,
+        Func<string, float, SizeF> measure,
+        Func<int, float>? widthForLine = null)
     {
-        var lines = WrapLines(text, width, fontPx, measure);
+        var lines = WrapLines(text, width, fontPx, measure, widthForLine);
         var lineHeight = Math.Max(1f, measure("国Ag", fontPx).Height);
         var contentHeight = lineHeight * lines.Count;
         return new WrappedText(lines, lineHeight, contentHeight, contentHeight > boxHeight + 0.5f);
@@ -385,10 +465,16 @@ public static class TranslateLayout
     /// 贪心折行：先按 \n 分段；空格不落行首（行首的空格丢弃），中文/全角/假名/谚文每字可断，
     /// 拉丁字母/数字连成词、整个词放不下才拆字；单个词比整行还宽也按字拆。返回折好的行（可能超过 maxLines，由调用方截）。
     /// </summary>
-    public static List<string> WrapLines(string text, float maxWidth, float size, Func<string, float, SizeF> measure)
+    public static List<string> WrapLines(
+        string text,
+        float maxWidth,
+        float size,
+        Func<string, float, SizeF> measure,
+        Func<int, float>? widthForLine = null)
     {
         var lines = new List<string>();
         var paragraphs = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        float LineWidth() => Math.Max(1f, widthForLine is null ? maxWidth : widthForLine(lines.Count));
         foreach (var paragraph in paragraphs)
         {
             if (paragraph.Length == 0)
@@ -410,7 +496,7 @@ public static class TranslateLayout
                     continue;
                 }
 
-                if (measure(current.ToString() + token, size).Width <= maxWidth)
+                if (measure(current.ToString() + token, size).Width <= LineWidth())
                 {
                     current.Append(token);
                     continue;
@@ -422,7 +508,7 @@ public static class TranslateLayout
                     current.Clear();
                 }
 
-                if (measure(token, size).Width <= maxWidth)
+                if (measure(token, size).Width <= LineWidth())
                 {
                     current.Append(token);
                     continue;
@@ -430,7 +516,7 @@ public static class TranslateLayout
 
                 foreach (var ch in token)
                 {
-                    if (current.Length > 0 && measure(current.ToString() + ch, size).Width > maxWidth)
+                    if (current.Length > 0 && measure(current.ToString() + ch, size).Width > LineWidth())
                     {
                         lines.Add(current.ToString());
                         current.Clear();

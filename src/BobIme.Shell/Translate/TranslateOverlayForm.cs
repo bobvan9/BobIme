@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 
@@ -5,22 +6,35 @@ namespace BobIme.Shell.Translate;
 
 /// <summary>
 /// 路线一的结果层：把框选的截图原样铺在框选区域上，每次截图翻译只画一个覆盖整个框选区域的文字块：
-/// 先按整块只采样一次背景色和前景色盖掉原文，再以设置里的字号为上限（默认 10pt），按实际折行自动选能整块放下的
-/// 最大整数字号（最小 6pt）画全部译文；到 6pt 仍放不下才折行并显示这一块自己的滚动条。
-/// 点文字复制整块译文，Ctrl+C 或右上角「复制全部」复制全部译文，Esc、右键或点击覆盖层外任何地方关闭。
+/// 等待阶段（构造时 `waiting: true`、空块表）不画原图，整个选区先填成采样背景色并在中央画旋转等待环；
+/// 稍久的阶段会在环下方显示一行状态（已发送、等待响应；已响应、正在接收译文及已收到字数），
+/// 很快被下一阶段顶替的转瞬状态不显示，字数更新限频，块太小放不下就不显示；
+/// 译文回来后在同一窗口原地切换（先按整块只采样一次背景色和前景色盖掉原文，再以设置里的字号为上限（默认 10pt），
+/// 按实际折行自动选能整块放下的最大整数字号（最小 6pt）画全部译文；到 6pt 仍放不下才折行并显示这一块自己的滚动条）。
+/// 结果态右上角有复制、关闭两个图标（点图标或点文字复制译文，点关闭/Esc/右键/点选区外关闭），顶部几行文字会避让图标；
+/// 翻译过程中的错误直接以文字显示在方块里，不再弹另外的提示条。
 /// 自己拿焦点（为了接 Esc / Ctrl+C），挂到钩子的临时放行名单上。
-/// 传进来的框选位图归它所有，关掉时释放。
+/// 传进来的框选位图默认归它所有、关掉时释放；等待阶段传 `ownsCrop: false` 由调度层暂管，切成译文时再 `TakeCropOwnership()`。
 /// </summary>
 internal sealed class TranslateOverlayForm : Form
 {
-    private const string HintText = "点击复制译文　Esc / 右键关闭";
-    private const string HintTextShort = "点击复制译文　Esc 关闭";
-    private const string CopyAllText = "复制全部";
-    private const int ToastMs = 1800;
+    internal const int WaitingStatusDelayMs = 400;
+    internal const int WaitingCountUpdateMs = 500;
+    private const int CopyDoneMs = 1500;
+    private const int ToastMs = 2200;
+    private const int SpinnerIntervalMs = 30;
+    private const int ErrorMinFontPt = 12;
+    private const float WaitingStatusGap = 10f;
+    private const float WaitingStatusMargin = 12f;
+    private const float IconButtonSize = 28f;
+    private const float IconGap = 6f;
+    private const float IconMargin = 8f;
+    private const float IconTextGap = 8f;
+    private const float IconGlyphSize = 14f;
+    private const float IconMaxWidthShare = 0.35f;
     private const int PillPadX = 12;
     private const int PillPadY = 6;
-    private const int PillTop = 10;
-    private const int NarrowWidth = 560;
+    private const int PillMargin = 10;
     private const int MinColorDelta = 90;
     private const int BackgroundTolerance = 40;
     private const int MaxBackgroundGapPx = 8;
@@ -30,11 +44,9 @@ internal sealed class TranslateOverlayForm : Form
     private const float MinThumbHeight = 16f;
     private const float ScrollbarReserve = ScrollbarWidth + ScrollbarInset * 2f + ScrollbarGap;
 
-    private static readonly Color PillFill = Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF);
-    private static readonly Color PillBorder = Color.FromArgb(0x26, 0x1F, 0x1F, 0x1F);
-    private static readonly Color PillShadow = Color.FromArgb(0x1A, 0x00, 0x00, 0x00);
     private static readonly Color ErrorPillFill = Color.FromArgb(0xF8, 0xFF, 0xF1, 0xF0);
     private static readonly Color ErrorPillBorder = Color.FromArgb(0x4D, 0xB4, 0x23, 0x18);
+    private static readonly Color ErrorTextOnDark = Color.FromArgb(255, 255, 158, 150);
     private static readonly StringFormat Typographic = CreateTypographic();
 
     private readonly Bitmap _crop;
@@ -48,17 +60,47 @@ internal sealed class TranslateOverlayForm : Form
     private float _dpiY = 96f;
     private int _fittedFontPt;
     private readonly Font _pillFont = TranslateUi.BodyFont();
-    private readonly System.Windows.Forms.Timer _toastTimer = new() { Interval = ToastMs };
-    private string? _toast;
-    private bool _toastError;
-    private Rectangle _hintPill;
-    private string _hintPillText = "";
-    private bool _hintPillError;
-    private Rectangle _copyAllRect;
-    private bool _copyAllVisible;
+    private readonly System.Windows.Forms.Timer _feedbackTimer = new() { Interval = ToastMs };
+    private readonly System.Windows.Forms.Timer _spinnerTimer = new() { Interval = SpinnerIntervalMs };
+    private readonly Stopwatch _spinnerClock = new();
+    private Color _waitingBackground = Color.White;
+    private Color _waitingForeground = Color.Black;
+    private bool _waiting;
+    private TranslateWaitPhase _waitPhase = TranslateWaitPhase.None;
+    private long _waitPhaseSeenMs;
+    private int _waitReceivedChars;
+    private TranslateWaitPhase _shownWaitPhase = TranslateWaitPhase.None;
+    private int _shownWaitChars;
+    private long _shownWaitCountMs;
+    private string? _waitingStatusText;
+    private bool _ownsCrop;
+    private bool _copyDone;
+    private string? _copyError;
+    private RectangleF _copyButton;
+    private RectangleF _closeButton;
+    private bool _hoverCopy;
+    private bool _hoverClose;
+    private string? _errorText;
+    private float _errorFontPx;
+    private IReadOnlyList<string> _errorLines = Array.Empty<string>();
+    private float _errorLineHeight;
+    private RectangleF _errorContent;
+    private float _errorScroll;
+    private float _errorMaxScroll;
+    private Color _errorForeground = TranslateUi.ErrorColor;
     private bool _activated;
     private DrawnBlock? _dragBlock;
     private float _dragGrab;
+
+    private readonly record struct IconMetrics(
+        float Scale,
+        float Margin,
+        float Size,
+        float Gap,
+        RectangleF CopyRect,
+        RectangleF CloseRect,
+        float ReserveWidth,
+        float ReserveBottom);
 
     private sealed class DrawnBlock
     {
@@ -113,12 +155,16 @@ internal sealed class TranslateOverlayForm : Form
         Bitmap crop,
         Rectangle screenBounds,
         IReadOnlyList<TranslateBlock> drawableBlocks,
-        int fontPt = TranslateLayout.DefaultOverlayFontPt)
+        int fontPt = TranslateLayout.DefaultOverlayFontPt,
+        bool waiting = false,
+        bool ownsCrop = true)
     {
         _crop = crop;
+        _ownsCrop = ownsCrop;
         _drawable = new List<TranslateBlock>(drawableBlocks);
         _overlayFontPt = TranslateLayout.ClampOverlayFontPt(fontPt);
         _fittedFontPt = _overlayFontPt;
+        _waiting = waiting;
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -130,21 +176,135 @@ internal sealed class TranslateOverlayForm : Form
         DoubleBuffered = true;
         ResizeRedraw = true;
         BackColor = Color.Black;
-        PrepareLayout();
-        _toastTimer.Tick += (_, _) =>
+        if (waiting)
         {
-            _toastTimer.Stop();
-            _toast = null;
+            PrepareWaiting();
+        }
+        else
+        {
+            PrepareLayout();
+        }
+
+        _feedbackTimer.Tick += (_, _) =>
+        {
+            _feedbackTimer.Stop();
+            _copyDone = false;
+            _copyError = null;
             Invalidate();
+        };
+        _spinnerTimer.Tick += (_, _) =>
+        {
+            if (_waiting)
+            {
+                if (AdvanceWaitingStatus())
+                {
+                    Invalidate();
+                }
+                else
+                {
+                    Invalidate(SpinnerInvalidation());
+                }
+            }
         };
     }
 
     /// <summary>整选区单块实际用的字号（不超过构造时传入的设定字号）。</summary>
     internal int FittedFontPt => _fittedFontPt;
 
+    /// <summary>等待阶段结束、裁图所有权转交给结果层后由调度层调用。</summary>
+    internal void TakeCropOwnership() => _ownsCrop = true;
+
+    /// <summary>翻译过程中出错：停掉等待环，直接在这个方块内用文字显示错误（不再另弹提示条）。</summary>
+    internal void ShowError(string message)
+    {
+        _waiting = false;
+        _spinnerTimer.Stop();
+        _spinnerClock.Stop();
+        _errorText = string.IsNullOrWhiteSpace(message) ? "翻译失败" : message;
+        _copyDone = false;
+        _copyError = null;
+        _feedbackTimer.Stop();
+        _hoverCopy = false;
+        _hoverClose = false;
+        _waitingStatusText = null;
+        _drawable.Clear();
+        _drawn.Clear();
+        PrepareErrorLayout();
+        Invalidate();
+    }
+
+    /// <summary>
+    /// 等待阶段的进度（后台线程经调度层转回界面线程）：只记录，等这个阶段持续够久才显示；
+    /// 一闪而过的阶段（还没显示就被下一阶段或结果顶掉）不显示；接收中的字数也隔一会儿才更新一次。
+    /// </summary>
+    internal void SetWaitingProgress(TranslateWaitProgress progress)
+    {
+        if (!_waiting || progress.Phase == TranslateWaitPhase.None)
+        {
+            return;
+        }
+
+        if (progress.Phase == TranslateWaitPhase.Receiving)
+        {
+            _waitReceivedChars = Math.Max(_waitReceivedChars, progress.ReceivedChars);
+        }
+
+        if (progress.Phase > _waitPhase)
+        {
+            _waitPhase = progress.Phase;
+            _waitPhaseSeenMs = _spinnerClock.ElapsedMilliseconds;
+        }
+    }
+
+    internal static string? WaitingStatusText(TranslateWaitPhase phase, int receivedChars) => phase switch
+    {
+        TranslateWaitPhase.WaitingResponse => "已发送，等待豆包响应…",
+        TranslateWaitPhase.Receiving when receivedChars > 0 => $"豆包已响应，正在接收译文（已收到 {receivedChars} 字）…",
+        TranslateWaitPhase.Receiving => "豆包已响应，正在接收译文…",
+        _ => null,
+    };
+
+    private bool AdvanceWaitingStatus()
+    {
+        if (!_waiting)
+        {
+            return false;
+        }
+
+        var now = _spinnerClock.ElapsedMilliseconds;
+        if (_waitPhase != TranslateWaitPhase.None
+            && _waitPhase != _shownWaitPhase
+            && now - _waitPhaseSeenMs >= WaitingStatusDelayMs)
+        {
+            _shownWaitPhase = _waitPhase;
+            _shownWaitChars = _shownWaitPhase == TranslateWaitPhase.Receiving ? _waitReceivedChars : 0;
+            _shownWaitCountMs = now;
+            _waitingStatusText = WaitingStatusText(_shownWaitPhase, _shownWaitChars);
+            return true;
+        }
+
+        if (_shownWaitPhase == TranslateWaitPhase.Receiving
+            && _waitPhase == TranslateWaitPhase.Receiving
+            && _waitReceivedChars != _shownWaitChars
+            && now - _shownWaitCountMs >= WaitingCountUpdateMs)
+        {
+            _shownWaitChars = _waitReceivedChars;
+            _shownWaitCountMs = now;
+            _waitingStatusText = WaitingStatusText(_shownWaitPhase, _shownWaitChars);
+            return true;
+        }
+
+        return false;
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        if (_waiting)
+        {
+            _spinnerTimer.Start();
+        }
+
         WindowFocus.Force(this);
     }
 
@@ -166,6 +326,14 @@ internal sealed class TranslateOverlayForm : Form
     /// <summary>更新文字块：新增块只排版自己并复算受影响的旧块，重排块表时才整表重建（已滚动的块保留滚动位置）。</summary>
     public void UpdateDrawable(IReadOnlyList<TranslateBlock> drawableBlocks)
     {
+        if (_waiting && drawableBlocks.Count > 0)
+        {
+            _waiting = false;
+            _spinnerTimer.Stop();
+            _spinnerClock.Stop();
+            _waitingStatusText = null;
+        }
+
         var common = 0;
         while (common < _drawable.Count
             && common < drawableBlocks.Count
@@ -208,8 +376,20 @@ internal sealed class TranslateOverlayForm : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        g.DrawImageUnscaled(_crop, 0, 0);
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        if (_waiting)
+        {
+            DrawWaiting(g);
+            return;
+        }
+
+        if (_errorText is not null)
+        {
+            DrawError(g);
+            return;
+        }
+
+        g.DrawImageUnscaled(_crop, 0, 0);
         foreach (var block in _drawn)
         {
             using (var cover = new SolidBrush(block.Background))
@@ -236,7 +416,8 @@ internal sealed class TranslateOverlayForm : Form
             }
         }
 
-        DrawPills(g);
+        DrawIcons(g);
+        DrawFeedback(g);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -248,12 +429,26 @@ internal sealed class TranslateOverlayForm : Form
             return;
         }
 
-        if (e.Button != MouseButtons.Left)
+        if (e.Button != MouseButtons.Left || _waiting)
         {
             return;
         }
 
-        if (_copyAllVisible && _copyAllRect.Contains(e.Location))
+        var icons = IconsFor(ClientSize.Width, ClientSize.Height);
+        _copyButton = icons.CopyRect;
+        _closeButton = icons.CloseRect;
+        if (icons.CloseRect.Contains(e.Location))
+        {
+            Close();
+            return;
+        }
+
+        if (_errorText is not null)
+        {
+            return;
+        }
+
+        if (icons.CopyRect.Contains(e.Location))
         {
             CopyAll();
             return;
@@ -279,13 +474,51 @@ internal sealed class TranslateOverlayForm : Form
             return;
         }
 
-        var over = (_copyAllVisible && _copyAllRect.Contains(e.Location))
-            || HitBlock(e.Location) is not null;
+        var icons = IconsFor(ClientSize.Width, ClientSize.Height);
+        _copyButton = icons.CopyRect;
+        _closeButton = icons.CloseRect;
+        var canUseIcons = !_waiting;
+        var copyOver = canUseIcons && _errorText is null && icons.CopyRect.Contains(e.Location);
+        var closeOver = canUseIcons && icons.CloseRect.Contains(e.Location);
+        if (copyOver != _hoverCopy || closeOver != _hoverClose)
+        {
+            _hoverCopy = copyOver;
+            _hoverClose = closeOver;
+            InvalidateIcons(icons);
+        }
+
+        bool over;
+        if (!canUseIcons)
+        {
+            over = false;
+        }
+        else if (copyOver || closeOver)
+        {
+            over = true;
+        }
+        else
+        {
+            over = _errorText is null && HitBlock(e.Location) is not null;
+        }
+
         var wanted = over ? Cursors.Hand : Cursors.Default;
         if (Cursor != wanted)
         {
             Cursor = wanted;
         }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (!_hoverCopy && !_hoverClose)
+        {
+            return;
+        }
+
+        _hoverCopy = false;
+        _hoverClose = false;
+        InvalidateIcons(IconsFor(ClientSize.Width, ClientSize.Height));
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -310,6 +543,25 @@ internal sealed class TranslateOverlayForm : Form
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
+        if (_errorText is not null)
+        {
+            if (_errorMaxScroll <= 0.01f)
+            {
+                return;
+            }
+
+            var wheelLines = SystemInformation.MouseWheelScrollLines;
+            var wheelStep = wheelLines > 0 ? wheelLines * _errorLineHeight : _errorContent.Height;
+            var target = Math.Clamp(_errorScroll - e.Delta / 120f * wheelStep, 0f, _errorMaxScroll);
+            if (Math.Abs(target - _errorScroll) > 0.01f)
+            {
+                _errorScroll = target;
+                Invalidate();
+            }
+
+            return;
+        }
+
         var block = ScrollBlockAt(e.Location);
         if (block is null)
         {
@@ -335,7 +587,11 @@ internal sealed class TranslateOverlayForm : Form
         {
             e.Handled = true;
             e.SuppressKeyPress = true;
-            CopyAll();
+            if (!_waiting && _errorText is null)
+            {
+                CopyAll();
+            }
+
             return;
         }
 
@@ -346,8 +602,13 @@ internal sealed class TranslateOverlayForm : Form
     {
         if (disposing)
         {
-            _toastTimer.Dispose();
-            _crop.Dispose();
+            _feedbackTimer.Dispose();
+            _spinnerTimer.Dispose();
+            if (_ownsCrop)
+            {
+                _crop.Dispose();
+            }
+
             _pillFont.Dispose();
             foreach (var font in _fonts.Values)
             {
@@ -358,6 +619,451 @@ internal sealed class TranslateOverlayForm : Form
         }
 
         base.Dispose(disposing);
+    }
+
+    private void PrepareWaiting()
+    {
+        using var screen = Graphics.FromHwnd(IntPtr.Zero);
+        UpdateFontSizes(screen.DpiY);
+        var imageBounds = new RectangleF(0, 0, _crop.Width, _crop.Height);
+        var baseline = new TranslateBlock(0, 0, 1000, 1000, "", "", null, 0f, false, null);
+        (_waitingBackground, _waitingForeground) = StyleFor(baseline, imageBounds);
+        _spinnerClock.Start();
+    }
+
+    private void DrawWaiting(Graphics g)
+    {
+        AdvanceWaitingStatus();
+        using (var background = new SolidBrush(_waitingBackground))
+        {
+            g.FillRectangle(background, ClientRectangle);
+        }
+
+        var bounds = new RectangleF(0, 0, ClientSize.Width, ClientSize.Height);
+        var scale = _dpiY / 96f;
+        var angle = (float)(_spinnerClock.Elapsed.TotalSeconds * 360.0 % 360.0);
+        DrawWaitingSpinner(g, bounds, _waitingForeground, scale, angle);
+        DrawWaitingStatus(g, bounds, scale);
+    }
+
+    private void DrawWaitingStatus(Graphics g, RectangleF bounds, float scale)
+    {
+        var text = _waitingStatusText;
+        if (string.IsNullOrEmpty(text) || bounds.Width <= 0f || bounds.Height <= 0f)
+        {
+            return;
+        }
+
+        var diameter = WaitingSpinnerDiameter(bounds.Width, bounds.Height, scale);
+        if (diameter <= 0f)
+        {
+            return;
+        }
+
+        var lineHeight = _pillFont.GetHeight(g);
+        var top = bounds.Y + (bounds.Height + diameter) / 2f + WaitingStatusGap * scale;
+        if (top + lineHeight > bounds.Bottom - 4f * scale)
+        {
+            return;
+        }
+
+        var maxWidth = Math.Max(1f, bounds.Width - WaitingStatusMargin * 2f * scale);
+        var fitted = FitWaitingStatusText(g, text, maxWidth);
+        if (fitted.Length == 0)
+        {
+            return;
+        }
+
+        var measured = g.MeasureString(fitted, _pillFont, new PointF(0, 0), Typographic);
+        var left = bounds.X + (bounds.Width - measured.Width) / 2f;
+        using var ink = new SolidBrush(Color.FromArgb(220, _waitingForeground));
+        g.DrawString(fitted, _pillFont, ink, left, top, Typographic);
+    }
+
+    private string FitWaitingStatusText(Graphics g, string text, float maxWidth)
+    {
+        if (MeasureWaitingStatusWidth(g, text) <= maxWidth)
+        {
+            return text;
+        }
+
+        const string ellipsis = "…";
+        if (MeasureWaitingStatusWidth(g, ellipsis) > maxWidth)
+        {
+            return "";
+        }
+
+        var body = text.TrimEnd('…');
+        for (var length = body.Length - 1; length > 0; length--)
+        {
+            var candidate = body[..length].TrimEnd() + ellipsis;
+            if (MeasureWaitingStatusWidth(g, candidate) <= maxWidth)
+            {
+                return candidate;
+            }
+        }
+
+        return ellipsis;
+    }
+
+    private float MeasureWaitingStatusWidth(Graphics g, string text) =>
+        g.MeasureString(text, _pillFont, new PointF(0, 0), Typographic).Width;
+
+    private static void DrawWaitingSpinner(Graphics g, RectangleF bounds, Color foreground, float scale, float angleDegrees)
+    {
+        var diameter = WaitingSpinnerDiameter(bounds.Width, bounds.Height, scale);
+        if (diameter <= 0f)
+        {
+            return;
+        }
+
+        var stroke = Math.Min(Math.Max(2f * scale, diameter * 0.1f), Math.Max(1f, diameter - 1f));
+        var ring = new RectangleF(
+            bounds.X + (bounds.Width - diameter) / 2f + stroke / 2f,
+            bounds.Y + (bounds.Height - diameter) / 2f + stroke / 2f,
+            Math.Max(1f, diameter - stroke),
+            Math.Max(1f, diameter - stroke));
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var track = new Pen(Color.FromArgb(42, foreground), stroke))
+        {
+            g.DrawEllipse(track, ring);
+        }
+
+        using (var arc = new Pen(Color.FromArgb(235, foreground), stroke)
+        {
+            StartCap = LineCap.Round,
+            EndCap = LineCap.Round,
+        })
+        {
+            g.DrawArc(arc, ring, angleDegrees, 250f);
+        }
+
+        g.SmoothingMode = smoothing;
+    }
+
+    private static float WaitingSpinnerDiameter(float width, float height, float scale)
+    {
+        var shortest = Math.Min(width, height);
+        if (shortest <= 0f)
+        {
+            return 0f;
+        }
+
+        var diameter = Math.Clamp(shortest * 0.35f, 12f * scale, 40f * scale);
+        return Math.Min(diameter, Math.Max(4f * scale, shortest - 4f * scale));
+    }
+
+    private Rectangle SpinnerInvalidation()
+    {
+        var diameter = WaitingSpinnerDiameter(ClientSize.Width, ClientSize.Height, _dpiY / 96f);
+        var extent = (int)MathF.Ceiling(diameter + 8f);
+        return new Rectangle(
+            (ClientSize.Width - extent) / 2,
+            (ClientSize.Height - extent) / 2,
+            extent,
+            extent);
+    }
+
+    private void PrepareErrorLayout()
+    {
+        using var g = Graphics.FromHwnd(IntPtr.Zero);
+        UpdateFontSizes(g.DpiY);
+        _errorForeground = ErrorColorFor(_waitingBackground);
+        var width = Math.Max(1, ClientSize.Width);
+        var height = Math.Max(1, ClientSize.Height);
+        var scale = _dpiY / 96f;
+        var icons = IconsFor(width, height);
+        var pad = Math.Min(16f * scale, Math.Min(width, height) * 0.15f);
+        var contentRight = Math.Min(
+            width - pad,
+            Math.Max(pad + width * 0.45f, icons.CloseRect.X - 4f * icons.Scale));
+        var content = new RectangleF(
+            pad,
+            pad,
+            Math.Max(1f, contentRight - pad),
+            Math.Max(1f, height - pad * 2f));
+        var text = _errorText ?? "";
+        var maxPt = Math.Clamp(
+            Math.Max(_overlayFontPt, ErrorMinFontPt),
+            TranslateLayout.MinOverlayFontPt,
+            TranslateLayout.MaxOverlayFontPt);
+        var fitPt = TranslateLayout.FitOverlayFontPt(maxPt, pt =>
+        {
+            var px = TranslateLayout.OverlayFontPx(pt, _dpiY);
+            var measure = MeasureFor(g, FontFor(false, px));
+            return TranslateLayout.WrapAtFont(text, content.Width, px, content.Height, measure).Overflows;
+        });
+        _errorFontPx = TranslateLayout.OverlayFontPx(fitPt, _dpiY);
+        var font = FontFor(false, _errorFontPx);
+        var wrapped = TranslateLayout.WrapAtFont(text, content.Width, _errorFontPx, content.Height, MeasureFor(g, font));
+        _errorLines = wrapped.Lines;
+        _errorLineHeight = wrapped.LineHeight;
+        _errorContent = content;
+        _errorScroll = 0f;
+        _errorMaxScroll = Math.Max(0f, wrapped.ContentHeight - content.Height);
+    }
+
+    private void DrawError(Graphics g)
+    {
+        using (var background = new SolidBrush(_waitingBackground))
+        {
+            g.FillRectangle(background, ClientRectangle);
+        }
+
+        if (_errorLines.Count > 0)
+        {
+            var font = FontFor(false, _errorFontPx);
+            var state = g.Save();
+            g.SetClip(_errorContent, CombineMode.Intersect);
+            using (var ink = new SolidBrush(_errorForeground))
+            {
+                var y = _errorContent.Top - _errorScroll;
+                foreach (var line in _errorLines)
+                {
+                    g.DrawString(line, font, ink, _errorContent.Left, y, Typographic);
+                    y += _errorLineHeight;
+                }
+            }
+
+            g.Restore(state);
+        }
+
+        DrawIcons(g);
+    }
+
+    private static Color ErrorColorFor(Color background) =>
+        TranslateLayout.ContrastColor(background) == Color.Black ? TranslateUi.ErrorColor : ErrorTextOnDark;
+
+    private IconMetrics IconsFor(float width, float height)
+    {
+        var scale = Math.Max(0.5f, _dpiY / 96f);
+        var margin = IconMargin * scale;
+        var gap = IconGap * scale;
+        var size = IconButtonSize * scale;
+        var textGap = IconTextGap * scale;
+        var neededWidth = 2f * size + gap + margin + textGap;
+        var neededHeight = size + margin * 2f;
+        var fit = Math.Min(1f, Math.Min(width / Math.Max(1f, neededWidth), height / Math.Max(1f, neededHeight)));
+        var share = width * IconMaxWidthShare;
+        if (share > 0f && neededWidth * fit > share)
+        {
+            fit = Math.Min(fit, share / neededWidth);
+        }
+
+        fit = Math.Max(0.25f, fit);
+        margin *= fit;
+        gap *= fit;
+        size *= fit;
+        textGap *= fit;
+        scale *= fit;
+        var closeX = width - margin - size;
+        var copyX = closeX - gap - size;
+        return new IconMetrics(
+            scale,
+            margin,
+            size,
+            gap,
+            new RectangleF(copyX, margin, size, size),
+            new RectangleF(closeX, margin, size, size),
+            2f * size + gap + margin + textGap,
+            margin + size + textGap);
+    }
+
+    private Func<int, float>? IconAvoidingWidths(RectangleF box, float baseWidth, float fontPx, Func<string, float, SizeF> measure)
+    {
+        var icons = IconsFor(box.Width, box.Height);
+        var avoid = Math.Min(icons.ReserveWidth, baseWidth * 0.45f);
+        if (baseWidth - avoid < 2f * fontPx)
+        {
+            return null;
+        }
+
+        var lineHeight = Math.Max(1f, measure("国Ag", fontPx).Height);
+        var iconLines = Math.Max(1, (int)MathF.Ceiling(icons.ReserveBottom / lineHeight));
+        var narrowWidth = Math.Max(1f, baseWidth - avoid);
+        return line => line < iconLines ? narrowWidth : baseWidth;
+    }
+
+    private Color IconForeground() =>
+        !_waiting && _errorText is null && _drawn.Count > 0 ? _drawn[0].Foreground : _waitingForeground;
+
+    private void DrawIcons(Graphics g)
+    {
+        var icons = IconsFor(ClientSize.Width, ClientSize.Height);
+        _copyButton = icons.CopyRect;
+        _closeButton = icons.CloseRect;
+        var foreground = IconForeground();
+        if (_errorText is null)
+        {
+            DrawIconButton(g, icons.CopyRect, foreground, _hoverCopy);
+            var glyph = GlyphRect(icons.CopyRect, icons.Scale);
+            if (_copyDone)
+            {
+                DrawCheckGlyph(g, glyph, foreground, icons.Scale);
+            }
+            else
+            {
+                DrawCopyGlyph(g, glyph, foreground, icons.Scale);
+            }
+        }
+
+        DrawIconButton(g, icons.CloseRect, foreground, _hoverClose);
+        DrawCloseGlyph(g, GlyphRect(icons.CloseRect, icons.Scale), foreground, icons.Scale);
+    }
+
+    private static RectangleF GlyphRect(RectangleF button, float scale)
+    {
+        var size = Math.Min(IconGlyphSize * scale, Math.Min(button.Width, button.Height) * 0.52f);
+        return new RectangleF(
+            button.X + (button.Width - size) / 2f,
+            button.Y + (button.Height - size) / 2f,
+            size,
+            size);
+    }
+
+    private static void DrawIconButton(Graphics g, RectangleF rect, Color foreground, bool hover)
+    {
+        if (rect.Width <= 0f || rect.Height <= 0f)
+        {
+            return;
+        }
+
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = RoundedRect(rect, rect.Width * 0.28f))
+        {
+            using (var fill = new SolidBrush(Color.FromArgb(hover ? 58 : 26, foreground)))
+            {
+                g.FillPath(fill, path);
+            }
+
+            using (var border = new Pen(Color.FromArgb(hover ? 64 : 36, foreground), 1f))
+            {
+                g.DrawPath(border, path);
+            }
+        }
+
+        g.SmoothingMode = smoothing;
+    }
+
+    private static void DrawCopyGlyph(Graphics g, RectangleF glyph, Color foreground, float scale)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(Color.FromArgb(235, foreground), Math.Max(1.2f, 1.8f * scale))
+        {
+            LineJoin = LineJoin.Round,
+        })
+        using (var back = RoundedRect(
+            new RectangleF(glyph.X, glyph.Y, glyph.Width * 0.62f, glyph.Height * 0.62f),
+            glyph.Width * 0.12f))
+        using (var front = RoundedRect(
+            new RectangleF(
+                glyph.X + glyph.Width * 0.34f,
+                glyph.Y + glyph.Height * 0.34f,
+                glyph.Width * 0.62f,
+                glyph.Height * 0.62f),
+            glyph.Width * 0.12f))
+        {
+            g.DrawPath(pen, back);
+            g.DrawPath(pen, front);
+        }
+
+        g.SmoothingMode = smoothing;
+    }
+
+    private static void DrawCloseGlyph(Graphics g, RectangleF glyph, Color foreground, float scale)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(Color.FromArgb(235, foreground), Math.Max(1.2f, 1.9f * scale))
+        {
+            StartCap = LineCap.Round,
+            EndCap = LineCap.Round,
+        })
+        {
+            var left = glyph.X + glyph.Width * 0.16f;
+            var right = glyph.Right - glyph.Width * 0.16f;
+            var top = glyph.Y + glyph.Height * 0.16f;
+            var bottom = glyph.Bottom - glyph.Height * 0.16f;
+            g.DrawLine(pen, left, top, right, bottom);
+            g.DrawLine(pen, right, top, left, bottom);
+        }
+
+        g.SmoothingMode = smoothing;
+    }
+
+    private static void DrawCheckGlyph(Graphics g, RectangleF glyph, Color foreground, float scale)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(Color.FromArgb(235, foreground), Math.Max(1.4f, 2.1f * scale))
+        {
+            StartCap = LineCap.Round,
+            EndCap = LineCap.Round,
+            LineJoin = LineJoin.Round,
+        })
+        {
+            var points = new[]
+            {
+                new PointF(glyph.X + glyph.Width * 0.12f, glyph.Y + glyph.Height * 0.52f),
+                new PointF(glyph.X + glyph.Width * 0.40f, glyph.Y + glyph.Height * 0.80f),
+                new PointF(glyph.Right - glyph.Width * 0.08f, glyph.Y + glyph.Height * 0.20f),
+            };
+            g.DrawLines(pen, points);
+        }
+
+        g.SmoothingMode = smoothing;
+    }
+
+    private void InvalidateIcons(IconMetrics icons)
+    {
+        var union = RectangleF.Union(icons.CopyRect, icons.CloseRect);
+        var rect = Rectangle.Ceiling(union);
+        rect.Inflate(3, 3);
+        Invalidate(rect);
+    }
+
+    private void DrawFeedback(Graphics g)
+    {
+        if (_copyError is null)
+        {
+            return;
+        }
+
+        var measured = MeasurePill(g, _copyError);
+        var pillWidth = Math.Min(Math.Max(1, ClientSize.Width - 16), measured.Width + PillPadX * 2);
+        var pillHeight = measured.Height + PillPadY * 2;
+        var x = Math.Max(8, (ClientSize.Width - pillWidth) / 2);
+        var y = Math.Max(8, ClientSize.Height - pillHeight - PillMargin);
+        DrawErrorChip(g, new Rectangle(x, y, pillWidth, pillHeight), _copyError);
+    }
+
+    private void DrawErrorChip(Graphics g, Rectangle pill, string text)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = RoundedRect(pill, 8))
+        {
+            using (var background = new SolidBrush(ErrorPillFill))
+            {
+                g.FillPath(background, path);
+            }
+
+            using (var border = new Pen(ErrorPillBorder, 1f))
+            {
+                g.DrawPath(border, path);
+            }
+        }
+
+        g.SmoothingMode = smoothing;
+        using var ink = new SolidBrush(TranslateUi.ErrorColor);
+        var state = g.Save();
+        g.SetClip(new Rectangle(pill.X + PillPadX, pill.Y, Math.Max(1, pill.Width - PillPadX * 2), pill.Height));
+        var textTop = pill.Y + (pill.Height - _pillFont.GetHeight(g)) / 2f;
+        g.DrawString(text, _pillFont, ink, pill.X + PillPadX, textTop, Typographic);
+        g.Restore(state);
     }
 
     private void PrepareLayout()
@@ -505,20 +1211,24 @@ internal sealed class TranslateOverlayForm : Form
         // 整选区唯一一块以设定字号为上限，用实际折行选能放下的最大整数磅值（最小 6pt）；通用多块路径仍用设定字号。
         var fillsSelection = rect.Width >= imageBounds.Width - 0.01f && rect.Height >= imageBounds.Height - 0.01f;
         var fontPx = _overlayFontPx;
+        Func<int, float>? widths = null;
         if (fillsSelection)
         {
             _fittedFontPt = FitSelectionFontPt(block, rect, g);
             fontPx = TranslateLayout.OverlayFontPx(_fittedFontPt, _dpiY);
+            widths = IconAvoidingWidths(rect, rect.Width, fontPx, MeasureFor(g, FontFor(block.Bold, fontPx)));
         }
 
-        var fitted = FitAtFont(index, rect, blocks, imageBounds, block.Translation, block.Bold, fontPx, background, g);
+        var fitted = FitAtFont(index, rect, blocks, imageBounds, block.Translation, block.Bold, fontPx, background, g, widths);
         var box = fitted.Box;
         var wrapped = fitted.Wrapped;
         var font = FontFor(block.Bold, fontPx);
         var scrollable = wrapped.Overflows && wrapped.Lines.Count > 1;
         if (scrollable)
         {
-            wrapped = TranslateLayout.WrapAtFont(block.Translation, Math.Max(1f, box.Width - ScrollbarReserve), fontPx, box.Height, MeasureFor(g, font));
+            var baseWidth = Math.Max(1f, box.Width - ScrollbarReserve);
+            var scrollWidths = fillsSelection ? IconAvoidingWidths(box, baseWidth, fontPx, MeasureFor(g, font)) : null;
+            wrapped = TranslateLayout.WrapAtFont(block.Translation, baseWidth, fontPx, box.Height, MeasureFor(g, font), scrollWidths);
         }
 
         var cover = RectangleF.Intersect(RectangleF.Inflate(box, TranslateLayout.CoverInflate, TranslateLayout.CoverInflate), imageBounds);
@@ -549,7 +1259,8 @@ internal sealed class TranslateOverlayForm : Form
         {
             var fontPx = TranslateLayout.OverlayFontPx(pt, _dpiY);
             var measure = MeasureFor(g, FontFor(block.Bold, fontPx));
-            return TranslateLayout.WrapAtFont(block.Translation, box.Width, fontPx, box.Height, measure).Overflows;
+            var widths = IconAvoidingWidths(box, box.Width, fontPx, measure);
+            return TranslateLayout.WrapAtFont(block.Translation, box.Width, fontPx, box.Height, measure, widths).Overflows;
         });
     }
 
@@ -562,22 +1273,23 @@ internal sealed class TranslateOverlayForm : Form
         bool bold,
         float fontPx,
         Color background,
-        Graphics g)
+        Graphics g,
+        Func<int, float>? widthForLines = null)
     {
         var measure = MeasureFor(g, FontFor(bold, fontPx));
         var box = rect;
-        var wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure);
+        var wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure, widthForLines);
         if (box.Height < wrapped.LineHeight)
         {
             box = TranslateLayout.GrowToMinHeight(box, wrapped.LineHeight, imageBounds);
-            wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure);
+            wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure, widthForLines);
         }
 
         if (wrapped.Overflows
             && TryWidenToFitAtFont(index, box, blocks, imageBounds, text, fontPx, background, measure) is RectangleF widened)
         {
             box = widened;
-            wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure);
+            wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure, widthForLines);
         }
 
         return (box, wrapped);
@@ -843,112 +1555,27 @@ internal sealed class TranslateOverlayForm : Form
         return font;
     }
 
-    private void DrawPills(Graphics g)
-    {
-        LayoutPills(g);
-        DrawPill(g, _hintPill, _hintPillText, _hintPillError);
-        if (_copyAllVisible)
-        {
-            DrawPill(g, _copyAllRect, CopyAllText, error: false);
-        }
-    }
-
-    private void LayoutPills(Graphics g)
-    {
-        var hint = _toast ?? (ClientSize.Width >= NarrowWidth ? HintText : HintTextShort);
-        var hintSize = MeasurePill(g, hint);
-        var hintWidth = hintSize.Width + PillPadX * 2;
-        var hintHeight = hintSize.Height + PillPadY * 2;
-        var hintX = Math.Max(8, (ClientSize.Width - hintWidth) / 2);
-        _hintPillText = hint;
-        _hintPillError = _toastError && _toast is not null;
-
-        var allSize = MeasurePill(g, CopyAllText);
-        var allWidth = allSize.Width + PillPadX * 2;
-        var allHeight = allSize.Height + PillPadY * 2;
-        var allX = Math.Max(8, ClientSize.Width - allWidth - PillPadX);
-        _copyAllVisible = ClientSize.Width >= NarrowWidth && allX >= hintX + hintWidth + PillPadX;
-
-        var hintTop = new Rectangle(hintX, PillTop, hintWidth, hintHeight);
-        var hintBottom = new Rectangle(hintX, Math.Max(PillTop, ClientSize.Height - hintHeight - PillTop), hintWidth, hintHeight);
-        var allTop = new Rectangle(allX, PillTop, allWidth, allHeight);
-        var allBottom = new Rectangle(allX, Math.Max(PillTop, ClientSize.Height - allHeight - PillTop), allWidth, allHeight);
-        var topOverlap = OverlapArea(hintTop) + (_copyAllVisible ? OverlapArea(allTop) : 0);
-        var bottomOverlap = OverlapArea(hintBottom) + (_copyAllVisible ? OverlapArea(allBottom) : 0);
-        // 单块铺满选区时上、下重叠面积打平：提示落底，别压住从左上角开始的第一行译文。
-        if (bottomOverlap <= topOverlap)
-        {
-            _hintPill = hintBottom;
-            _copyAllRect = allBottom;
-        }
-        else
-        {
-            _hintPill = hintTop;
-            _copyAllRect = allTop;
-        }
-    }
-
-    private double OverlapArea(Rectangle pill)
-    {
-        var area = 0.0;
-        var rect = new RectangleF(pill.X, pill.Y, pill.Width, pill.Height);
-        foreach (var block in _drawn)
-        {
-            var overlap = RectangleF.Intersect(rect, block.Box);
-            if (overlap.Width > 0 && overlap.Height > 0)
-            {
-                area += overlap.Width * overlap.Height;
-            }
-        }
-
-        return area;
-    }
-
     private Size MeasurePill(Graphics g, string text)
     {
         var measured = g.MeasureString(text, _pillFont, new PointF(0, 0), Typographic);
         return new Size((int)MathF.Ceiling(measured.Width), (int)MathF.Ceiling(_pillFont.GetHeight(g)));
     }
 
-    private void DrawPill(Graphics g, Rectangle pill, string text, bool error)
-    {
-        var smoothing = g.SmoothingMode;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var shadowPath = RoundedRect(new Rectangle(pill.X, pill.Y + 2, pill.Width, pill.Height), 8))
-        using (var shadow = new SolidBrush(PillShadow))
-        {
-            g.FillPath(shadow, shadowPath);
-        }
-
-        using (var path = RoundedRect(pill, 8))
-        {
-            using (var background = new SolidBrush(error ? ErrorPillFill : PillFill))
-            {
-                g.FillPath(background, path);
-            }
-
-            using (var border = new Pen(error ? ErrorPillBorder : PillBorder, 1f))
-            {
-                g.DrawPath(border, path);
-            }
-        }
-
-        g.SmoothingMode = smoothing;
-        using var ink = new SolidBrush(error ? TranslateUi.ErrorColor : TranslateUi.InkColor);
-        var textTop = pill.Y + (pill.Height - _pillFont.GetHeight(g)) / 2f;
-        g.DrawString(text, _pillFont, ink, pill.X + PillPadX, textTop, Typographic);
-    }
-
     private void CopyBlock(TranslateBlock block)
     {
+        if (string.IsNullOrEmpty(block.Translation))
+        {
+            return;
+        }
+
         try
         {
             Clipboard.SetText(block.Translation);
-            ShowToast("已复制：" + TranslateLog.Clip(block.Translation, 24), error: false);
+            FlashCopyDone();
         }
         catch (ExternalException)
         {
-            ShowToast("复制失败：剪贴板被别的程序占用了", error: true);
+            ShowCopyError();
         }
     }
 
@@ -963,20 +1590,31 @@ internal sealed class TranslateOverlayForm : Form
         try
         {
             Clipboard.SetText(all);
-            ShowToast("已复制全部译文", error: false);
+            FlashCopyDone();
         }
         catch (ExternalException)
         {
-            ShowToast("复制失败：剪贴板被别的程序占用了", error: true);
+            ShowCopyError();
         }
     }
 
-    private void ShowToast(string text, bool error)
+    private void FlashCopyDone()
     {
-        _toast = text;
-        _toastError = error;
-        _toastTimer.Stop();
-        _toastTimer.Start();
+        _copyError = null;
+        _copyDone = true;
+        _feedbackTimer.Stop();
+        _feedbackTimer.Interval = CopyDoneMs;
+        _feedbackTimer.Start();
+        Invalidate();
+    }
+
+    private void ShowCopyError()
+    {
+        _copyDone = false;
+        _copyError = "复制失败：剪贴板被别的程序占用了";
+        _feedbackTimer.Stop();
+        _feedbackTimer.Interval = ToastMs;
+        _feedbackTimer.Start();
         Invalidate();
     }
 
@@ -990,10 +1628,20 @@ internal sealed class TranslateOverlayForm : Form
         return format;
     }
 
-    private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
+    private static GraphicsPath RoundedRect(Rectangle bounds, int radius) =>
+        RoundedRect(new RectangleF(bounds.X, bounds.Y, bounds.Width, bounds.Height), radius);
+
+    private static GraphicsPath RoundedRect(RectangleF bounds, float radius)
     {
-        var d = radius * 2;
+        var r = Math.Max(0f, Math.Min(radius, Math.Min(bounds.Width, bounds.Height) / 2f));
+        var d = r * 2f;
         var path = new GraphicsPath();
+        if (d <= 0.01f)
+        {
+            path.AddRectangle(bounds);
+            return path;
+        }
+
         path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
         path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
         path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);

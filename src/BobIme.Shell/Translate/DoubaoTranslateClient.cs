@@ -5,6 +5,16 @@ using System.Text;
 
 namespace BobIme.Shell.Translate;
 
+/// <summary>截图翻译等待阶段：已发出请求等响应，或已收到响应并累计了模型输出的字符数。</summary>
+internal enum TranslateWaitPhase
+{
+    None = 0,
+    WaitingResponse = 1,
+    Receiving = 2,
+}
+
+internal readonly record struct TranslateWaitProgress(TranslateWaitPhase Phase, int ReceivedChars);
+
 /// <summary>
 /// 路线一截图翻译把整张截图转成 PNG data URL 连同提示词发给模型，等整段回复收完再解析文字块（不逐行回调界面）；
 /// 翻译窗口发纯文本，把译文增量通过 <see cref="IProgress{T}"/> 报出去。
@@ -20,13 +30,15 @@ internal static class DoubaoTranslateClient
 
     /// <summary>
     /// 路线一截图翻译：整张截图一次请求，返回模型给出的文字块（可能为空表，由调用方决定怎么提示）。
-    /// 回复仍按 SSE 流式收完（复用 <see cref="StreamAsync"/> 的吞吐与使用量统计），但不向外回调半截结果。
+    /// 回复仍按 SSE 流式收完（复用 <see cref="StreamAsync"/> 的吞吐与使用量统计），但不向外回调半截结果；
+    /// 等待阶段经 <paramref name="progress"/> 汇报（先「等响应」，收到正文后按累计字符数报「接收中」），界面自己决定哪些值得显示。
     /// </summary>
     public static async Task<IReadOnlyList<TranslateBlock>> TranslateScreenshotAsync(
         Bitmap crop,
         string target,
         string apiKey,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<TranslateWaitProgress>? progress = null)
     {
         const string scene = "截图翻译";
         var prompt = TranslateProtocol.BuildScreenshotPrompt(target);
@@ -34,7 +46,20 @@ internal static class DoubaoTranslateClient
         var dataUrl = "data:image/png;base64," + Convert.ToBase64String(png);
         var body = TranslateProtocol.BuildVisionRequestJson(prompt, dataUrl);
 
-        var (reply, elapsed, firstDeltaMs) = await StreamAsync(scene, body, apiKey, onDelta: null, ct).ConfigureAwait(false);
+        progress?.Invoke(new TranslateWaitProgress(TranslateWaitPhase.WaitingResponse, 0));
+        var received = 0;
+        Action<string>? onDelta = null;
+        if (progress is not null)
+        {
+            var report = progress;
+            onDelta = delta =>
+            {
+                received += delta.Length;
+                report(new TranslateWaitProgress(TranslateWaitPhase.Receiving, received));
+            };
+        }
+
+        var (reply, elapsed, firstDeltaMs) = await StreamAsync(scene, body, apiKey, onDelta, ct).ConfigureAwait(false);
 
         IReadOnlyList<TranslateBlock> blocks;
         try
