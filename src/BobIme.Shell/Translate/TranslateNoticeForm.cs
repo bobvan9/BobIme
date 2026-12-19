@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
 
 namespace BobIme.Shell.Translate;
 
@@ -10,17 +11,20 @@ internal sealed class TranslateNoticeForm : Form
 {
     private readonly Rectangle? _anchor;
     private readonly Font _font;
+    private readonly bool _error;
 
     public TranslateNoticeForm(string text, bool error, Rectangle? anchor)
     {
         _anchor = anchor;
+        _error = error;
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
         TopMost = true;
         KeyPreview = true;
-        BackColor = Color.FromArgb(0x1F, 0x1F, 0x1F);
+        DoubleBuffered = true;
+        BackColor = error ? Color.FromArgb(0xFF, 0xF4, 0xF3) : Color.White;
         Padding = new Padding(16, 10, 16, 10);
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -30,7 +34,7 @@ internal sealed class TranslateNoticeForm : Form
             Text = text,
             AutoSize = true,
             MaximumSize = new Size(460, 0),
-            ForeColor = error ? Color.FromArgb(0xFF, 0xC7, 0xBF) : Color.White,
+            ForeColor = error ? TranslateUi.ErrorColor : TranslateUi.InkColor,
             Font = _font,
             Margin = Padding.Empty,
             BackColor = Color.Transparent,
@@ -62,6 +66,19 @@ internal sealed class TranslateNoticeForm : Form
         Location = new Point(
             Math.Clamp(x, screen.Left + 8, maxX),
             Math.Clamp(y, screen.Top + 8, maxY));
+        using var rounded = RoundedRect(new Rectangle(0, 0, Width, Height), 8);
+        Region = new Region(rounded);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var border = new Pen(
+            _error ? Color.FromArgb(0x4D, 0xB4, 0x23, 0x18) : Color.FromArgb(0x26, 0x1F, 0x1F, 0x1F),
+            1f);
+        using var path = RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 8);
+        e.Graphics.DrawPath(border, path);
     }
 
     protected override void OnShown(EventArgs e)
@@ -98,5 +115,17 @@ internal sealed class TranslateNoticeForm : Form
         {
             _font.Dispose();
         }
+    }
+
+    private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
+    {
+        var d = radius * 2;
+        var path = new GraphicsPath();
+        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 }

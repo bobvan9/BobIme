@@ -4,20 +4,16 @@ namespace BobIme.Shell.Translate;
 
 /// <summary>
 /// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、字号估算、背景取色、
-/// 缩字换行（FitText/WrapLines）、点击命中哪一块。文字绘制、颜色选择这些留在 <c>TranslateOverlayForm</c> 里做。
+/// 按起始字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）、点击命中哪一块。
+/// 文字绘制、颜色选择、滚动条这些留在 <c>TranslateOverlayForm</c> 里做。
 /// </summary>
 public static class TranslateLayout
 {
     /// <summary>估算字号小于这个像素数的块认为太小、不值得盖译文，保持原样。</summary>
     public const float MinCoverFontPx = 10f;
 
-    /// <summary>缩字的下限：再小就不缩了（宁可溢一点或截断），小于它的块视为放不下。</summary>
-    public const float MinFitFontPx = 6.5f;
-
-    /// <summary>单行文字块至少允许折成两行；整段合并的块按框高另算，最多 MaxLinesCap 行。</summary>
-    public const int MaxLines = 2;
-
-    public const int MaxLinesCap = 8;
+    /// <summary>字号估算的下限：小于它的归一字号/像素值按最小可读字号 6.5px 算。</summary>
+    public const float MinFontPx = 6.5f;
 
     /// <summary>盖住原文时框向外多盖一点，吃掉模型框偏紧和抗锯齿边缘（实测 1px 会漏出词尾的字）。</summary>
     public const float CoverInflate = 2f;
@@ -28,9 +24,9 @@ public static class TranslateLayout
 
     /// <summary>
     /// 起始字号（像素）。模型报的 font_size_px 实测是 0–1000 归一化高度（乘图高除 1000 才是像素）；
-    /// 但有的模型或旧数据可能直接报像素。规则：归一到像素后 ≥ MinFitFontPx 就按归一化值用；
-    /// 否则如果它有 [MinFitFontPx, 框高] 之间，就当像素用；都不是就给个最小可读字号（不超过框高）。
-    /// 最终不超过框高（字号不会比框还高）。FontSizePx ≤ 0 时退化为框高。
+    /// 但有的模型或旧数据可能直接报像素。规则：归一到像素后 ≥ MinFontPx 就按归一化值用；
+    /// 否则如果它在 [MinFontPx, 框高] 之间，就当像素用；都不是就给个最小可读字号（不超过框高）。
+    /// 最终不超过框高（字号不会比框还高）。FontSizePx ≤ 0 时退化为框高。结果层不再缩字，放不下靠滚动条。
     /// </summary>
     public static float StartFontPx(TranslateBlock block, Size image)
     {
@@ -41,17 +37,17 @@ public static class TranslateLayout
         }
 
         var fromNorm = block.FontSizePx * image.Height / 1000f;
-        if (fromNorm >= MinFitFontPx)
+        if (fromNorm >= MinFontPx)
         {
             return Math.Min(fromNorm, height);
         }
 
-        if (block.FontSizePx >= MinFitFontPx && block.FontSizePx <= height)
+        if (block.FontSizePx >= MinFontPx && block.FontSizePx <= height)
         {
             return block.FontSizePx;
         }
 
-        return Math.Min(height, Math.Max(MinFitFontPx, fromNorm));
+        return Math.Min(height, Math.Max(MinFontPx, fromNorm));
     }
 
     /// <summary>这块要不要画译文：不是无改动、像素框宽高都 ≥ 4、估算字号 ≥ MinCoverFontPx。</summary>
@@ -184,24 +180,10 @@ public static class TranslateLayout
         return builder.ToString();
     }
 
-    /// <summary>各通道取中位数（偶数个取中间两个平均）。空表返回白色。</summary>
-    public static Color MedianColor(IReadOnlyList<Color> colors)
-    {
-        if (colors.Count == 0)
-        {
-            return Color.White;
-        }
-
-        return Color.FromArgb(
-            255,
-            ChannelMedian(colors, c => c.R),
-            ChannelMedian(colors, c => c.G),
-            ChannelMedian(colors, c => c.B));
-    }
-
     /// <summary>
-    /// 采样背景色：取框内像素的每通道中位数。文字笔画只占框内少部分，背景是多数。
-    /// 不取框外一圈：模型的框常常贴得很紧，甚至压到上一行文字或相邻的深色分隔条上，框外反而更容易采错。
+    /// 采样背景色：取框内出现最多的颜色（先按每通道高 5 位分桶找主桶，再在主桶里取精确众数）。
+    /// 不用每通道中位数：清晰字体（尤其 ClearType 彩边）贴着字形的像素会把三通道中位数分别拉偏，
+    /// 纯白底上盖出一块淡粉/淡绿的补丁。不取框外一圈：模型框常贴得很紧，甚至压到上一行文字或分隔条。
     /// 框和图片没有交集时返回 null（调用方再退到模型报的 bg_color）。
     /// </summary>
     public static Color? SampleBackground(Bitmap bitmap, Rectangle box)
@@ -212,17 +194,62 @@ public static class TranslateLayout
             return null;
         }
 
-        var samples = new List<Color>(inner.Width * inner.Height);
+        const int shift = 3;
+        const int levels = 1 << (8 - shift);
+        var mask = (1 << shift) - 1;
+        var bins = new int[levels * levels * levels];
         for (var y = inner.Top; y < inner.Bottom; y++)
         {
             for (var x = inner.Left; x < inner.Right; x++)
             {
-                samples.Add(bitmap.GetPixel(x, y));
+                var color = bitmap.GetPixel(x, y);
+                bins[BinIndex(color, shift, levels)]++;
             }
         }
 
-        return MedianColor(samples);
+        var bestBin = 0;
+        for (var i = 1; i < bins.Length; i++)
+        {
+            if (bins[i] > bins[bestBin])
+            {
+                bestBin = i;
+            }
+        }
+
+        var exact = new int[1 << (3 * shift)];
+        for (var y = inner.Top; y < inner.Bottom; y++)
+        {
+            for (var x = inner.Left; x < inner.Right; x++)
+            {
+                var color = bitmap.GetPixel(x, y);
+                if (BinIndex(color, shift, levels) == bestBin)
+                {
+                    exact[((color.R & mask) << (2 * shift)) | ((color.G & mask) << shift) | (color.B & mask)]++;
+                }
+            }
+        }
+
+        var bestExact = 0;
+        for (var i = 1; i < exact.Length; i++)
+        {
+            if (exact[i] > exact[bestExact])
+            {
+                bestExact = i;
+            }
+        }
+
+        var rHigh = bestBin / (levels * levels);
+        var gHigh = (bestBin / levels) % levels;
+        var bHigh = bestBin % levels;
+        return Color.FromArgb(
+            255,
+            (rHigh << shift) | ((bestExact >> (2 * shift)) & mask),
+            (gHigh << shift) | ((bestExact >> shift) & mask),
+            (bHigh << shift) | (bestExact & mask));
     }
+
+    private static int BinIndex(Color color, int shift, int levels) =>
+        ((color.R >> shift) * levels + (color.G >> shift)) * levels + (color.B >> shift);
 
     /// <summary>
     /// 按相对亮度选黑或白：比较两者与背景的对比度，哪个高选哪个（分界约 L=0.179）。
@@ -242,39 +269,53 @@ public static class TranslateLayout
         return 0.2126 * Linear(color.R) + 0.7152 * Linear(color.G) + 0.0722 * Linear(color.B);
     }
 
-    public sealed record TextFit(float FontPx, IReadOnlyList<string> Lines, bool Fits);
+    public sealed record WrappedText(IReadOnlyList<string> Lines, float LineHeight, float ContentHeight, bool Overflows);
 
     /// <summary>
-    /// 在框内给译文找最大的字号（最多 maxLines 行）：startPx 放不下就二分缩小到 [minPx, startPx] 里最大的能放下的字号；
-    /// 连 minPx 都放不下则返回 Fits=false（行按 minPx 折好，调用方照画、靠 clip 裁掉溢出）。
-    /// measure 返回 (宽, 单行高)；"放得下" = 折行数 ≤ maxLines 且 行高 × 行数 ≤ 框高（+0.5 容差）。
+    /// 按给定字号折行（不缩字）：返回行表、单行高、总高，以及总高是否超过框高（+0.5 容差）。超了就由结果层加滚动条。
     /// </summary>
-    public static TextFit FitText(string text, SizeF boxSize, float startPx, Func<string, float, SizeF> measure, int maxLines = MaxLines, float minPx = MinFitFontPx)
+    public static WrappedText WrapAtFont(string text, float width, float fontPx, float boxHeight, Func<string, float, SizeF> measure)
     {
-        var start = Math.Max(startPx, minPx);
-        var linesAtMin = WrapLines(text, boxSize.Width, minPx, measure);
-        if (!FitsAt(linesAtMin, minPx, measure, boxSize, maxLines))
+        var lines = WrapLines(text, width, fontPx, measure);
+        var lineHeight = Math.Max(1f, measure("国Ag", fontPx).Height);
+        var contentHeight = lineHeight * lines.Count;
+        return new WrappedText(lines, lineHeight, contentHeight, contentHeight > boxHeight + 0.5f);
+    }
+
+    /// <summary>
+    /// 原框在起始字号下放不下（要滚动）时，尝试向右扩宽到 ≤ maxWidth，找一个能单屏放下、不滚动的最小宽度。
+    /// 原框已经放得下、或扩到 maxWidth 仍放不下（该滚动还得滚动）时返回 null——结果层不缩字、也不白扩。
+    /// </summary>
+    public static float? WidthToFitAtFont(
+        string text,
+        RectangleF box,
+        float maxWidth,
+        float fontPx,
+        Func<string, float, SizeF> measure)
+    {
+        if (maxWidth <= box.Width + 0.5f)
         {
-            return new TextFit(minPx, TrimLines(linesAtMin, maxLines), false);
+            return null;
         }
 
-        var linesAtStart = WrapLines(text, boxSize.Width, start, measure);
-        if (FitsAt(linesAtStart, start, measure, boxSize, maxLines))
+        if (!WrapAtFont(text, box.Width, fontPx, box.Height, measure).Overflows)
         {
-            return new TextFit(start, linesAtStart, true);
+            return null;
         }
 
-        var lo = minPx;
-        var hi = start;
-        List<string> best = linesAtMin;
-        for (var i = 0; i < 16 && hi - lo > 0.2f; i++)
+        if (WrapAtFont(text, maxWidth, fontPx, box.Height, measure).Overflows)
+        {
+            return null;
+        }
+
+        var lo = box.Width;
+        var hi = maxWidth;
+        for (var i = 0; i < 24 && hi - lo > 0.05f; i++)
         {
             var mid = (lo + hi) / 2f;
-            var lines = WrapLines(text, boxSize.Width, mid, measure);
-            if (FitsAt(lines, mid, measure, boxSize, maxLines))
+            if (WrapAtFont(text, mid, fontPx, box.Height, measure).Overflows)
             {
                 lo = mid;
-                best = lines;
             }
             else
             {
@@ -282,7 +323,7 @@ public static class TranslateLayout
             }
         }
 
-        return new TextFit(lo, best, true);
+        return hi;
     }
 
     /// <summary>
@@ -362,33 +403,6 @@ public static class TranslateLayout
         }
 
         return -1;
-    }
-
-    private static bool FitsAt(List<string> lines, float size, Func<string, float, SizeF> measure, SizeF boxSize, int maxLines)
-    {
-        if (lines.Count == 0 || lines.Count > maxLines)
-        {
-            return false;
-        }
-
-        var lineHeight = measure("国Ag", size).Height;
-        return lineHeight * lines.Count <= boxSize.Height + 0.5f;
-    }
-
-    private static List<string> TrimLines(List<string> lines, int maxLines) =>
-        lines.Count <= maxLines ? lines : lines.GetRange(0, maxLines);
-
-    private static int ChannelMedian(IReadOnlyList<Color> colors, Func<Color, int> channel)
-    {
-        var values = new int[colors.Count];
-        for (var i = 0; i < colors.Count; i++)
-        {
-            values[i] = channel(colors[i]);
-        }
-
-        Array.Sort(values);
-        var mid = values.Length / 2;
-        return values.Length % 2 == 1 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
     }
 
     private static List<string> Tokenize(string paragraph)

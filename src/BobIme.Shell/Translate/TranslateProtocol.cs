@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Globalization;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 
@@ -12,6 +13,9 @@ public sealed record TranslateOutcome(string Translation, string TargetLanguage)
 
 /// <summary>方舟一次的回复：正文、token 用量和结束原因（stop/length 等）。</summary>
 public sealed record ChatReply(string Content, int PromptTokens, int CompletionTokens, string FinishReason = "");
+
+/// <summary>流式回复里的一条 SSE 事件：本次新增的正文片段、累计 token 用量和结束原因。</summary>
+public sealed record StreamDelta(string Content, int PromptTokens, int CompletionTokens, string FinishReason = "");
 
 /// <summary>
 /// 路线一模型返回的一个文字块。坐标是 0–1000 归一化值（以图片左上角为原点）；
@@ -60,7 +64,7 @@ public static class TranslateErrors
         if (Contains(probe, "not granted") || Contains(probe, "not activated") || Contains(probe, "modelnotopen")
             || Contains(probe, "notfound") || Contains(probe, "does not exist") || Contains(probe, "not found"))
         {
-            return $"这个 API Key 没有开通豆包模型（{TranslateProtocol.VisionModel}）：请先在火山方舟控制台开通该模型，或换一个已开通的 Key";
+            return $"这个 API Key 没有开通豆包模型（截图 {TranslateProtocol.VisionModel}，文本 {TranslateProtocol.TextModel}）：请先在火山方舟控制台开通，或换一个已开通的 Key";
         }
 
         if (Contains(probe, "ratelimit") || Contains(probe, "rate limit") || Contains(probe, "quota") || Contains(probe, "too many requests"))
@@ -80,7 +84,7 @@ public static class TranslateErrors
     public static string DescribeHttpStatus(int statusCode) => statusCode switch
     {
         401 or 403 => "火山方舟拒绝了 API Key：Key 不对、已失效，或者这个 Key 没有开通模型权限",
-        404 => $"方舟找不到这个模型：请确认已开通 {TranslateProtocol.VisionModel}",
+        404 => $"方舟找不到这个模型：请确认已开通 {TranslateProtocol.VisionModel}（截图）和 {TranslateProtocol.TextModel}（文本）",
         429 => "豆包请求太频繁或额度用完了，请稍后再试",
         >= 500 => $"豆包服务繁忙（HTTP {statusCode}），请稍后再试",
         _ => $"豆包请求失败（HTTP {statusCode}）",
@@ -94,14 +98,15 @@ public static class TranslateErrors
 /// 路线一：截图整张发给 <c>doubao-seed-2-0-lite-260428</c>（文本 + 图片输入），提示词要求每行输出一项
 /// 「[左,上,右,下,字高] 译文」（0–1000 归一化坐标；同一段落的多行合并成一个块）。实测长 JSON 输出会结构性出错
 /// （缺括号、把原文写成键、整段作废）而且字段多、输出长、很慢；行格式单行写坏了只丢一行，速度快一倍多。
-/// 旧 JSON 格式仍留着解析兜底。翻译窗口用同一个模型做纯文本翻译（只输出译文）。
+/// 旧 JSON 格式仍留着解析兜底。翻译窗口用同系列的轻量模型 <c>doubao-seed-2-0-mini-260428</c> 做纯文本翻译（只输出译文），
+/// 实测首字 0.3–0.8 s / 整句 0.5–1.1 s，约为 lite 的一半。
 /// 两路都关掉思考模式（thinking disabled），截图那路限 max_tokens、给足超时。
 /// </summary>
 public static class TranslateProtocol
 {
     public const string AutoTarget = "auto";
     public const string VisionModel = "doubao-seed-2-0-lite-260428";
-    public const string TextModel = "doubao-seed-2-0-lite-260428";
+    public const string TextModel = "doubao-seed-2-0-mini-260428";
     public const int VisionMaxTokens = 4096;
 
     /// <summary>支持的 32 种语言，按火山引擎文档的顺序。</summary>
@@ -213,6 +218,8 @@ public static class TranslateProtocol
         {
             ["model"] = VisionModel,
             ["thinking"] = new Dictionary<string, object> { ["type"] = "disabled" },
+            ["stream"] = true,
+            ["stream_options"] = new Dictionary<string, object> { ["include_usage"] = true },
             ["max_tokens"] = VisionMaxTokens,
             ["messages"] = new object[]
             {
@@ -240,6 +247,8 @@ public static class TranslateProtocol
         {
             ["model"] = TextModel,
             ["thinking"] = new Dictionary<string, object> { ["type"] = "disabled" },
+            ["stream"] = true,
+            ["stream_options"] = new Dictionary<string, object> { ["include_usage"] = true },
             ["messages"] = new object[]
             {
                 new Dictionary<string, object> { ["role"] = "system", ["content"] = systemPrompt },
@@ -302,6 +311,76 @@ public static class TranslateProtocol
         }
     }
 
+    /// <summary>
+    /// 解析一条流式 SSE 事件的 JSON：错误对象折成 <see cref="TranslateException"/>，成功取 choices[0].delta.content
+    /// （非流式的 message.content 也认）、usage 和 finish_reason；只带 usage 或角色、没有正文的事件返回空 Content。
+    /// </summary>
+    public static StreamDelta ParseStreamDelta(string json)
+    {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            throw new TranslateException("", "豆包翻译返回了看不懂的响应");
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                throw new TranslateException("", "豆包翻译返回了看不懂的响应");
+            }
+
+            if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+            {
+                var code = Str(error, "code");
+                var message = Str(error, "message");
+                throw new TranslateException(code, TranslateErrors.Describe(code, message));
+            }
+
+            if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
+            {
+                throw new TranslateException("", "豆包翻译返回了看不懂的响应");
+            }
+
+            var content = "";
+            var finishReason = "";
+            if (choices.GetArrayLength() > 0)
+            {
+                var choice = choices[0];
+                if (choice.ValueKind != JsonValueKind.Object)
+                {
+                    throw new TranslateException("", "豆包翻译返回了看不懂的响应");
+                }
+
+                if (choice.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object)
+                {
+                    content = Str(delta, "content");
+                }
+                else if (choice.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.Object)
+                {
+                    content = Str(message, "content");
+                }
+
+                finishReason = Str(choice, "finish_reason");
+            }
+
+            var promptTokens = 0;
+            var completionTokens = 0;
+            if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            {
+                promptTokens = Int(usage, "prompt_tokens");
+                completionTokens = Int(usage, "completion_tokens");
+            }
+
+            return new StreamDelta(content, promptTokens, completionTokens, finishReason);
+        }
+    }
+
     /// <summary>翻译窗口的回复正文：去空白，空的就是空结果。</summary>
     public static string ParseTranslation(string content)
     {
@@ -329,6 +408,45 @@ public static class TranslateProtocol
         }
 
         return ParseJsonBlocks(content);
+    }
+
+    /// <summary>
+    /// 边收到流式正文边按行解析路线一文字块：把增量正文攒起来，遇到完整换行就尝试解析该行，
+    /// 只返回这次新解析出来的块；不完整的半行留在缓冲里等下一个增量。空行、坏行直接跳过。
+    /// </summary>
+    public sealed class BlockLineStream
+    {
+        private readonly StringBuilder _pending = new();
+
+        public IReadOnlyList<TranslateBlock> Push(string delta)
+        {
+            if (delta.Length == 0)
+            {
+                return Array.Empty<TranslateBlock>();
+            }
+
+            _pending.Append(delta);
+            List<TranslateBlock>? added = null;
+            while (true)
+            {
+                var buffered = _pending.ToString();
+                var newline = buffered.IndexOf('\n');
+                if (newline < 0)
+                {
+                    break;
+                }
+
+                var line = buffered[..newline];
+                _pending.Remove(0, newline + 1);
+                if (TryParseBlockLine(line, out var block))
+                {
+                    added ??= new List<TranslateBlock>();
+                    added.Add(block);
+                }
+            }
+
+            return (IReadOnlyList<TranslateBlock>?)added ?? Array.Empty<TranslateBlock>();
+        }
     }
 
     private static List<TranslateBlock> ParseBlockLines(string content)

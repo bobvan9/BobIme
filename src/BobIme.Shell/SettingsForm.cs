@@ -372,7 +372,7 @@ internal sealed class SettingsForm : Form
         AddRow("API Key", _translateApiKey);
         AddRow("", Note(
             "翻译由豆包（火山引擎）方舟多模态大模型在云端完成：截图翻译会把框选的截图整张发给豆包视觉大模型换回译文，翻译窗口会把要翻译的文字发给豆包。"
-            + $"API Key 由每个人用自己的火山引擎（火山方舟）账号申请（需开通 {TranslateProtocol.VisionModel} 模型），只保存在本机 {TranslateCredential.FilePath}，不写进配置、不随导出配置带走。"));
+            + $"API Key 由每个人用自己的火山引擎（火山方舟）账号申请（需开通 {TranslateProtocol.VisionModel} 和 {TranslateProtocol.TextModel} 模型），只保存在本机 {TranslateCredential.FilePath}，不写进配置、不随导出配置带走。"));
         Flush();
 
         // 说明和关于不再是独立窗口，收进设置最后两页：只读富文本铺满整页，不进 _pageGrids，窗口大小仍由前六页定。

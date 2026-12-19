@@ -5,8 +5,8 @@ namespace BobIme.Shell.Translate;
 
 /// <summary>
 /// 路线一的结果层：把框选的截图原样铺在框选区域上，每个文字块先用采样到的背景色盖掉原文、再按估算字号画译文；
-/// 点某块文字复制它的译文，Ctrl+C 或右上角「复制全部」复制全部译文，Esc、右键关闭。
-/// 自己拿焦点（为了接 Esc / Ctrl+C），挂到钩子的临时放行名单上，不因失去焦点而关闭。
+/// 点某块文字复制它的译文，Ctrl+C 或右上角「复制全部」复制全部译文，Esc、右键或点击覆盖层外任何地方关闭。
+/// 自己拿焦点（为了接 Esc / Ctrl+C），挂到钩子的临时放行名单上。
 /// 传进来的框选位图归它所有，关掉时释放。
 /// </summary>
 internal sealed class TranslateOverlayForm : Form
@@ -20,14 +20,25 @@ internal sealed class TranslateOverlayForm : Form
     private const int PillTop = 10;
     private const int NarrowWidth = 560;
     private const int MinColorDelta = 90;
+    private const int BackgroundTolerance = 40;
+    private const int MaxBackgroundGapPx = 8;
+    private const float ScrollbarWidth = 5f;
+    private const float ScrollbarInset = 2f;
+    private const float ScrollbarGap = 2f;
+    private const float MinThumbHeight = 16f;
+    private const float ScrollbarReserve = ScrollbarWidth + ScrollbarInset * 2f + ScrollbarGap;
 
-    private static readonly Color PillColor = Color.FromArgb(0xE8, 0x1F, 0x1F, 0x1F);
-    private static readonly Color ToastErrorColor = Color.FromArgb(0xFF, 0xC7, 0xBF);
+    private static readonly Color PillFill = Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF);
+    private static readonly Color PillBorder = Color.FromArgb(0x26, 0x1F, 0x1F, 0x1F);
+    private static readonly Color PillShadow = Color.FromArgb(0x1A, 0x00, 0x00, 0x00);
+    private static readonly Color ErrorPillFill = Color.FromArgb(0xF8, 0xFF, 0xF1, 0xF0);
+    private static readonly Color ErrorPillBorder = Color.FromArgb(0x4D, 0xB4, 0x23, 0x18);
     private static readonly StringFormat Typographic = CreateTypographic();
 
     private readonly Bitmap _crop;
     private readonly List<TranslateBlock> _drawable;
     private readonly List<DrawnBlock> _drawn = new();
+    private readonly Dictionary<TranslateBlock, float> _scrollOffsets = new();
     private readonly Dictionary<(int HalfPx, bool Bold), Font> _fonts = new();
     private readonly Font _pillFont = TranslateUi.BodyFont();
     private readonly System.Windows.Forms.Timer _toastTimer = new() { Interval = ToastMs };
@@ -38,18 +49,58 @@ internal sealed class TranslateOverlayForm : Form
     private bool _hintPillError;
     private Rectangle _copyAllRect;
     private bool _copyAllVisible;
+    private bool _activated;
+    private DrawnBlock? _dragBlock;
+    private float _dragGrab;
 
-    private sealed record DrawnBlock(
-        TranslateBlock Block,
-        RectangleF Cover,
-        RectangleF Box,
-        Color Background,
-        Color Foreground,
-        Font Font,
-        IReadOnlyList<string> Lines,
-        float LineHeight,
-        float TextLeft,
-        float TextTop);
+    private sealed class DrawnBlock
+    {
+        public DrawnBlock(
+            TranslateBlock block,
+            RectangleF cover,
+            RectangleF box,
+            Color background,
+            Color foreground,
+            Font font,
+            IReadOnlyList<string> lines,
+            float lineHeight,
+            float textLeft,
+            float textTop,
+            float contentHeight,
+            bool scrollable)
+        {
+            Block = block;
+            Cover = cover;
+            Box = box;
+            Background = background;
+            Foreground = foreground;
+            Font = font;
+            Lines = lines;
+            LineHeight = lineHeight;
+            TextLeft = textLeft;
+            TextTop = textTop;
+            ContentHeight = contentHeight;
+            Scrollable = scrollable;
+        }
+
+        public TranslateBlock Block { get; }
+        public RectangleF Cover { get; }
+        public RectangleF Box { get; }
+        public Color Background { get; }
+        public Color Foreground { get; }
+        public Font Font { get; }
+        public IReadOnlyList<string> Lines { get; }
+        public float LineHeight { get; }
+        public float TextLeft { get; }
+        public float TextTop { get; }
+        public float ContentHeight { get; }
+        public bool Scrollable { get; }
+        public float ScrollOffset { get; set; }
+        public RectangleF ScrollTrack { get; set; }
+        public RectangleF ScrollThumb { get; set; }
+        public float MaxScroll => Math.Max(0f, ContentHeight - Box.Height);
+        public float TextStartY => Scrollable ? Box.Top - ScrollOffset : TextTop;
+    }
 
     public TranslateOverlayForm(Bitmap crop, Rectangle screenBounds, IReadOnlyList<TranslateBlock> drawableBlocks)
     {
@@ -81,6 +132,39 @@ internal sealed class TranslateOverlayForm : Form
         WindowFocus.Force(this);
     }
 
+    protected override void OnActivated(EventArgs e)
+    {
+        _activated = true;
+        base.OnActivated(e);
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        if (_activated && !IsDisposed)
+        {
+            Close();
+        }
+    }
+
+    /// <summary>流式翻译中途更新文字块：重新排版并重绘，原来的块被新块表替换（已滚动的块保留滚动位置）。</summary>
+    public void UpdateDrawable(IReadOnlyList<TranslateBlock> drawableBlocks)
+    {
+        foreach (var drawn in _drawn)
+        {
+            if (drawn.Scrollable)
+            {
+                _scrollOffsets[drawn.Block] = drawn.ScrollOffset;
+            }
+        }
+
+        _drawable.Clear();
+        _drawable.AddRange(drawableBlocks);
+        _drawn.Clear();
+        PrepareLayout();
+        Invalidate();
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
@@ -97,7 +181,7 @@ internal sealed class TranslateOverlayForm : Form
             g.SetClip(block.Box, CombineMode.Intersect);
             using (var ink = new SolidBrush(block.Foreground))
             {
-                var y = block.TextTop;
+                var y = block.TextStartY;
                 foreach (var line in block.Lines)
                 {
                     g.DrawString(line, block.Font, ink, block.TextLeft, y, Typographic);
@@ -106,6 +190,10 @@ internal sealed class TranslateOverlayForm : Form
             }
 
             g.Restore(state);
+            if (block.Scrollable)
+            {
+                DrawScrollbar(g, block);
+            }
         }
 
         DrawPills(g);
@@ -131,23 +219,67 @@ internal sealed class TranslateOverlayForm : Form
             return;
         }
 
-        var index = TranslateLayout.BlockAt(_drawable, _crop.Size, e.Location);
-        if (index >= 0)
+        if (TryBeginScrollbarDrag(e.Location))
         {
-            CopyBlock(_drawable[index]);
+            return;
+        }
+
+        if (HitBlock(e.Location) is { } hit)
+        {
+            CopyBlock(hit.Block);
         }
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (_dragBlock is not null)
+        {
+            MoveThumbTo(_dragBlock, e.Y - _dragGrab);
+            return;
+        }
+
         var over = (_copyAllVisible && _copyAllRect.Contains(e.Location))
-            || TranslateLayout.BlockAt(_drawable, _crop.Size, e.Location) >= 0;
+            || HitBlock(e.Location) is not null;
         var wanted = over ? Cursors.Hand : Cursors.Default;
         if (Cursor != wanted)
         {
             Cursor = wanted;
         }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left && _dragBlock is not null)
+        {
+            _dragBlock = null;
+            Capture = false;
+        }
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture)
+        {
+            _dragBlock = null;
+        }
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        var block = ScrollBlockAt(e.Location);
+        if (block is null)
+        {
+            return;
+        }
+
+        var lines = SystemInformation.MouseWheelScrollLines;
+        var step = lines > 0 ? lines * block.LineHeight : block.Box.Height;
+        var notches = e.Delta / 120f;
+        SetScrollOffset(block, block.ScrollOffset - notches * step);
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -192,35 +324,276 @@ internal sealed class TranslateOverlayForm : Form
     {
         using var g = Graphics.FromImage(_crop);
         var imageBounds = new RectangleF(0, 0, _crop.Width, _crop.Height);
+        var blocks = new List<(TranslateBlock Block, RectangleF Rect)>(_drawable.Count);
         foreach (var block in _drawable)
         {
-            var rect = block.ToPixelRect(_crop.Size);
-            var box = RectangleF.Intersect(rect, imageBounds);
-            if (box.Width < 2f || box.Height < 2f)
+            blocks.Add((block, RectangleF.Intersect(block.ToPixelRect(_crop.Size), imageBounds)));
+        }
+
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            var (block, rect) = blocks[i];
+            if (rect.Width < 2f || rect.Height < 2f)
             {
                 continue;
             }
 
-            var cover = RectangleF.Intersect(RectangleF.Inflate(rect, TranslateLayout.CoverInflate, TranslateLayout.CoverInflate), imageBounds);
             var background = TranslateLayout.SampleBackground(_crop, Rectangle.Round(rect)) ?? block.BackgroundColor ?? Color.White;
             var foreground = block.TextColor is Color guessed && ColorDelta(guessed, background) >= MinColorDelta
                 ? guessed
                 : TranslateLayout.ContrastColor(background);
             var bold = block.Bold;
             var start = TranslateLayout.StartFontPx(block, _crop.Size);
-            var lineHeightAtStart = Math.Max(1f, MeasureLine(g, "国Ag", start, bold).Height);
-            var maxLines = Math.Clamp((int)MathF.Round(box.Height / lineHeightAtStart), TranslateLayout.MaxLines, TranslateLayout.MaxLinesCap);
-            var fit = TranslateLayout.FitText(
-                block.Translation,
-                new SizeF(box.Width, box.Height),
-                start,
-                (text, px) => MeasureLine(g, text, px, bold),
-                maxLines);
-            var font = FontFor(fit.FontPx, bold);
-            var lineHeight = font.GetHeight(g);
-            var textTop = box.Top + Math.Max(0f, (box.Height - lineHeight * fit.Lines.Count) / 2f);
-            _drawn.Add(new DrawnBlock(block, cover, box, background, foreground, font, fit.Lines, lineHeight, box.Left, textTop));
+            var measure = MeasureFor(g, bold);
+            var wrapped = TranslateLayout.WrapAtFont(block.Translation, rect.Width, start, rect.Height, measure);
+            var box = rect;
+            if (wrapped.Overflows
+                && TryWidenToFitAtFont(i, rect, blocks, imageBounds, block.Translation, start, background, measure) is RectangleF widened)
+            {
+                box = widened;
+                wrapped = TranslateLayout.WrapAtFont(block.Translation, box.Width, start, box.Height, measure);
+            }
+
+            var scrollable = wrapped.Overflows && wrapped.Lines.Count > 1;
+            if (scrollable)
+            {
+                wrapped = TranslateLayout.WrapAtFont(block.Translation, Math.Max(1f, box.Width - ScrollbarReserve), start, box.Height, measure);
+            }
+
+            var cover = RectangleF.Intersect(RectangleF.Inflate(box, TranslateLayout.CoverInflate, TranslateLayout.CoverInflate), imageBounds);
+            var font = FontFor(start, bold);
+            var textTop = box.Top + Math.Max(0f, (box.Height - wrapped.ContentHeight) / 2f);
+            var drawn = new DrawnBlock(
+                block, cover, box, background, foreground, font, wrapped.Lines, wrapped.LineHeight, box.Left, textTop, wrapped.ContentHeight, scrollable);
+            if (scrollable && _scrollOffsets.TryGetValue(block, out var saved))
+            {
+                drawn.ScrollOffset = Math.Clamp(saved, 0f, drawn.MaxScroll);
+            }
+
+            UpdateScrollbar(drawn);
+            _drawn.Add(drawn);
         }
+    }
+
+    private RectangleF? TryWidenToFitAtFont(
+        int index,
+        RectangleF rect,
+        List<(TranslateBlock Block, RectangleF Rect)> blocks,
+        RectangleF imageBounds,
+        string text,
+        float startPx,
+        Color background,
+        Func<string, float, SizeF> measure)
+    {
+        var maxRight = MaxRightEdge(index, rect, blocks, imageBounds);
+        var maxWidth = Math.Max(rect.Width, maxRight - rect.Left);
+        if (TranslateLayout.WidthToFitAtFont(text, rect, maxWidth, startPx, measure) is not float wantedWidth)
+        {
+            return null;
+        }
+
+        var scanStart = (int)MathF.Ceiling(rect.Right + TranslateLayout.CoverInflate);
+        var scanEnd = Math.Min(_crop.Width, (int)MathF.Ceiling(rect.Left + wantedWidth + TranslateLayout.CoverInflate));
+        var scanTop = Math.Max(0, (int)MathF.Floor(rect.Top - TranslateLayout.CoverInflate));
+        var scanBottom = Math.Min(_crop.Height, (int)MathF.Ceiling(rect.Bottom + TranslateLayout.CoverInflate));
+        var stop = FreeRightEdge(scanStart, scanEnd, scanTop, scanBottom, background);
+        var freeRight = Math.Max(rect.Right, stop - TranslateLayout.CoverInflate);
+        var freeMaxWidth = Math.Max(rect.Width, freeRight - rect.Left);
+        return TranslateLayout.WidthToFitAtFont(text, rect, freeMaxWidth, startPx, measure) is float fitWidth
+            ? new RectangleF(rect.X, rect.Y, fitWidth, rect.Height)
+            : null;
+    }
+
+    private static void UpdateScrollbar(DrawnBlock block)
+    {
+        if (!block.Scrollable)
+        {
+            block.ScrollTrack = RectangleF.Empty;
+            block.ScrollThumb = RectangleF.Empty;
+            return;
+        }
+
+        var track = new RectangleF(
+            block.Box.Right - ScrollbarInset - ScrollbarWidth,
+            block.Box.Top + ScrollbarInset,
+            ScrollbarWidth,
+            Math.Max(1f, block.Box.Height - ScrollbarInset * 2f));
+        var thumbHeight = Math.Min(track.Height, Math.Max(MinThumbHeight, track.Height * block.Box.Height / block.ContentHeight));
+        var travel = Math.Max(0f, track.Height - thumbHeight);
+        var ratio = block.MaxScroll > 0.01f ? block.ScrollOffset / block.MaxScroll : 0f;
+        block.ScrollTrack = track;
+        block.ScrollThumb = new RectangleF(track.X, track.Top + travel * Math.Clamp(ratio, 0f, 1f), track.Width, thumbHeight);
+    }
+
+    private static void DrawScrollbar(Graphics g, DrawnBlock block)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var trackPath = RoundedBar(block.ScrollTrack))
+        using (var trackBrush = new SolidBrush(Color.FromArgb(28, block.Foreground)))
+        {
+            g.FillPath(trackBrush, trackPath);
+        }
+
+        using (var thumbPath = RoundedBar(block.ScrollThumb))
+        using (var thumbBrush = new SolidBrush(Color.FromArgb(150, block.Foreground)))
+        {
+            g.FillPath(thumbBrush, thumbPath);
+        }
+
+        g.SmoothingMode = smoothing;
+    }
+
+    private DrawnBlock? ScrollBlockAt(Point point)
+    {
+        for (var i = _drawn.Count - 1; i >= 0; i--)
+        {
+            var block = _drawn[i];
+            if (!block.Box.Contains(point.X, point.Y))
+            {
+                continue;
+            }
+
+            return block.Scrollable ? block : null;
+        }
+
+        return null;
+    }
+
+    private bool TryBeginScrollbarDrag(Point point)
+    {
+        for (var i = _drawn.Count - 1; i >= 0; i--)
+        {
+            var block = _drawn[i];
+            if (!block.Box.Contains(point.X, point.Y))
+            {
+                continue;
+            }
+
+            if (!block.Scrollable || !RectangleF.Inflate(block.ScrollTrack, 3f, 0f).Contains(point.X, point.Y))
+            {
+                return false;
+            }
+
+            if (block.ScrollThumb.Contains(point.X, point.Y))
+            {
+                _dragGrab = point.Y - block.ScrollThumb.Y;
+            }
+            else
+            {
+                _dragGrab = block.ScrollThumb.Height / 2f;
+                MoveThumbTo(block, point.Y - _dragGrab);
+            }
+
+            _dragBlock = block;
+            Capture = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    private void MoveThumbTo(DrawnBlock block, float thumbTop)
+    {
+        var travel = block.ScrollTrack.Height - block.ScrollThumb.Height;
+        if (travel <= 0.01f)
+        {
+            return;
+        }
+
+        var clamped = Math.Clamp(thumbTop, block.ScrollTrack.Top, block.ScrollTrack.Bottom - block.ScrollThumb.Height);
+        var offset = (clamped - block.ScrollTrack.Top) / travel * block.MaxScroll;
+        SetScrollOffset(block, offset);
+    }
+
+    private void SetScrollOffset(DrawnBlock block, float offset)
+    {
+        var clamped = Math.Clamp(offset, 0f, block.MaxScroll);
+        if (Math.Abs(clamped - block.ScrollOffset) < 0.01f)
+        {
+            return;
+        }
+
+        block.ScrollOffset = clamped;
+        UpdateScrollbar(block);
+        Invalidate();
+    }
+
+    private Func<string, float, SizeF> MeasureFor(Graphics g, bool bold) => (text, px) => MeasureLine(g, text, px, bold);
+
+    private float MaxRightEdge(int index, RectangleF rect, List<(TranslateBlock Block, RectangleF Rect)> blocks, RectangleF imageBounds)
+    {
+        var right = imageBounds.Right;
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            if (i == index)
+            {
+                continue;
+            }
+
+            var other = blocks[i].Rect;
+            if (other.Width < 2f || other.Height < 2f)
+            {
+                continue;
+            }
+
+            if (other.Top < rect.Bottom && other.Bottom > rect.Top)
+            {
+                right = Math.Min(right, other.Left - TranslateLayout.CoverInflate);
+            }
+        }
+
+        return right;
+    }
+
+    private int FreeRightEdge(int startX, int endX, int top, int bottom, Color background)
+    {
+        var gap = 0;
+        for (var x = Math.Max(0, startX); x < Math.Min(_crop.Width, endX); x++)
+        {
+            if (ColumnIsBackground(x, top, bottom, background))
+            {
+                gap = 0;
+                continue;
+            }
+
+            gap++;
+            if (gap > MaxBackgroundGapPx)
+            {
+                return x - gap + 1;
+            }
+        }
+
+        return endX;
+    }
+
+    private bool ColumnIsBackground(int x, int top, int bottom, Color background)
+    {
+        for (var y = top; y < bottom; y++)
+        {
+            var c = _crop.GetPixel(x, y);
+            if (Math.Abs(c.R - background.R) > BackgroundTolerance
+                || Math.Abs(c.G - background.G) > BackgroundTolerance
+                || Math.Abs(c.B - background.B) > BackgroundTolerance)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private DrawnBlock? HitBlock(Point point)
+    {
+        for (var i = _drawn.Count - 1; i >= 0; i--)
+        {
+            if (_drawn[i].Box.Contains(point.X, point.Y))
+            {
+                return _drawn[i];
+            }
+        }
+
+        return null;
     }
 
     private SizeF MeasureLine(Graphics g, string text, float px, bool bold)
@@ -246,10 +619,10 @@ internal sealed class TranslateOverlayForm : Form
     private void DrawPills(Graphics g)
     {
         LayoutPills(g);
-        DrawPill(g, _hintPill, _hintPillText, _hintPillError ? ToastErrorColor : Color.White);
+        DrawPill(g, _hintPill, _hintPillText, _hintPillError);
         if (_copyAllVisible)
         {
-            DrawPill(g, _copyAllRect, CopyAllText, Color.White);
+            DrawPill(g, _copyAllRect, CopyAllText, error: false);
         }
     }
 
@@ -260,30 +633,82 @@ internal sealed class TranslateOverlayForm : Form
         var hintWidth = hintSize.Width + PillPadX * 2;
         var hintHeight = hintSize.Height + PillPadY * 2;
         var hintX = Math.Max(8, (ClientSize.Width - hintWidth) / 2);
-        _hintPill = new Rectangle(hintX, PillTop, hintWidth, hintHeight);
         _hintPillText = hint;
         _hintPillError = _toastError && _toast is not null;
 
         var allSize = MeasurePill(g, CopyAllText);
         var allWidth = allSize.Width + PillPadX * 2;
         var allHeight = allSize.Height + PillPadY * 2;
-        _copyAllRect = new Rectangle(Math.Max(8, ClientSize.Width - allWidth - PillPadX), PillTop, allWidth, allHeight);
-        _copyAllVisible = ClientSize.Width >= NarrowWidth
-            && !_copyAllRect.IntersectsWith(Rectangle.Inflate(_hintPill, PillPadX, 0));
+        var allX = Math.Max(8, ClientSize.Width - allWidth - PillPadX);
+        _copyAllVisible = ClientSize.Width >= NarrowWidth && allX >= hintX + hintWidth + PillPadX;
+
+        var hintTop = new Rectangle(hintX, PillTop, hintWidth, hintHeight);
+        var hintBottom = new Rectangle(hintX, Math.Max(PillTop, ClientSize.Height - hintHeight - PillTop), hintWidth, hintHeight);
+        var allTop = new Rectangle(allX, PillTop, allWidth, allHeight);
+        var allBottom = new Rectangle(allX, Math.Max(PillTop, ClientSize.Height - allHeight - PillTop), allWidth, allHeight);
+        var topOverlap = OverlapArea(hintTop) + (_copyAllVisible ? OverlapArea(allTop) : 0);
+        var bottomOverlap = OverlapArea(hintBottom) + (_copyAllVisible ? OverlapArea(allBottom) : 0);
+        if (bottomOverlap < topOverlap)
+        {
+            _hintPill = hintBottom;
+            _copyAllRect = allBottom;
+        }
+        else
+        {
+            _hintPill = hintTop;
+            _copyAllRect = allTop;
+        }
     }
 
-    private Size MeasurePill(Graphics g, string text) =>
-        TextRenderer.MeasureText(g, text, _pillFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-
-    private void DrawPill(Graphics g, Rectangle pill, string text, Color foreColor)
+    private double OverlapArea(Rectangle pill)
     {
-        using (var background = new SolidBrush(PillColor))
-        using (var path = RoundedRect(pill, 8))
+        var area = 0.0;
+        var rect = new RectangleF(pill.X, pill.Y, pill.Width, pill.Height);
+        foreach (var block in _drawn)
         {
-            g.FillPath(background, path);
+            var overlap = RectangleF.Intersect(rect, block.Box);
+            if (overlap.Width > 0 && overlap.Height > 0)
+            {
+                area += overlap.Width * overlap.Height;
+            }
         }
 
-        TextRenderer.DrawText(g, text, _pillFont, new Point(pill.X + PillPadX, pill.Y + PillPadY), foreColor, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+        return area;
+    }
+
+    private Size MeasurePill(Graphics g, string text)
+    {
+        var measured = g.MeasureString(text, _pillFont, new PointF(0, 0), Typographic);
+        return new Size((int)MathF.Ceiling(measured.Width), (int)MathF.Ceiling(_pillFont.GetHeight(g)));
+    }
+
+    private void DrawPill(Graphics g, Rectangle pill, string text, bool error)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var shadowPath = RoundedRect(new Rectangle(pill.X, pill.Y + 2, pill.Width, pill.Height), 8))
+        using (var shadow = new SolidBrush(PillShadow))
+        {
+            g.FillPath(shadow, shadowPath);
+        }
+
+        using (var path = RoundedRect(pill, 8))
+        {
+            using (var background = new SolidBrush(error ? ErrorPillFill : PillFill))
+            {
+                g.FillPath(background, path);
+            }
+
+            using (var border = new Pen(error ? ErrorPillBorder : PillBorder, 1f))
+            {
+                g.DrawPath(border, path);
+            }
+        }
+
+        g.SmoothingMode = smoothing;
+        using var ink = new SolidBrush(error ? TranslateUi.ErrorColor : TranslateUi.InkColor);
+        var textTop = pill.Y + (pill.Height - _pillFont.GetHeight(g)) / 2f;
+        g.DrawString(text, _pillFont, ink, pill.X + PillPadX, textTop, Typographic);
     }
 
     private void CopyBlock(TranslateBlock block)
@@ -340,6 +765,19 @@ internal sealed class TranslateOverlayForm : Form
     private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
     {
         var d = radius * 2;
+        var path = new GraphicsPath();
+        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    private static GraphicsPath RoundedBar(RectangleF bounds)
+    {
+        var radius = Math.Min(bounds.Width, bounds.Height) / 2f;
+        var d = radius * 2f;
         var path = new GraphicsPath();
         path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
         path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);

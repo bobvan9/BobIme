@@ -11,9 +11,14 @@ internal sealed class ScreenshotOverlayForm : Form
     private const int MinDrag = 8;
     private const string HintText = "拖动鼠标框选要翻译的区域　Esc / 右键取消";
     private static readonly Color DimColor = Color.FromArgb(0x66, 0x00, 0x00, 0x00);
+    private static readonly Color HintFill = Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF);
+    private static readonly Color HintBorder = Color.FromArgb(0x26, 0x1F, 0x1F, 0x1F);
+    private static readonly Color HintShadow = Color.FromArgb(0x3D, 0x00, 0x00, 0x00);
+    private static readonly StringFormat Typographic = CreateTypographic();
 
     private readonly Bitmap _shot;
     private readonly Rectangle _screenBounds;
+    private readonly Font _hintFont = TranslateUi.BodyFont();
     private Point _start;
     private Rectangle _selection;
     private bool _dragging;
@@ -70,16 +75,62 @@ internal sealed class ScreenshotOverlayForm : Form
 
     private void DrawHint(Graphics g)
     {
-        var measured = TextRenderer.MeasureText(HintText, Font);
+        var state = g.Save();
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        var measured = g.MeasureString(HintText, _hintFont, new PointF(0, 0), Typographic);
+        var lineHeight = _hintFont.GetHeight(g);
+        const int padX = 14;
+        const int padY = 8;
+        var width = (int)MathF.Ceiling(measured.Width) + padX * 2;
+        var height = (int)MathF.Ceiling(lineHeight) + padY * 2;
         var primary = Screen.PrimaryScreen?.Bounds ?? _screenBounds;
         var centerX = primary.Left + primary.Width / 2 - _screenBounds.Left;
-        var x = Math.Clamp(centerX - measured.Width / 2, 16, Math.Max(16, ClientSize.Width - measured.Width - 16));
+        var x = Math.Clamp(centerX - width / 2, 16, Math.Max(16, ClientSize.Width - width - 16));
         var y = Math.Max(16, primary.Top - _screenBounds.Top + 24);
-        var pill = new Rectangle(x - 14, y - 8, measured.Width + 8, measured.Height + 4);
-        using var background = new SolidBrush(Color.FromArgb(0xE8, 0x1F, 0x1F, 0x1F));
-        using var path = RoundedRect(pill, 8);
-        g.FillPath(background, path);
-        TextRenderer.DrawText(g, HintText, Font, new Point(x - 6, y - 2), Color.White);
+        var pill = new Rectangle(x, y, width, height);
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var shadowPath = RoundedRect(new Rectangle(pill.X, pill.Y + 2, pill.Width, pill.Height), 8))
+        using (var shadow = new SolidBrush(HintShadow))
+        {
+            g.FillPath(shadow, shadowPath);
+        }
+
+        using (var path = RoundedRect(pill, 8))
+        {
+            using (var background = new SolidBrush(HintFill))
+            {
+                g.FillPath(background, path);
+            }
+
+            using (var border = new Pen(HintBorder, 1f))
+            {
+                g.DrawPath(border, path);
+            }
+        }
+
+        g.SmoothingMode = smoothing;
+        using var ink = new SolidBrush(TranslateUi.InkColor);
+        var textTop = pill.Y + (pill.Height - lineHeight) / 2f;
+        g.DrawString(HintText, _hintFont, ink, pill.X + padX, textTop, Typographic);
+        g.Restore(state);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _hintFont.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private static StringFormat CreateTypographic()
+    {
+        var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+        format.FormatFlags |= StringFormatFlags.NoWrap;
+        return format;
     }
 
     private static GraphicsPath RoundedRect(Rectangle bounds, int radius)

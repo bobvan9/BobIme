@@ -125,6 +125,8 @@ public class TranslateTests
 
         Assert.Equal(TranslateProtocol.VisionModel, root.GetProperty("model").GetString());
         Assert.Equal("disabled", root.GetProperty("thinking").GetProperty("type").GetString());
+        Assert.True(root.GetProperty("stream").GetBoolean());
+        Assert.True(root.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
         Assert.Equal(TranslateProtocol.VisionMaxTokens, root.GetProperty("max_tokens").GetInt32());
         Assert.False(root.TryGetProperty("response_format", out _));
         var message = root.GetProperty("messages")[0];
@@ -146,6 +148,8 @@ public class TranslateTests
 
         Assert.Equal(TranslateProtocol.TextModel, root.GetProperty("model").GetString());
         Assert.Equal("disabled", root.GetProperty("thinking").GetProperty("type").GetString());
+        Assert.True(root.GetProperty("stream").GetBoolean());
+        Assert.True(root.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
         Assert.False(root.TryGetProperty("response_format", out _));
         var messages = root.GetProperty("messages");
         Assert.Equal("system", messages[0].GetProperty("role").GetString());
@@ -236,6 +240,84 @@ public class TranslateTests
 
         Assert.Equal("RateLimitExceeded.EndpointRPMExceeded", error.Code);
         Assert.Contains("频繁", error.Message);
+    }
+
+    // ---- 流式事件 ----
+
+    [Fact]
+    public void ParseStreamDelta_ReadsContentUsageAndFinishReason()
+    {
+        var first = TranslateProtocol.ParseStreamDelta("""
+            {"choices":[{"delta":{"role":"assistant","content":"Hello"},"finish_reason":null}]}
+            """);
+        Assert.Equal("Hello", first.Content);
+        Assert.Equal(0, first.PromptTokens);
+        Assert.Equal(0, first.CompletionTokens);
+        Assert.Equal("", first.FinishReason);
+
+        var last = TranslateProtocol.ParseStreamDelta("""
+            {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":70,"completion_tokens":19}}
+            """);
+        Assert.Equal("", last.Content);
+        Assert.Equal(70, last.PromptTokens);
+        Assert.Equal(19, last.CompletionTokens);
+        Assert.Equal("stop", last.FinishReason);
+    }
+
+    [Fact]
+    public void ParseStreamDelta_UsageOnlyEvent_IsAllowed()
+    {
+        var delta = TranslateProtocol.ParseStreamDelta("""
+            {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}
+            """);
+
+        Assert.Equal("", delta.Content);
+        Assert.Equal(12, delta.PromptTokens);
+        Assert.Equal(3, delta.CompletionTokens);
+    }
+
+    [Fact]
+    public void ParseStreamDelta_ErrorEnvelope_KeepsCodeAndExplains()
+    {
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseStreamDelta(
+            """{"error":{"code":"AuthenticationError","message":"The API key in the request is invalid."}}"""));
+
+        Assert.Equal("AuthenticationError", error.Code);
+        Assert.Contains("API Key", error.Message);
+    }
+
+    [Theory]
+    [InlineData("not json at all")]
+    [InlineData("[]")]
+    [InlineData("""{"id":"x"}""")]
+    [InlineData("""{"choices":[1]}""")]
+    public void ParseStreamDelta_UnreadableShape_IsReported(string json)
+    {
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseStreamDelta(json));
+
+        Assert.Equal("", error.Code);
+        Assert.Contains("看不懂", error.Message);
+    }
+
+    [Fact]
+    public void BlockLineStream_EmitsOnlyCompleteLinesAsTheyArrive()
+    {
+        var stream = new TranslateProtocol.BlockLineStream();
+
+        Assert.Empty(stream.Push("[10, 20, 500, 60] Hel"));
+        Assert.Empty(stream.Push("lo"));
+        var first = stream.Push("\n12 30 400 80 20 世界\r\n[oops]\n");
+        Assert.Equal(2, first.Count);
+        Assert.Equal("Hello", first[0].Translation);
+        Assert.Equal(0f, first[0].FontSizePx);
+        Assert.Equal("世界", first[1].Translation);
+        Assert.Equal(20f, first[1].FontSizePx);
+
+        var next = stream.Push("500 100 900 140 22 最后一行\n尾部");
+        Assert.Single(next);
+        Assert.Equal("最后一行", next[0].Translation);
+        Assert.Equal(22f, next[0].FontSizePx);
+        Assert.Empty(stream.Push("\n"));
     }
 
     // ---- 文字块解析 ----
@@ -539,7 +621,7 @@ public class TranslateTests
 
         // 报 1：既不到下限也不像一个像素字号，给最小可读字号。
         var tiny = new TranslateBlock(0, 0, 500, 133, "a", "b", null, 1, false, null);
-        Assert.Equal(TranslateLayout.MinFitFontPx, TranslateLayout.StartFontPx(tiny, new Size(1000, 300)), 3);
+        Assert.Equal(TranslateLayout.MinFontPx, TranslateLayout.StartFontPx(tiny, new Size(1000, 300)), 3);
     }
 
     [Fact]
@@ -606,22 +688,7 @@ public class TranslateTests
     }
 
     [Fact]
-    public void MedianColor_TakesThePerChannelMedian()
-    {
-        Assert.Equal(Color.White.ToArgb(), TranslateLayout.MedianColor([]).ToArgb());
-        Assert.Equal(Color.FromArgb(255, 20, 40, 60).ToArgb(), TranslateLayout.MedianColor([
-            Color.FromArgb(255, 10, 0, 100),
-            Color.FromArgb(255, 20, 40, 60),
-            Color.FromArgb(255, 30, 80, 0),
-        ]).ToArgb());
-        Assert.Equal(Color.FromArgb(255, 15, 30, 50).ToArgb(), TranslateLayout.MedianColor([
-            Color.FromArgb(255, 10, 20, 40),
-            Color.FromArgb(255, 20, 40, 60),
-        ]).ToArgb());
-    }
-
-    [Fact]
-    public void SampleBackground_ReadsTheMedianInsideTheBox()
+    public void SampleBackground_ReadsTheDominantColorInsideTheBox()
     {
         using var bitmap = new Bitmap(40, 40);
         using (var g = Graphics.FromImage(bitmap))
@@ -632,13 +699,41 @@ public class TranslateTests
             g.FillRectangle(ink, 14, 22, 12, 2);
         }
 
-        // 框内是浅底加几条深色笔画：笔画占少数，中位数应取到浅底。
+        // 框内是浅底加几条深色笔画：背景占多数，取到浅底。
         var background = TranslateLayout.SampleBackground(bitmap, new Rectangle(10, 10, 20, 20));
         Assert.Equal(Color.FromArgb(255, 240, 240, 240), background);
 
         // 框和图片没有交集：返回 null 让调用方退到模型报的 bg_color。
         using var sliver = new Bitmap(2, 2);
         Assert.Null(TranslateLayout.SampleBackground(sliver, new Rectangle(5, 5, 4, 4)));
+    }
+
+    [Fact]
+    public void SampleBackground_PrefersTheMainClusterOverPerChannelMedians()
+    {
+        using var bitmap = new Bitmap(20, 20);
+        Color[] fringes =
+        [
+            Color.FromArgb(255, 239, 239, 239),
+            Color.FromArgb(255, 223, 223, 223),
+            Color.FromArgb(255, 207, 207, 207),
+            Color.FromArgb(255, 191, 191, 191),
+            Color.FromArgb(255, 239, 223, 207),
+            Color.FromArgb(255, 223, 207, 191),
+            Color.FromArgb(255, 207, 191, 239),
+            Color.FromArgb(255, 191, 239, 223),
+        ];
+        for (var i = 0; i < 20 * 20; i++)
+        {
+            var x = i % 20;
+            var y = i / 20;
+            // 40% 纯白 + 60% 多种分散的浅色彩边：三通道中位数都会被拉低，但纯白仍是最大的一簇。
+            bitmap.SetPixel(x, y, i < 160 ? Color.White : fringes[(i - 160) % fringes.Length]);
+        }
+
+        var background = TranslateLayout.SampleBackground(bitmap, new Rectangle(0, 0, 20, 20));
+
+        Assert.Equal(Color.White.ToArgb(), background?.ToArgb());
     }
 
     [Theory]
@@ -652,49 +747,73 @@ public class TranslateTests
         Assert.Equal(Color.FromArgb(255, er, eg, eb).ToArgb(), TranslateLayout.ContrastColor(Color.FromArgb(255, r, g, b)).ToArgb());
 
     [Fact]
-    public void FitText_KeepsTheStartSizeWhenItAlreadyFits()
+    public void WrapAtFont_KeepsTheStartSizeAndWrapsAtBoxWidth()
     {
-        var fit = TranslateLayout.FitText("Hello", new SizeF(400, 60), 20, FakeMeasure);
+        // 20px 字号不缩：框宽 70 只放得下 "Hello"（60），换行成两行，总高 2×26=52 超过框高 40。
+        var wrapped = TranslateLayout.WrapAtFont("Hello world", 70, 20, 40, FakeMeasure);
 
-        Assert.True(fit.Fits);
-        Assert.Equal(20f, fit.FontPx, 3);
-        Assert.Equal(["Hello"], fit.Lines);
+        Assert.Equal(["Hello", "world"], wrapped.Lines);
+        Assert.Equal(26f, wrapped.LineHeight, 3);
+        Assert.Equal(52f, wrapped.ContentHeight, 3);
+        Assert.True(wrapped.Overflows);
     }
 
     [Fact]
-    public void FitText_ShrinksToTheLargestSizeThatFitsOnOneLine()
+    public void WrapAtFont_ReportsNoOverflowWhenLinesFitTheBoxHeight()
     {
-        // "Hello world" 11 个字符，宽 11×0.6×px；框宽 100 → 字号上限 100/(11×0.6) ≈ 15.15px（框高 22 放不下两行）。
-        var fit = TranslateLayout.FitText("Hello world", new SizeF(100, 22), 20, FakeMeasure);
+        var wrapped = TranslateLayout.WrapAtFont("Hello", 400, 20, 60, FakeMeasure);
 
-        Assert.True(fit.Fits);
-        Assert.Equal(["Hello world"], fit.Lines);
-        Assert.InRange(fit.FontPx, 14.95f, 100f / (11 * 0.6f));
+        Assert.Equal(["Hello"], wrapped.Lines);
+        Assert.False(wrapped.Overflows);
     }
 
     [Fact]
-    public void FitText_WrapsUpToTwoLinesAndShrinksForTheHeight()
+    public void WrapAtFont_LongTranslationWrapsInsteadOfShrinking()
     {
-        // 框 70×40：20px 时一行只放得下 5 个字符，折成三行放不下；缩到两行（"Hello" / "world"）后受行高限制，
-        // 两行高 2×1.3×px ≤ 40.5 → 字号上限 40.5/2.6 ≈ 15.58px。
-        var fit = TranslateLayout.FitText("Hello world", new SizeF(70, 40), 20, FakeMeasure);
+        // 宽 100 高 22：旧 FitText 会把 20px 缩到约 15px 硬塞；现在保持 20px 折两行并标出溢出，由滚动条展示。
+        var wrapped = TranslateLayout.WrapAtFont("Hello world", 100, 20, 22, FakeMeasure);
 
-        Assert.True(fit.Fits);
-        Assert.Equal(["Hello", "world"], fit.Lines);
-        Assert.InRange(fit.FontPx, 15.3f, 40.5f / 2.6f);
+        Assert.Equal(["Hello", "world"], wrapped.Lines);
+        Assert.Equal(26f, wrapped.LineHeight, 3);
+        Assert.Equal(52f, wrapped.ContentHeight, 3);
+        Assert.True(wrapped.Overflows);
     }
 
     [Fact]
-    public void FitText_TinyBox_ReportsNotFittingAndTruncatesToMaxLines()
+    public void WidthToFitAtFont_GrowsRightJustEnoughToAvoidScrolling()
     {
-        var two = TranslateLayout.FitText("Hello world", new SizeF(30, 8), 20, FakeMeasure);
-        Assert.False(two.Fits);
-        Assert.Equal(TranslateLayout.MinFitFontPx, two.FontPx, 3);
-        Assert.Equal(["Hello", "world"], two.Lines);
+        // "Hello world" 在 15px 字号下单行宽 99px、行高 19.5px ≤ 框高 22px；原框宽 60 要折两行放不下。
+        var box = new RectangleF(10, 20, 60, 22);
 
-        var three = TranslateLayout.FitText("one two three", new SizeF(20, 8), 20, FakeMeasure);
-        Assert.False(three.Fits);
-        Assert.Equal(["one", "two"], three.Lines);
+        var width = TranslateLayout.WidthToFitAtFont("Hello world", box, 140, 15, FakeMeasure);
+
+        Assert.NotNull(width);
+        Assert.InRange(width.Value, 98.5f, 99.5f);
+    }
+
+    [Fact]
+    public void WidthToFitAtFont_ReturnsNullWhenTheStartFontAlreadyFits()
+    {
+        var box = new RectangleF(10, 20, 100, 22);
+
+        Assert.Null(TranslateLayout.WidthToFitAtFont("Hello", box, 300, 15, FakeMeasure));
+    }
+
+    [Fact]
+    public void WidthToFitAtFont_ReturnsNullWhenNoWidthAvoidsScrolling()
+    {
+        // 字 20px 行高 26px，框高 22 连单行都放不下；再宽也只是滚动，不该白扩。
+        var box = new RectangleF(0, 0, 60, 22);
+
+        Assert.Null(TranslateLayout.WidthToFitAtFont("Hello world", box, 400, 20, FakeMeasure));
+    }
+
+    [Fact]
+    public void WidthToFitAtFont_ReturnsNullWhenMaxWidthIsNoWider()
+    {
+        var box = new RectangleF(0, 0, 60, 22);
+
+        Assert.Null(TranslateLayout.WidthToFitAtFont("Hello world", box, 60, 15, FakeMeasure));
     }
 
     [Fact]
