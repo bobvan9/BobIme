@@ -29,7 +29,6 @@ internal sealed class SettingsForm : Form
     private readonly bool _hasPinyin;
     private readonly TabControl _tabs = new();
     private readonly List<TableLayoutPanel> _pageGrids = [];
-    private TabPage? _voicePage;
     private TabPage? _translatePage;
 
     /// <summary>当前那一页的表格；<see cref="BeginPage"/> 换页时整个换掉。</summary>
@@ -86,6 +85,15 @@ internal sealed class SettingsForm : Form
     private readonly KeyBox _enableKey = new();
     private readonly KeyBox _voiceKey = new(anyKey: true);
     private readonly CheckBox _voiceEnabled = new() { Text = "启用语音输入", AutoSize = true };
+    private readonly bool _hasMicrophone = MicrophoneCapture.HasDevice;
+    private readonly Label _voiceGateHint = new()
+    {
+        AutoSize = true,
+        MaximumSize = new Size(BlockNoteWrap, 0),
+        ForeColor = ErrorColor,
+        Margin = new Padding(0, 2, 0, 6),
+        Visible = false,
+    };
     private readonly RadioButton _voiceHold = new() { Text = "按住说话，松开结束", AutoSize = true, Tag = VoiceTriggerMode.Hold };
     private readonly RadioButton _voiceToggle = new() { Text = "按一下开始，再按一下结束", AutoSize = true, Tag = VoiceTriggerMode.Toggle };
     private readonly RadioButton _voiceWhole = new() { Text = "说完后整句出字", AutoSize = true, Tag = VoiceOutputMode.Whole };
@@ -107,7 +115,7 @@ internal sealed class SettingsForm : Form
     {
         UseSystemPasswordChar = true,
         Width = 360,
-        PlaceholderText = "粘贴豆包翻译控制台的 API Key",
+        PlaceholderText = "粘贴火山方舟控制台的 API Key",
         Margin = new Padding(0, 2, 0, 2),
     };
     private readonly Button _micButton = new() { Text = "测试麦克风", AutoSize = true };
@@ -322,9 +330,11 @@ internal sealed class SettingsForm : Form
 
         _micButton.Click += (_, _) => StartMicTest();
         _micTimer.Tick += (_, _) => TickMicTest();
-        _voicePage = BeginPage("语音");
+        _voiceApiKey.TextChanged += (_, _) => RefreshVoiceGate();
+        BeginPage("语音");
         BeginBlock(BlockNoteWrap, "语音输入");
         AddRow("", _voiceEnabled);
+        AddRow("", _voiceGateHint);
         AddRow("触发键", KeyPanel(_voiceKey));
         AddRow("触发方式", Flow(_voiceHold, _voiceToggle));
         AddRow("出字方式", Flow(_voiceWhole, _voiceLive));
@@ -353,7 +363,7 @@ internal sealed class SettingsForm : Form
         AddRow("翻译窗口", KeyPanel(_translateWindowKey));
         AddRow("翻译语言", _translateTarget);
         AddRow("", Note(
-            "截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，自动认出里面的文字并翻译，弹出原文和译文。"
+            "截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给豆包视觉大模型识别并翻译，译文直接盖在原位置；点某块文字复制它的译文，Ctrl+C 或「复制全部」复制全部译文，Esc 或右键关闭。"
             + "翻译窗口：按下快捷键弹出小窗，输入或粘贴文字，译成所选语言。"
             + "两个快捷键都要带 Ctrl / Alt / Shift，启用后归翻译用，打字时不再输入它们；跟别的快捷键撞了保存时会提示。"
             + "翻译语言选「自动」时，中文译成英文、其他语言译成中文。"));
@@ -361,9 +371,8 @@ internal sealed class SettingsForm : Form
         BeginBlock(BlockNoteWrap, "豆包翻译");
         AddRow("API Key", _translateApiKey);
         AddRow("", Note(
-            "翻译由豆包（火山引擎）机器翻译大模型在云端完成：要翻译的文字会发给豆包翻译服务并返回译文。"
-            + "截图翻译的识图在本机用 Windows 自带的 OCR 完成，图片本身不上传，只发识别出的文字。"
-            + $"API Key 由每个人用自己的火山引擎账号申请（需开通 volc.speech.mt 权限），只保存在本机 {TranslateCredential.FilePath}，不写进配置、不随导出配置带走。"));
+            "翻译由豆包（火山引擎）方舟多模态大模型在云端完成：截图翻译会把框选的截图整张发给豆包视觉大模型换回译文，翻译窗口会把要翻译的文字发给豆包。"
+            + $"API Key 由每个人用自己的火山引擎（火山方舟）账号申请（需开通 {TranslateProtocol.VisionModel} 模型），只保存在本机 {TranslateCredential.FilePath}，不写进配置、不随导出配置带走。"));
         Flush();
 
         // 说明和关于不再是独立窗口，收进设置最后两页：只读富文本铺满整页，不进 _pageGrids，窗口大小仍由前六页定。
@@ -410,9 +419,9 @@ internal sealed class SettingsForm : Form
         FillPageKeys();
         FillPlacements();
         FillTranslateTargets();
-        WriteControls(Settings);
         _voiceApiKey.Text = apiKey;
         _translateApiKey.Text = translateApiKey;
+        WriteControls(Settings);
 
         // 每页按内容量一次，宽高都取最大的那页：所有页同一个尺寸，切页时窗口不跳、按钮不动。
         var pageW = 0;
@@ -877,6 +886,25 @@ internal sealed class SettingsForm : Form
         WriteRules(settings.WindowRules);
         _wubiOrders.Load(settings.WordOrders);
         _pinyinOrders.Load(settings.PinyinWordOrders);
+        RefreshVoiceGate();
+    }
+
+    /// <summary>
+    /// 没有麦克风或没填 API Key 时「启用语音输入」不能勾：去掉勾、置灰，下面写明缺什么。
+    /// API Key 边填边判，填上之后马上可以勾选。
+    /// </summary>
+    private void RefreshVoiceGate()
+    {
+        var reason = VoiceAvailability.BlockReason(_hasMicrophone, _voiceApiKey.Text);
+        var blocked = reason.Length > 0;
+        if (blocked)
+        {
+            _voiceEnabled.Checked = false;
+        }
+
+        _voiceEnabled.Enabled = !blocked;
+        _voiceGateHint.Text = blocked ? $"{reason}，无法启用语音输入。" : "";
+        _voiceGateHint.Visible = blocked;
     }
 
     private static void Select(ComboBox box, Enum value)
@@ -972,24 +1000,10 @@ internal sealed class SettingsForm : Form
             return;
         }
 
-        if (draft.VoiceEnabled && ApiKey.Length == 0)
-        {
-            MessageBox.Show(
-                "「启用语音输入」已经勾上，但还没填豆包语音识别的 API Key。请先填上，再点保存。",
-                Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            if (_voicePage is not null)
-            {
-                _tabs.SelectedTab = _voicePage;
-            }
-
-            _voiceApiKey.Focus();
-            return;
-        }
-
         if (draft.TranslateEnabled && TranslateApiKey.Length == 0)
         {
             MessageBox.Show(
-                "「启用翻译」已经勾上，但还没填豆包翻译的 API Key。请先填上，再点保存。",
+                "「启用翻译」已经勾上，但还没填豆包翻译（火山方舟）的 API Key。请先填上，再点保存。",
                 Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             if (_translatePage is not null)
             {

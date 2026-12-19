@@ -35,6 +35,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem[] _modeItems;
     private readonly ToolStripMenuItem _enabledItem;
     private readonly ToolStripMenuItem _voiceItem;
+    private readonly ToolStripMenuItem _screenshotTranslateItem;
+    private readonly ToolStripMenuItem _translateItem;
     private readonly UpdateNotice _updateNotice;
     private readonly ImeController _controller;
     private readonly VoiceInputManager _voice;
@@ -106,12 +108,14 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
         _enabledItem = new ToolStripMenuItem("启用输入法") { ImageScaling = ToolStripItemImageScaling.None };
         _enabledItem.Click += (_, _) => ToggleEnabled();
-        _voiceItem = new ToolStripMenuItem("语音输入") { ImageScaling = ToolStripItemImageScaling.None };
+        _voiceItem = new ToolStripMenuItem("启用语音输入") { ImageScaling = ToolStripItemImageScaling.None };
         _voiceItem.Click += (_, _) => ToggleVoice();
         _menu.Items.Add(_enabledItem);
         _menu.Items.Add(_voiceItem);
-        _menu.Items.Add(new ToolStripMenuItem("截图翻译", null, (_, _) => StartScreenshotTranslate()));
-        _menu.Items.Add(new ToolStripMenuItem("翻译…", null, (_, _) => OpenTranslateWindow()));
+        _screenshotTranslateItem = new ToolStripMenuItem("截图翻译", null, (_, _) => StartScreenshotTranslate());
+        _translateItem = new ToolStripMenuItem("翻译…", null, (_, _) => OpenTranslateWindow());
+        _menu.Items.Add(_screenshotTranslateItem);
+        _menu.Items.Add(_translateItem);
         _menu.Items.Add(new ToolStripSeparator());
         _punctItems = [PunctItem("英文标点", false), PunctItem("中文标点", true)];
         _modeItems = [ModeItem("英文输入", InputMode.English), ModeItem("五笔输入", InputMode.Wubi),
@@ -121,6 +125,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _menu.Items.Add(new ToolStripMenuItem("设置…", null, (_, _) => ShowSettings()));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("退出", null, (_, _) => ExitThread()));
+        // 麦克风可能运行中才插上、Key 文件也可能被外面改掉，打开菜单时重判一次能不能启用语音输入。
+        _menu.Opening += (_, _) => RefreshVoiceGate();
 
         _iconChinese = LoadIcon("app.ico") ?? SystemIcons.Application;
         _iconEnglish = LoadIcon("app-en.ico") ?? _iconChinese;
@@ -147,7 +153,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 自动查更新：启动一会儿后查第一次，之后定时查；查到没提示过的新版才弹气泡。
         _updateNotice = new UpdateNotice(_tray, _candidates);
 
-        // 语音输入：API Key 单独存一个文件，不跟配置一起导出；没填 Key 时触发只会在浮层上提示。
+        // 语音输入：API Key 单独存一个文件，不跟配置一起导出；没麦克风或没填 Key 时不能启用（见 RefreshVoiceGate）。
         _voiceKey = VoiceCredential.Load();
         _voice = new VoiceInputManager(Post, text => TextInserter.SendText(text));
         _voice.Configure(_settings, _voiceKey);
@@ -157,7 +163,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _hook = new LowLevelKeyboardHook { OnKeyDown = OnKeyDown, OnKeyUp = OnKeyUp, OnTap = OnTapKey };
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
-        // 翻译：豆包翻译的 API Key 也单独存一个文件；截图框选层和翻译结果窗要从钩子那里临时放行。
+        // 翻译：豆包翻译的 API Key 也单独存一个文件；截图框选层、译文覆盖层和提示条要从钩子那里临时放行。
         _translateKey = TranslateCredential.Load();
         _translate = new TranslationManager(Post, _hook, PrepareForTranslate);
         _translate.Configure(_settings, _translateKey);
@@ -338,10 +344,18 @@ internal sealed class ImeApplicationContext : ApplicationContext
         SyncStatus();
     }
 
-    /// <summary>托盘菜单「语音输入」和设置里的「启用语音输入」是同一个开关；从托盘改完立刻生效并写回配置。</summary>
+    /// <summary>托盘菜单「启用语音输入」和设置里的「启用语音输入」是同一个开关；从托盘改完立刻生效并写回配置。</summary>
     private void ToggleVoice()
     {
         _settings.VoiceEnabled = !_settings.VoiceEnabled;
+        SaveSettings();
+        _voice.Configure(_settings, _voiceKey);
+        SyncStatus();
+    }
+
+    /// <summary>把当前设置写回 settings.json；写不进去只弹框说明，本次运行照常生效。</summary>
+    private void SaveSettings()
+    {
         try
         {
             _settings.Save();
@@ -352,20 +366,31 @@ internal sealed class ImeApplicationContext : ApplicationContext
                 $"设置没能写入 {AppSettings.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
                 "Bob 五笔");
         }
+    }
 
-        _voice.Configure(_settings, _voiceKey);
-        SyncStatus();
-
-        if (_settings.VoiceEnabled && _voiceKey.Length == 0)
+    /// <summary>
+    /// 没有麦克风或没填 API Key 时语音输入不能启用：菜单项置灰，已经打开的开关当场收回并写回配置。
+    /// 每次刷状态和打开托盘菜单时都重看一遍，插上麦克风或填好 Key 之后就恢复可选。
+    /// </summary>
+    private void RefreshVoiceGate()
+    {
+        var blocked = !VoiceAvailability.CanEnable(MicrophoneCapture.HasDevice, _voiceKey);
+        _voiceItem.Enabled = !blocked;
+        if (blocked && _settings.VoiceEnabled)
         {
-            var go = MessageBox.Show(
-                "语音输入已打开，但还没填豆包语音识别的 API Key，现在还不能用。\n要现在打开设置去填吗？",
-                "Bob 五笔", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-            if (go == DialogResult.Yes)
-            {
-                ShowSettings();
-            }
+            _settings.VoiceEnabled = false;
+            SaveSettings();
+            _voice.Configure(_settings, _voiceKey);
         }
+
+        _voiceItem.Checked = _settings.VoiceEnabled;
+    }
+
+    /// <summary>设置里没勾「启用翻译」时，托盘菜单不显示「截图翻译」「翻译…」。</summary>
+    private void RefreshTranslateMenu()
+    {
+        _screenshotTranslateItem.Visible = _settings.TranslateEnabled;
+        _translateItem.Visible = _settings.TranslateEnabled;
     }
 
     private InputMode CurrentMode => !_controller.ChineseMode ? InputMode.English : ChineseMode;
@@ -673,7 +698,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         }
 
         _enabledItem.Checked = _controller.Enabled;
-        _voiceItem.Checked = _settings.VoiceEnabled;
+        RefreshVoiceGate();
+        RefreshTranslateMenu();
 
         var trayText = !_controller.Enabled
             ? "Bob 五笔（已停用）"

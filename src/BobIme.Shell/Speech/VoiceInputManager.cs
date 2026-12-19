@@ -30,6 +30,7 @@ internal sealed class VoiceInputManager : IDisposable
     private readonly Action<Action> _post;
     private readonly Action<string> _commit;
     private readonly VoiceHotkey _hotkey = new();
+    private readonly MissedKeyUpProbe _missedKeyUp = new();
     private readonly VoiceOverlayForm _overlay;
     private readonly System.Windows.Forms.Timer _flushTimer;
     private readonly StringBuilder _pendingText = new();
@@ -89,13 +90,15 @@ internal sealed class VoiceInputManager : IDisposable
     /// <summary>界面线程调用：把设置页或启动时读到的值接上。关掉开关就把正在录的那次取消。</summary>
     public void Configure(AppSettings settings, string apiKey)
     {
-        _enabled = settings.VoiceEnabled;
+        _apiKey = apiKey?.Trim() ?? "";
+        // 没麦克风或没填 Key 时设置页和托盘都不让勾；这里再兜一道，配置里带着 true 也不算启用。
+        _enabled = settings.VoiceEnabled && VoiceAvailability.CanEnable(MicrophoneCapture.HasDevice, _apiKey);
         _triggerMode = settings.VoiceTriggerMode;
         _outputMode = settings.VoiceOutputMode;
         _smooth = settings.VoiceSmooth;
         _resourceId = settings.VoiceResourceId;
-        _apiKey = apiKey?.Trim() ?? "";
         _hotkey.Reset();
+        _missedKeyUp.Reset();
         _hotkey.Mode = _triggerMode;
         _hotkey.Trigger = _enabled ? settings.VoiceTrigger : KeyBinding.None;
         if (!_enabled)
@@ -107,13 +110,33 @@ internal sealed class VoiceInputManager : IDisposable
     /// <summary>钩子线程调用：返回 true 表示这个 keydown 被语音吞掉，不再传下去。</summary>
     public bool OnKeyDown(KeyEvent key)
     {
+        var trigger = _hotkey.Trigger;
+        var triggerKey = !trigger.IsNone && key.Vk == trigger.Vk;
+        var missedUp = triggerKey && _missedKeyUp.OnDown(Environment.TickCount64);
         var result = _hotkey.OnKeyDown(key);
+        if (missedUp && result is { Consume: true, Action: VoiceHotkeyAction.None })
+        {
+            // 按下被吞掉却没开始，正是「第一下按了没反应」的样子：上一次的抬起没传到钩子，状态机还挂着等抬起的记号。
+            // 钩子回调里不碰文件，派回界面线程记一行。
+            var vk = key.Vk;
+            _post(() => VoiceLog.Write($"触发键(vk 0x{vk:X2})按下被吞掉但没开始：热键停在『等它抬起』的旧状态，上一次抬起多半没传到钩子"));
+        }
+
         Dispatch(result.Action);
         return result.Consume;
     }
 
     /// <summary>钩子线程调用；抬起的 keyup 吞不吞由钩子按「有没有吞过 keydown」自己处理。</summary>
-    public void OnKeyUp(KeyEvent key) => Dispatch(_hotkey.OnKeyUp(key).Action);
+    public void OnKeyUp(KeyEvent key)
+    {
+        var trigger = _hotkey.Trigger;
+        if (!trigger.IsNone && key.Vk == trigger.Vk)
+        {
+            _missedKeyUp.OnUp();
+        }
+
+        Dispatch(_hotkey.OnKeyUp(key).Action);
+    }
 
     /// <summary>界面线程调用：取消正在进行的那次录音（切走窗口、打开设置、停用输入法、退出）；reason 只进日志。</summary>
     public void Cancel(string reason)
@@ -158,13 +181,7 @@ internal sealed class VoiceInputManager : IDisposable
     {
         if (_disposed || !_enabled || _session is not null)
         {
-            return;
-        }
-
-        if (_apiKey.Length == 0)
-        {
-            VoiceLog.Write("开始失败：没有填 API Key");
-            _overlay.ShowNotice("还没填 API Key：托盘右键 → 设置… →「语音」页填写");
+            VoiceLog.Write($"开始被跳过：{BeginSkipReason()}");
             return;
         }
 
@@ -235,6 +252,23 @@ internal sealed class VoiceInputManager : IDisposable
         {
             _ = RunWholeAsync(session);
         }
+    }
+
+    // 排查用：触发键确实要求开始了，但这次开始没走到开麦，记下卡在哪一道闸门上。
+    private string BeginSkipReason()
+    {
+        if (_disposed)
+        {
+            return "程序正在退出";
+        }
+
+        if (!_enabled)
+        {
+            var blocked = VoiceAvailability.BlockReason(MicrophoneCapture.HasDevice, _apiKey);
+            return blocked.Length > 0 ? $"语音未启用（{blocked}）" : "语音未启用（设置里的开关是关的）";
+        }
+
+        return "上一段还没收尾（正在录音或识别）";
     }
 
     // 麦克风线程每 50 ms 交一块：顺手算个音量派回界面线程，浮层的竖条跟着声音高低走。

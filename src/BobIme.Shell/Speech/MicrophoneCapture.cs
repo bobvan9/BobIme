@@ -41,6 +41,9 @@ internal sealed class MicrophoneCapture : IDisposable
     /// <summary>每 50 ms 左右回调一次，参数是复用的同一块缓冲区，订阅方要马上拷走。</summary>
     public Action<byte[], int>? Data { get; init; }
 
+    /// <summary>本机有没有录音输入设备；没有的话 <see cref="MicrophoneCapture"/> 构造必然失败，语音输入也不能启用。</summary>
+    public static bool HasDevice => WaveInGetNumDevs() > 0;
+
     public MicrophoneCapture()
     {
         var format = new WaveFormatEx
@@ -270,6 +273,9 @@ internal sealed class MicrophoneCapture : IDisposable
         public nint Next;
         public nint Reserved;
     }
+
+    [DllImport("winmm.dll", EntryPoint = "waveInGetNumDevs")]
+    private static extern uint WaveInGetNumDevs();
 
     [DllImport("winmm.dll", EntryPoint = "waveInOpen")]
     private static extern int WaveInOpen(out nint hwi, uint deviceId, ref WaveFormatEx format, nint callback, nint instance, uint flags);

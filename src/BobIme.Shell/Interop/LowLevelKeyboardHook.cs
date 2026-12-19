@@ -51,7 +51,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
 
     private readonly HashSet<nint> _passThrough = [];
 
-    /// <summary>临时放行的自家窗口（截图框选层、翻译结果窗）：它在最前面时钩子一律放行，按键全交给窗口自己。</summary>
+    /// <summary>临时放行的自家窗口（截图框选层、译文覆盖层、提示条）：它在最前面时钩子一律放行，按键全交给窗口自己。</summary>
     public void AddPassThrough(nint hwnd)
     {
         if (hwnd != 0)
@@ -115,7 +115,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
             _downModifiers.Remove(raw.vkCode);
         }
 
-        // 放行窗口（设置录入框、截图框选层、翻译结果窗）在前台时按键全归窗口自己，不进输入法；
+        // 放行窗口（设置录入框、截图框选层、译文覆盖层、提示条）在前台时按键全归窗口自己，不进输入法；
         // 但 keyup 还是要通知语音/翻译一声：触发键在放行窗口里松开也得清掉「还按着」的记号，不然下次按要先空按一下。
         if (Capturing())
         {

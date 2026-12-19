@@ -6,7 +6,7 @@
 ## 目录
 
 - `src/BobIme.Core` 码表加载、前缀查询、组码状态机、词序规则（`WordOrder`）。不碰窗口也不碰键盘，可以单测。
-- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是设置「关于」页里那条链接的动作、`UpdateNotice` 是启动后的自动检查与气泡提示）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、浮层，见「语音输入」）、翻译（`Translate/`：豆包机器翻译客户端、Windows 自带 OCR、截图框选层、翻译窗口与结果窗，见「翻译」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、语音输入、截图翻译、翻译…、标点档二选一、输入档四选一、设置…、退出）。
+- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是设置「关于」页里那条链接的动作、`UpdateNotice` 是启动后的自动检查与气泡提示）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、浮层，见「语音输入」）、翻译（`Translate/`：火山方舟大模型客户端、截图框选层、译文覆盖层与提示条、翻译窗口，见「翻译」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、启用语音输入、截图翻译、翻译…（这两项只在启用翻译时显示）、标点档二选一、输入档四选一、设置…、退出）。
 - `tests/BobIme.Core.Tests` 单测。它同时引用 Core 和 Shell，两边都不走接口，所以被单测摸到的逻辑一律得是 `public`。
 - `tools/BobIme.Probe` 命令行敲码工具，调编码、看候选顺序用。
 - `tools/BobIme.Icons` 从源图生成 `assets\*.ico`，带水印裁剪和徽章包围盒测量。
@@ -122,7 +122,7 @@
   别家注入的照常走输入法；`HookInjectionTests` 和 `TextInserter.Key` 的标记有单测守着。
 - 挂钩子的进程自己用 SendInput 上屏前，记得别给 `dwExtraInfo` 填别的值——不带 `SelfInjectedTag` 的
   Unicode 事件会被自己的钩子当按键处理（`KEYEVENTF_UNICODE` 的 `vkCode` 是 0，走「其他按键」分支）。
-- **临时放行窗口**：`LowLevelKeyboardHook.AddPassThrough(hwnd)` 把截图框选层和翻译结果窗挂进 `_passThrough` 名单，
+- **临时放行窗口**：`LowLevelKeyboardHook.AddPassThrough(hwnd)` 把截图框选层、译文覆盖层和提示条挂进 `_passThrough` 名单，
   `Capturing()` 在前台是 `CaptureOwner` 或名单里的窗口时为真——这些窗口在前台时按键全归窗口自己，不进输入法，
   也不会在里面被翻译快捷键再点一遍。翻译窗口**不**放行：里面还要用输入法打字，快捷键靠 `Program.OnKeyDown` 先问 `_translate` 再给 `_controller` 照常生效。
   放行不等于什么都不记：修饰键账本（`_downModifiers`）在 `Capturing()` 之前照记，已吞过的键抬起仍旧吞掉，
@@ -318,6 +318,10 @@
 - 两个功能绑到同一个键时 `FindToggleConflict()` 拦下保存：中英切换、标点切换、停用热键和启用中的语音触发键、启用中的翻译两个快捷键（截图翻译、翻译窗口）撞车，一个键就同时做两件事。
   语音或翻译没启用时它名下的键不参与查重。
 - 「语音」页的「语音输入」「豆包语音识别」两块：开关、触发键、触发方式（按住 / 按一下）、出字方式（整句 / 边说边出）、语义顺滑、「麦克风」行的测试麦克风、API Key、资源 ID。
+  「启用语音输入」受 `VoiceAvailability.BlockReason(hasMicrophone, apiKey)` 管：本机没有麦克风（`MicrophoneCapture.HasDevice` = `waveInGetNumDevs() > 0`）或 API Key 空着，
+  `RefreshVoiceGate` 就把勾去掉、勾选框置灰，下面 `_voiceGateHint` 红字写明缺什么（两种都缺时两句并一句）；`_voiceApiKey.TextChanged` 边填边判，填上马上能勾。
+  构造末尾先把 `_voiceApiKey.Text` / `_translateApiKey.Text` 填上再 `WriteControls`（`WriteControls` 末尾也调 `RefreshVoiceGate`），
+  免得先铺勾选状态时 Key 还没进框、被误判成没填。保存时不再单查语音 Key（勾不上就带不出 true）；翻译那边仍是在保存时拦。
   API Key 框不归 `WriteControls` 管：构造末尾单独填一次，「恢复默认」「导入配置」都不动它；
   点「保存」后由 `Program` 比较新旧值，变了才写 `VoiceCredential.FilePath`（`%APPDATA%\BobIme\voice-key.txt`），
   写失败弹框说明本次改动只在当前运行里有效。这个字段不在 `AppSettings` 里，所以导出配置和安装包都带不走它。
@@ -405,6 +409,13 @@
 ## 语音输入
 
 2026-12-17 接入豆包（火山引擎）流式语音识别 2.0。默认关闭：`VoiceEnabled` 关着时钩子不吞任何键、不联网、不碰麦克风。
+2026-12-19 晚起，没有麦克风或没填 API Key 时不能启用：`Speech/VoiceAvailability.cs`（`public`，可单测）的
+`BlockReason(hasMicrophone, apiKey)` 给出缺的那几样（空串表示可以启用），`CanEnable` 就是它为空；
+设置里复选框与托盘「启用语音输入」都按这一条置灰——托盘在 `SyncStatus` 和菜单 `Opening` 时重判（`RefreshVoiceGate`），
+挡着时把已经打开的 `VoiceEnabled` 收回、调 `_voice.Configure` 并写回配置，插上麦克风或重新填好 Key 后恢复可选；
+`VoiceInputManager.Configure` 里 `_enabled = VoiceEnabled && CanEnable(MicrophoneCapture.HasDevice, _apiKey)` 再兜一道，
+配置里带着 true 也不算启用（触发键不接管、`BeginSession` 里原来那段没 Key 弹浮层提示成了死代码，已删）。
+`MicrophoneCapture.HasDevice` = `waveInGetNumDevs() > 0`。
 触发键、触发方式、出字方式、语义顺滑全由用户在设置里自己定（`AppSettings`）：
 `VoiceTrigger`（`KeyBinding`，任意单键或组合键、单敲修饰键也行，默认单敲左 Ctrl）、
 `VoiceTriggerMode`（`Hold` 按住说话 / `Toggle` 按一下开始，默认 Hold）、
@@ -484,86 +495,98 @@
 - **API Key** `Speech/VoiceCredential.cs`：`%APPDATA%\BobIme\voice-key.txt`（纯文本一行、UTF-8 无 BOM），空串就删文件。
   `settings.json` 里没有这个字段、`AppSettings` 没有这个属性，所以导出配置、恢复默认、安装包都带不走它。
 - **取消与边界**：切前台（`OnForegroundChanged` 首行）、打开设置、停用输入法、退出（`Dispose`）都调 `_voice.Cancel(reason)`（`Abort` + `CancelSession`，`reason` 只进日志）。
-  `BeginSession` 发现没填 API Key 只弹浮层提示「还没填 API Key：托盘右键 → 设置… →「语音」页填写」。
   后台 Task 不裸奔，异常用 `Observe` 看住（`ContinueWith(OnlyOnFaulted|ExecuteSynchronously)` 里读 `t.Exception`）。
 - **日志** `Speech/VoiceLog.cs`：`%APPDATA%\BobIme\voice.log`（和 `settings.json` 同目录），一行一条带毫秒时间戳，超过 256 KB 时旧文件改名 `voice.old.log`；写失败静默，绝不记 API Key。
   埋点都在界面线程或后台接收/发送任务上，抓音回调 `ReportLevel` 只累计 `Session` 的字节数/块数/电平（峰值、总和），停麦后在 `Finish` 里汇总写入：
-  - 开始（模式 / 触发方式 / 顺滑 / 资源 ID / API Key 字符数）、没填 Key、麦克风打不开、录音结束（字节、时长、块数、音量峰值与平均 dBFS，−50 dBFS 以下记为 `≤-50`）、取消及来源（前台窗口变了 / 打开设置 / 停用输入法 / 程序退出 / 语音开关已关闭 / 触发键取消）。
+  - 开始（模式 / 触发方式 / 顺滑 / 资源 ID / API Key 字符数）、开始被跳过（程序正在退出 / 语音未启用及缺的条件或开关关着 / 上一段还没收尾）、触发键按下被吞掉但没开始、麦克风打不开、录音结束（字节、时长、块数、音量峰值与平均 dBFS，−50 dBFS 以下记为 `≤-50`）、取消及来源（前台窗口变了 / 打开设置 / 停用输入法 / 程序退出 / 语音开关已关闭 / 触发键取消）。
+  - 排查「停一阵不用，第一次按触发键没反应、第二次才好」（2026-12-19）：`Speech/MissedKeyUpProbe.cs`（纯逻辑，单测覆盖）记着触发键上一次按下之后有没有见到抬起；
+    系统连发两次 keydown 最多隔 1 秒（首次延迟上限 1 s、之后间隔上限 0.4 s），没见到抬起却隔了 1.5 秒以上才来的触发键按下是新按下（`RepeatGapMs = 1500`）。
+    `VoiceInputManager.OnKeyDown` 先喂探针再问 `VoiceHotkey`：探针说是新按下、而热键回「吞掉但没动作」（`_ignoreUntilUp` 或 `Holding` 残留），
+    就 `_post` 回界面线程记「触发键(vk 0x..)按下被吞掉但没开始：热键停在『等它抬起』的旧状态，上一次抬起多半没传到钩子」（钩子回调里只派活，不写文件）。
+    `BeginSession` 三道闸门（退出 / 未启用 / 上一段还没收尾）早退时记「开始被跳过：{原因}」，未启用时带上 `BlockReason` 缺的那样。
+    对照 `voice.log`：第一次按的时刻一行都没有 → 键没走到语音逻辑（多半是显示器关闭/睡眠后唤醒的那一下被 Windows 自己吃掉，任何钩子都收不到）；
+    有「按下被吞掉但没开始」→ 状态机残留等抬起记号；有「开始被跳过」→ 走到了开始但被闸门挡下；有「开始：」再接失败原因 → 麦克风/识别环节。
   - 整句：已连上耗时与发送字节/包数、每帧响应的文本字数/分句数/最后一包/文本片段、没等到最后一包服务端就关连接、结果为空（界面提示「没有听清」）、完成耗时与字数、出错 `code` 与消息、20 s 超时。
   - 实时：已连上耗时 / 连接超时、每帧响应摘要、服务端先收尾、发送完毕包数、发送卡住 / 最后一句没回 / 5 分钟上限各分支、出错、结束共上屏字数。
   - 通用：`Commit` 记上屏字数与文本片段（`VoiceLog.Clip` 截 80 字、换行压成空格）；`DoubaoAsrSession.ReceiveAsync` 解析失败时记整帧长度和前 64 字节十六进制。
   - 设置页测试麦克风：`麦克风测试：开始`、结论与统计（录音毫秒、块数、字节、峰值与平均 dBFS）、打不开的原因。
-- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、凭证文件读写、日志追加/截断/轮转、麦克风测试判定 `MicrophoneTest.Record`/`Finish`）；
+- 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、触发键抬起丢失判定 `MissedKeyUpProbe`、凭证文件读写、日志追加/截断/轮转、麦克风测试判定 `MicrophoneTest.Record`/`Finish`、启用门槛 `VoiceAvailability.CanEnable`/`BlockReason`）；
   麦克风、WebSocket 实连和浮层外观没有真机冒烟。
-- **托盘的「语音输入」勾选项**：和设置里的「启用语音输入」是同一个 `_settings.VoiceEnabled`，`ImeApplicationContext.ToggleVoice`
-  翻转后写 `settings.json`（写失败弹框说明只在本次运行有效），再 `_voice.Configure(_settings, _voiceKey)` 接上新状态并 `SyncStatus()` 刷勾；
-  勾开时若 `_voiceKey` 为空，弹一个 Yes/No 问「还没填 API Key，要现在打开设置去填吗？」，选是走 `ShowSettings()`；
-  `SyncStatus` 里跟着 `_settings.VoiceEnabled` 同步勾选，圆点那套不受影响。触发键仍然只在输入法启用（`_controller.Enabled`）时接管按键。
-- **没填 Key 不让存**：`SettingsForm.Save` 在保存前查 `draft.VoiceEnabled && ApiKey.Length == 0`，是就弹警告、返回不关窗，
-  并 `_tabs.SelectedTab = _voicePage`（`BeginPage` 返回 TabPage，语音页存进 `_voicePage`）再把焦点放到 `_voiceApiKey`。
+- **托盘的「启用语音输入」勾选项**：原叫「语音输入」，2026-12-19 晚改名；和设置里的「启用语音输入」是同一个 `_settings.VoiceEnabled`，`ImeApplicationContext.ToggleVoice`
+  翻转后写 `settings.json`（`SaveSettings`，写失败弹框说明只在本次运行有效），再 `_voice.Configure(_settings, _voiceKey)` 接上新状态并 `SyncStatus()` 刷勾；
+  没有麦克风或没填 API Key 时菜单项置灰不可点，原来的勾开弹 Yes/No「要现在打开设置去填吗？」已删（`RefreshVoiceGate` 挡在门口）。
+  `SyncStatus` 和菜单 `Opening` 都走 `RefreshVoiceGate`：按 `VoiceAvailability.CanEnable` 决定亮不亮，挡着时若配置里还留着 `VoiceEnabled=true` 就收回、`Configure` 并写回配置。触发键仍然只在输入法启用（`_controller.Enabled`）时接管按键。
 
 ## 翻译
 
 2026-12-19 接入豆包（火山引擎）机器翻译大模型，两个入口（截图翻译、翻译窗口）加一个设置页「翻译」。默认关闭：`TranslateEnabled` 关着时钩子不吞任何键、不联网。
+同日晚改成**路线一**：不再走本机 Windows OCR + 机器翻译接口 `matx_translate`，截图翻译改为把框选出的截图整张发给火山方舟（豆包）多模态大模型 `doubao-seed-2-0-lite-260428` 一次换回带坐标的文字块，客户端把译文原位盖回截图上（点块复制译文）；翻译窗口也换成同一个方舟模型的纯文本对话。旧的 `ScreenOcr.cs`、`OcrText.cs`、`TranslateResultForm.cs` 已删。
 `AppSettings` 多了 `TranslateEnabled`、`TranslateScreenshotKey`（默认 `Ctrl+Alt+A`）、`TranslateWindowKey`（默认 `Ctrl+Alt+T`）、`TranslateTarget`（默认 `auto`）；
 导入文件认身份的身份标记多了 `translateEnabled`，`Normalized()` 跑 `TranslateProtocol.NormalizeTarget`（不认得的语言代码回落到 `auto`）。
 
-- **协议** `Translate/TranslateProtocol.cs`（全 `public`，可单测）：`POST https://openspeech.bytedance.com/api/v3/machine_translation/matx_translate`，
-  头 `X-Api-Key`、`X-Api-Resource-Id: volc.speech.mt`、`X-Api-Request-Id`（每次新 GUID）。
-  请求体 `{"target_language":"…","text_list":["…"]}`，不填 `source_language` 就是自动识别；最多 16 条、单条 1024 token（`MaxTextCount`，0 条或超 16 条 `BuildRequestJson` 直接抛 `ArgumentException`）。
-  响应 `code` 20000000 为成功，译文在 `data.translation_list[0].translation`，顺带 `detected_source_language`；
-  `code` 不是 20000000、`translation_list` 缺/空、译文去空白后为空、根不是对象或 JSON 坏了，都折成 `TranslateException(code, 给人看的中文)`（本地错误 code 为 0）。
-  语言表 `Languages` 32 种（火山引擎文档顺序，`zh-Hant` 中文繁体也在内），`DisplayName` / `IsKnownLanguage` / `NormalizeTarget` 大小写不敏感。
-  **自动目标** `ResolveTarget`：指定了语言就用指定的；`auto` 时 `OcrText.LooksChinese(text)`（有汉字、没有假名和谚文）→ 译成 `en`，其余一律 `zh`。
-  `TranslateErrors.Describe` 翻业务码（45000001 参数、45000130 超长、550xxxxx 服务内部、其余「豆包翻译失败」+ 短细节，超过 160 字丢细节；
-  细节带 `not granted`/`not activated` 时直说「这个 API Key 没有开通机器翻译服务」——实测拿语音 Key 调翻译接口返回的就是 `55000000 [resource_id=volc.speech.mt] requested resource not granted`），
-  `DescribeHttpStatus` 翻 HTTP 状态（401/403 明说 Key 不对或没开通 `volc.speech.mt`、404、429、5xx、其他）。
-- **客户端** `Translate/DoubaoTranslateClient.cs`：静态 `HttpClient` 超时 20 s；`TranslateAsync(text, target, apiKey, scene, ct)` 按 `scene`（「截图翻译」「翻译窗口」）记日志。
-  调用方取消原样抛 `OperationCanceledException`（由调用方静默吞掉）；超时、连不上翻成中文 `TranslateException`；空响应体按 HTTP 状态翻；
-  响应解析失败且状态码非 2xx 时改成 HTTP 状态的提示。日志（`translate.log`）记目标语言/字数/检测到的源语言/耗时/错误码与截断的响应摘录，**从不记 API Key**。
-- **OCR** `Translate/ScreenOcr.cs`：Windows 自带 OCR（WinRT `Windows.Media.Ocr`），不联网、不引第三方库。
-  csproj 的 TFM 从 `net10.0-windows` 升到 `net10.0-windows10.0.19041.0`（WinRT 投影在 `Microsoft.Windows.SDK.NET.Ref` 里，SDK 自带缓存，不加 NuGet 包），
-  Debug 输出目录也跟着变成 `bin/Debug/net10.0-windows10.0.19041.0/`。
-  - 机器上装了几个 OCR 语言包就每个都跑一遍（这台是 en-US、zh-Hans-CN），各自 `OcrText.Compose` 整理后由 `OcrText.ChooseBest` 挑一份；
-    一个语言包都没有抛 `OcrException`（提示去系统设置里加语言）。
-  - 小图先放大再认：`OcrText.ScaleFor` 最长边 ≤500 放大 3 倍、≤1200 放大 2 倍，超过 `OcrEngine.MaxImageDimension`（10000，uint）按比例缩回；`Resize` 用 HighQualityBicubic、白底。
-  - 链路：PNG 存进 `MemoryStream` → `InMemoryRandomAccessStream` + `DataWriter` 写字节（`StoreAsync`/`FlushAsync` 后在 using 块里 `Seek(0)`）→ `BitmapDecoder.CreateAsync` →
-    `GetSoftwareBitmapAsync(Bgra8, Premultiplied)` → `engine.RecognizeAsync(software)`（直接 await）。在 `Task.Run` 的后台线程上跑（MTA）。
-  - `OcrText`（`public`，可单测）：Windows OCR 按词切分且词间加空格，`JoinWords` 在两边都是非 CJK 时才补空格、挨着 CJK（汉字/假名/谚文/全角）直接连；
-    `Compose` 换行拼行、丢空行；`ChooseBest` 有假名的优先（假名最多的那份），否则 CJK 最多的优先，都不含 CJK 时用非中文引擎里最长的那份，最后才退最长。
-    `LooksChinese` 同表给自动目标用。
+- **协议** `Translate/TranslateProtocol.cs`（全 `public`，可单测）：
+  - 端点 `POST https://ark.cn-beijing.volces.com/api/v3/chat/completions`，头 `Authorization: Bearer <key>`。模型 `VisionModel` = `TextModel` = `doubao-seed-2-0-lite-260428`（2026-12-19 实测：默认思考约 11 s；`thinking: disabled` 后 4.4–4.6 s（1440×440 图 + `json_object`），prompt ~1580 / completion ~218 tokens，按 0.6/3.6 元每百万 tokens 粗算 ~0.0017 元/张；纯文本 1.5–1.8 s）。
+  - 请求体（`BuildVisionRequestJson` / `BuildTextRequestJson`，`Dictionary<string,object>` 序列化 + `UnsafeRelaxedJsonEscaping`，中文不转义）：
+    `{"model":"…","thinking":{"type":"disabled"},"response_format":{"type":"json_object"},…}`（文本那路没有 `response_format`）；
+    视觉：`messages:[{role:"user",content:[{type:"image_url",image_url:{url:"data:image/png;base64,…"}},{type:"text",text:<提示词>}]}]`；
+    文本：`messages:[{role:"system",content:<系统提示词>},{role:"user",content:<原文>}]`。
+  - **提示词**：`BuildScreenshotPrompt(target)` 是路线一骨架——「识别图片中所有需要翻译的文字块，{如果原文主要是中文就翻译成英文，否则翻译成简体中文 | 翻译成<语言名>}。」+「只输出 JSON，不要解释。格式：」+ `{"blocks":[{"box":[l,t,r,b],"text":"原文","translation":"译文","color":"#RRGGBB","font_size_px":整数,"bold":true/false,"bg_color":"#RRGGBB"}]}` +「box 使用 0-1000 的归一化坐标，以图片左上角为原点。」+「同一行文字必须是一个块，不要合并不同行；装饰性数字、图标内文字可跳过；已经是目标语言的文字块不要输出。」；
+    `BuildTextSystemPrompt(target)`：「你是翻译引擎。{如果原文主要是中文就翻译成英文，否则翻译成简体中文 | 把用户发来的文字翻译成<语言名>}。只输出译文，不要解释，不要加引号或前缀。」
+    实测模型会返回照抄原文的恒等块（译文 == 原文），也会对着暗色面板给一个包住整块面板的 box——提示词让「已是目标语言不要输出」，客户端再兜底过滤（见 `TranslateLayout`）。
+  - **`font_size_px` 不是像素**：实测是 0–1000 归一化高度（720×220 图上实际 20/16 px 的字报 81/61/60；放大一倍到 1440×440、实际 40/32 px 还是报 70/55/50）。`TranslateBlock.ToPixelRect(Size image)` 把 box 按 图宽/1000、图高/1000 换算成像素矩形。
+  - `ParseChatResponse(json)`：读 `choices[0].message.content` 和 `usage.prompt_tokens`/`completion_tokens` → `ChatReply`；带 `error` 对象折成 `TranslateException(code, TranslateErrors.Describe(code, message))`；没 `choices` / 根不是对象 / JSON 坏了 → 「豆包翻译返回了看不懂的响应」；content 空 → 「豆包翻译返回了空结果」。
+  - `ParseBlocks(content)`：从第一个 `{`/`[` 抠到最后一个 `}`/`]`（容忍 ```json 围栏和前后闲话）；`{"blocks":[...]}` 或裸数组；坏块跳过（box 不是 4 个数字、宽高非正、text/translation 空）；坐标夹到 0–1000 取整；颜色 `#RRGGBB`/`#RGB`/缺 `#` 都认（`ParseColor`），解析不了留空 `null`；`bold` 只认 JSON `true`；`font_size_px` 非数字/负数/NaN → 0；`{"blocks":[]}` 正常返回空表；一个 JSON 都抠不出或没有 `blocks` 数组才抛「看不懂」。`ParseTranslation(content)` 去空白，空即空结果。
+  - 语言表 `Languages` 32 种（火山引擎文档顺序，`zh-Hant` 中文繁体也在内），`DisplayName` / `IsKnownLanguage` / `NormalizeTarget` 大小写不敏感。
+  - **自动目标**：`ResolveTextTarget(target, text)`（翻译窗口）指定了语言就用指定的；`auto` 时 `LooksChinese(text)`（有汉字、且没有假名 0x3040–0x30FF / 0x31F0–0x31FF 和谚文 0xAC00–0xD7AF / 0x1100–0x11FF / 0x3130–0x318F）→ 译成 `en`，其余一律 `zh`。截图翻译没有本地文字可判，自动规则写在提示词里。
+  - `TranslateBlock(Left, Top, Right, Bottom, Text, Translation, Color? TextColor, float FontSizePx, bool Bold, Color? BackgroundColor)`；`TranslateOutcome(Translation, TargetLanguage)`；`TranslateException(string code, string message)`（本地错误 code 为空串）；`TranslateErrors.Describe(code, detail)` 按关键字：模型没开通（`not granted`/`not activated`/`modelnotopen`/`notfound`/`does not exist`/`not found`）→「这个 API Key 没有开通豆包模型（…）：请先在火山方舟控制台开通该模型，或换一个已开通的 Key」；`ratelimit`/`rate limit`/`quota`/`too many requests` →「豆包请求太频繁或额度用完了，请稍后再试」；`authentication`/`invalid api key`/`unauthorized`/`api key`/`accessdenied` →「火山方舟拒绝了 API Key：Key 不对或已失效，请检查设置里填的 Key」；其余细节 ≤160 字附在「豆包翻译失败（…）」里，超长/空只留「豆包翻译失败」。`DescribeHttpStatus`：401/403 Key 不对/失效/没权限、404 找不到模型、429 限流、5xx 繁忙、其余「豆包请求失败（HTTP n）」。
+- **客户端** `Translate/DoubaoTranslateClient.cs`：静态 `HttpClient` 超时 40 s。
+  `TranslateScreenshotAsync(crop, target, apiKey, ct)`（日志场景「截图翻译」）：PNG 存 `MemoryStream` → base64 data URL → `BuildVisionRequestJson` → `PostAsync` → `ParseBlocks`；解析失败记日志再抛；0 块记日志并抛「没有识别到需要翻译的文字，请重新框选一块带文字的区域。」；成功日志「截图翻译成功：W×H，PNG n KB，N 块，tokens in/out，耗时 ms」。
+  `TranslateTextAsync(text, target, apiKey, scene, ct)`：`ResolveTextTarget` → 系统提示词 → `PostAsync` → `ParseTranslation` → 日志「翻译成功[scene]：target=…，N 字 → M 字，tokens in/out，耗时 ms」。
+  `PostAsync`：调用方取消原样抛 `OperationCanceledException`；超时/连不上翻成中文 `TranslateException`；空响应按 HTTP 状态；解析失败且状态码非 2xx 改成 HTTP 状态提示，其余记 `翻译失败[scene]：HTTP n，code=…，响应摘录`。日志（`translate.log`）**从不记 API Key，也不记图片字节**。
 - **截图与框选** `Translate/ScreenCapture.cs`、`ScreenshotOverlayForm.cs`：`CaptureVirtualScreen` 按 `SystemInformation.VirtualScreen` 一次 `CopyFromScreen` 拍下整个虚拟桌面。
   框选层是无边框、TopMost、Cover 整个虚拟屏幕的窗口：画上截图、压一层 0x66 暗色，选中的矩形保持原亮度加 2px 蓝框，顶部用圆角药丸提示「拖动鼠标框选要翻译的区域　Esc / 右键取消」。
-  左键拖动（≥8px 才算数）、右键 / Esc / 失去焦点（`OnDeactivate`）取消。它和结果窗都挂钩子放行名单（见「钩子与注入事件」）。
+  左键拖动（≥8px 才算数）、右键 / Esc / 失去焦点（`OnDeactivate`）取消。框选层、结果层和提示条都挂钩子放行名单（见「钩子与注入事件」）。
+  `OnOverlaySelected` 在关框选层之前先记下 `overlay.RectangleToScreen(region)` 当结果层的屏幕位置（多显示器、缩放都跟虚拟屏坐标一致）。
+- **排版计算** `TranslateLayout.cs`（`public static`，可单测）：
+  - `IsNoOp(block)`：译文去空白后和原文相同（忽略大小写）→ 不画；`IsDrawable(block, image)` = 非无改动、像素框宽高 ≥4、`StartFontPx ≥ MinCoverFontPx(10)`；`Drawable(blocks, image)` 过滤出可画列表。
+  - `StartFontPx(block, image)`：模型报的 `FontSizePx` 先按归一化换算 `× 图高 / 1000`，≥ `MinFitFontPx(6.5)` 就用（不超过框高）；否则若它本身在 [6.5, 框高] 当像素用；再不行给 `min(框高, max(6.5, 换算值))`；`FontSizePx ≤ 0` 退化为框高。缩字由 `FitText` 兜底。
+  - `SampleBackground(bitmap, box, pad=3)`：框外扩 3px 的一圈（裁到图内、扣掉框本身）逐像素采样，`MedianColor` 每通道中位数当背景色；采不到返回 null（调用方退到模型报的 `bg_color`，再退白）。`ContrastColor(bg)`：亮度 0.299R+0.587G+0.114B < 140 用白字，否则黑字。
+  - `FitText(text, boxSize, startPx, measure, maxLines=2, minPx=6.5)` → `TextFit(FontPx, Lines, Fits)`：「放得下」= 折行数 ≤ 2 且 `measure("国Ag", px).Height × 行数 ≤ 框高 + 0.5`；startPx 放得下就用；放不下在 [minPx, startPx] 二分（最多 16 次、精度 0.2px）找最大的放得下的字号；minPx 都放不下返回 Fits=false（按 minPx 折好、最多 2 行，调用方靠 clip 裁溢出）。
+  - `WrapLines(text, maxWidth, size, measure)`：先按 `\n` 分段；空格不落行首；CJK/全角/假名/谚文（0x2E80–0x9FFF、0xAC00–0xD7AF、0xF900–0xFAFF、0xFF00–0xFFEF）每字可断，拉丁字母/数字连词，整词放不下才拆字；行尾空格 trim。
+  - `BlockAt(blocks, image, point)` 倒序命中，没中返回 -1。
 - **调度** `Translate/TranslationManager.cs`（`internal sealed`，`IDisposable`）：
   - 钩子线程 `OnKeyDown(key)`：两个快捷键都是组合键形态（`IsCombo`），`Matches(vk, ctrl, alt, shift)` 命中就吞掉并 `_post` 回界面线程；
     `_heldVk` 认出按住不放的自动连发只触发一次，`OnKeyUp` 松开清掉。`Program.OnKeyDown` 在 `_bypass` 之后、语音之后、`_controller` 之前问它。
   - `Configure(settings, apiKey)` 由 `Program` 在启动和每次保存设置后调用；没启用时两个键都当 `KeyBinding.None`。`_prepare`（`Program.PrepareForTranslate`）弹窗前收起候选窗、清掉组合、取消语音。
-  - `BeginScreenshot()`（快捷键和托盘「截图翻译」共用）：已有框选层在开就不重复开；没填 API Key 不截屏，直接在结果窗里显示 `MissingKeyNotice`；截屏失败（`Win32Exception` / `ExternalException`）同样给结果窗和日志。
-    框选完成后在关框选层之前先 `Clone` 出选区（`Format32bppArgb`），再关框选层、释放整张截图。
+  - `BeginScreenshot()`（快捷键和托盘「截图翻译」共用）：已有框选层在开就不重复开；没填 API Key 不截屏，直接在鼠标旁弹提示条 `MissingKeyNotice`；截屏失败（`Win32Exception` / `ExternalException`）同样提示条 + 日志。
+    框选完成后在关框选层之前先 `Clone` 出选区（`Format32bppArgb`）并记下选区的屏幕矩形，再关框选层、释放整张截图。
   - `ShowWindow()`（快捷键和托盘「翻译…」共用）：复用还活着的翻译窗口，没有就 `new TranslateForm(_target, TranslateWithKeyAsync)` 并 `Show()`。
-  - `RunScreenshotTranslationAsync(crop)`：每次新任务取消上一回的 `_pendingShot`（新截图顶掉旧任务），`BeginProgress("正在识别文字…")` → 弹出/复用结果窗 →
-    `Task.Run(ScreenOcr.RecognizeAsync)` → 没认出字给「没有识别到文字：请重新框选一块带文字的区域。」→ `SetSource(text, "正在翻译…")` → `DoubaoTranslateClient.TranslateAsync` → `ShowResult(text, 译文, "已译成…")`。
-    每个 await 回来都核对 `ReferenceEquals(_pendingShot, cts)`，过期的结果不画；`OcrException` / `TranslateException` / 其他异常分别给提示和日志。
-  - 结果窗 `TranslateResultForm` 和翻译窗口 `TranslateForm` 都是普通可缩放小窗（不抢任务栏、无最小化），弹出来用 `WindowFocus.Force` 抢前台：
+  - `RunScreenshotTranslationAsync(crop, screenRegion)`：每次新任务取消上一回的 `_pendingShot`、关掉上一张结果层、弹提示条「正在翻译…」（锚在框选区域上）→
+    `Task.Run(DoubaoTranslateClient.TranslateScreenshotAsync(crop, _target, _apiKey, ct))` → 回来先核对 `ReferenceEquals(_pendingShot, cts)` →
+    `TranslateLayout.Drawable(blocks, crop.Size)` 为 0 时提示条改成「没有找到需要翻译的文字：可能已经是目标语言，或者字太小了。」→ 否则关提示条、`new TranslateOverlayForm(crop, screenRegion, drawable)`（位图所有权转交结果层，`owned` 置空不再释放）、结果层挂钩子放行并 `Show()`。
+    `OperationCanceledException` 静默；`TranslateException` 提示条显示 `ex.Message`；其他异常记日志 + 提示条「翻译失败：…」；`finally` 释放还没交出去的 `crop`、清 `_pendingShot`、`cts.Dispose()`。
+  - 翻译窗口 `TranslateForm` 和结果层 `TranslateOverlayForm` 都是普通置顶小窗/无边框窗，弹出来用 `WindowFocus.Force` 抢前台：
     `AttachThreadInput(当前线程, 前台的线程)` + `BringWindowToTop` + `SetForegroundWindow` + `Activate`，再从热键/托盘这种后台触发的场景拿回键盘焦点。
-  - `Dispose`：取消 `_pendingShot`、关框选层、关结果窗和翻译窗口、取消钩子放行。
-- **结果窗** `TranslateResultForm`（「截图翻译」）：顶部状态行，上「原文」只读框（40%）、下「译文」只读框（60%），底部右对齐「复制译文」「关闭」。
-  `BeginProgress` / `SetSource` / `ShowResult` / `ShowError` 四个状态入口；复制成功改按钮字为「已复制」1.5 秒后还原；出错时保留原文只清译文。
+  - `Dispose`：取消 `_pendingShot`、关框选层、关结果层、关提示条、关翻译窗口、取消钩子放行。
+- **结果层** `TranslateOverlayForm`（「截图翻译」，无边框、TopMost、铺满框选区域的屏幕矩形，持有框选位图并在 `Dispose` 时释放）：
+  - 构造时排版：每个可画块用 `ToPixelRect` 得框（裁到图内），覆盖矩形框外扩 1px（`CoverInflate`）；背景色 `SampleBackground ?? bg_color ?? 白`；文字色用模型报的 `text_color`，与背景色差（|ΔR|+|ΔG|+|ΔB|）< 90 时改用 `ContrastColor(背景)`；字号 `FitText(translation, 框, StartFontPx)`，字体 Microsoft YaHei UI `GraphicsUnit.Pixel`（按 0.5px 量化缓存，粗体按模型 `bold`），行高 `font.GetHeight`，译文在框内垂直居中、左对齐框左。
+  - `OnPaint`：`DrawImageUnscaled(_crop, 0, 0)` 打底；逐块先用背景色填覆盖矩形，再 `SetClip(框)` 里 `DrawString(GenericTypographic + NoWrap)` 逐行画译文；最后画药丸（顶部中间提示「点击某块文字复制译文　Esc / 右键关闭」，窄于 560px 用短句「点击复制译文　Esc 关闭」；右上角「复制全部」，窄或和提示重叠时隐藏；提示 1.8 s 临时换成「已复制：<摘录 24 字>」「已复制全部译文」「复制失败：剪贴板被别的程序占用了」，计时器后还原）。
+  - 交互：左键点某块 → `Clipboard.SetText(译文)`（`ExternalException` → 复制失败提示）；左键点「复制全部」或 `Ctrl+C` → 全部译文按换行拼接；`Esc` / 右键关闭；鼠标在块或按钮上变手型；`OnShown` 抢焦点，不因失去焦点关闭。
+- **提示条** `TranslateNoticeForm`：无边框 TopMost 小胶囊（底 `#1F1F1F`、白字，出错时浅红 `#FFC7BF`，标签最多 460px 自动换行、整体 AutoSize）；有框选矩形时水平居中在矩形上方 16px，没有时在鼠标下方 24px，都夹在虚拟屏内；左键或 Esc 关闭，`OnShown` 抢焦点。
 - **翻译窗口** `TranslateForm`（「翻译」）：「译成」下拉（`LanguageOption`：「自动（中文→英文，其他→中文）」+ 32 种语言名）、可编辑输入框（占位提示「输入或粘贴要翻译的文字，Ctrl+Enter 翻译」）、
   只读译文框、状态行、底部「翻译」「复制译文」「关闭」。`Ctrl+Enter` 触发翻译；空输入提示「先输入要翻译的文字」；翻译中禁用按钮、清译文、状态「正在翻译…」；
-  连续点翻译时旧请求的 `CancellationTokenSource` 取消并靠 `ReferenceEquals(_pending, cts)` 防止旧结果盖新结果；关窗取消进行中的请求。
+  连续点翻译时旧请求的 `CancellationTokenSource` 取消并靠 `ReferenceEquals(_pending, cts)` 防止旧结果盖新结果；关窗取消进行中的请求；状态行显示 `已译成{DisplayName(outcome.TargetLanguage)}`。
   翻译窗口**不在**钩子放行名单里，里面照常用本机输入法打字（`Program.OnForegroundChanged` 对自家进程窗口会跳过按程序定档）。
-- **界面配色和控件** `TranslateUi`：结果窗和翻译窗口共用的浅底深字（底色 `#F9F9F9`、字色 `#1F1F1F`、提示灰 `#6E7681`、错红 `#B42318`、对绿 `#107C10`、强调蓝 `#0F6CBD`；
-  字体 Microsoft YaHei UI 9.75 / 9.75 加粗 / 10.5），`Box` 造只读或可编辑的多行框，`CopyText` 统一「已复制」反馈。
-- **没填 Key**：`TranslationManager.MissingKeyNotice` 是「还没填豆包翻译的 API Key：托盘右键 → 设置… →「翻译」页填写」，
-  截图翻译在结果窗里显示它，翻译窗口在状态行里显示它（`TranslateWithKeyAsync` 抛 `TranslateException(0, MissingKeyNotice)`）。
+- **界面配色和控件** `TranslateUi`：翻译窗口用的浅底深字（底色 `#F9F9F9`、字色 `#1F1F1F`、提示灰 `#6E7681`、错红 `#B42318`、对绿 `#107C10`、强调蓝 `#0F6CBD`；
+  字体 Microsoft YaHei UI 9.75 / 9.75 加粗 / 10.5），`Box` 造只读或可编辑的多行框，`CopyText` 统一「已复制」反馈；覆盖层/提示条的药丸也复用它 9.75pt 的正文字体。
+- **没填 Key**：`TranslationManager.MissingKeyNotice` 是「还没填豆包翻译（火山方舟）的 API Key：托盘右键 → 设置… →「翻译」页填写」，
+  截图翻译用提示条显示它（锚在鼠标旁），翻译窗口在状态行里显示它（`TranslateWithKeyAsync` 抛 `TranslateException("", MissingKeyNotice)`）。
 - **凭证与日志**：`Translate/TranslateCredential.cs` → `%APPDATA%\BobIme\translate-key.txt`；`Translate/TranslateLog.cs` → `%APPDATA%\BobIme\translate.log`（256 KB 轮转 `.old.log`）。
   两者和语音的凭证/日志共用 `CredentialFile` / `FileLog`，各用各的文件名；Key 文件空串即删除，都不在 `settings.json` 里，导出配置、恢复默认、安装包都带不走。
-  日志埋点：截图框选尺寸、识别出字数与摘录（`Clip` 80 字）、翻译成功（目标语言 / 字数 / 源语言 / 耗时）、失败（HTTP 状态、业务码、响应摘录）、异常、没填 Key。
-- **托盘菜单**：「截图翻译」「翻译…」直接调 `BeginScreenshot` / `ShowWindow`，不走设置开关（没填 Key 会提示去填）。
-- 单测在 `tests/BobIme.Core.Tests/TranslateTests.cs`（语言表与归一、自动目标、请求体与限制、响应成功/业务码/畸形/空结果、错误码与 HTTP 状态翻译、
-  OCR 拼词/选优/缩放、凭证文件、日志追加与轮转、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；OCR 引擎、框选层外观和真实豆包请求没有在单测里跑。
+  日志埋点：框选尺寸与发给的模型名、截图翻译成功（尺寸、PNG 大小、块数、tokens、耗时）、返回 0 块、翻译窗口成功（目标语言、字数、tokens、耗时）、失败（HTTP 状态、业务码、截断响应摘录 120 字）、异常、没填 Key；不记 Key 和图片字节。
+- **托盘菜单**：「截图翻译」「翻译…」直接调 `BeginScreenshot` / `ShowWindow`；`Program.RefreshTranslateMenu()` 按 `_settings.TranslateEnabled` 设两项的 `Visible`（`SyncStatus` 里每次刷新），设置里没勾「启用翻译」时托盘菜单里不显示这两项；Key 没填的提示仍留着兜底。
+- 单测在 `tests/BobIme.Core.Tests/TranslateTests.cs`（语言表与归一、自动目标与 `LooksChinese`、提示词、请求体、`ParseChatResponse` 成功/错误信封/畸形/空结果、`ParseBlocks` 围栏/闲话/裸数组/坏块/夹坐标/颜色、`ParseColor`、错误码与 HTTP 状态翻译、`ParseTranslation`、
+  `TranslateLayout` 的坐标换算/字号换算/可画判定/中位色/`FitText`/`WrapLines`/`BlockAt`、凭证文件、日志追加与轮转、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；真实豆包请求、覆盖层和提示条的实际外观靠临时探针验证，不在单测里跑。
 
 ## 退出这条路上谁在问
 

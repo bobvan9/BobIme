@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Text.Json;
 using BobIme.Shell;
 using BobIme.Shell.Interop;
@@ -6,7 +7,7 @@ using BobIme.Shell.Translate;
 
 namespace BobIme.Core.Tests;
 
-/// <summary>翻译里不联网、不碰界面的那几块：豆包翻译协议、OCR 文本整理、凭证和日志文件、设置项与快捷键分发。</summary>
+/// <summary>翻译里不联网、不碰界面的那几块：火山方舟协议、文字块解析、覆盖层排版计算、凭证和日志文件、设置项与快捷键分发。</summary>
 public class TranslateTests
 {
     private const uint A = 0x41;
@@ -61,118 +62,306 @@ public class TranslateTests
     [InlineData("ja", "你好，世界", "ja")]
     [InlineData(" EN ", "你好", "en")]
     [InlineData("bogus", "Hello", "zh")]
-    public void ResolveTarget_AutoSendsChineseToEnglishAndEverythingElseToChinese(string target, string text, string expected) =>
-        Assert.Equal(expected, TranslateProtocol.ResolveTarget(target, text));
+    public void ResolveTextTarget_AutoSendsChineseToEnglishAndEverythingElseToChinese(string target, string text, string expected) =>
+        Assert.Equal(expected, TranslateProtocol.ResolveTextTarget(target, text));
 
-    // ---- 请求体与响应 ----
+    [Theory]
+    [InlineData("你好，世界！", true)]
+    [InlineData("按住右 Alt 说话，松开自动上屏。", true)]
+    [InlineData("こんにちは世界", false)]
+    [InlineData("世界です", false)]
+    [InlineData("안녕하세요 世界", false)]
+    [InlineData("Hello world", false)]
+    [InlineData("12345", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void LooksChinese_NeedsHanAndNoKanaOrHangul(string? text, bool expected) =>
+        Assert.Equal(expected, TranslateProtocol.LooksChinese(text));
+
+    // ---- 提示词 ----
 
     [Fact]
-    public void RequestJson_CarriesTargetAndTextListWithoutSourceLanguage()
+    public void ScreenshotPrompt_FixesTheTargetWordingAndAsksForNormalizedJsonBlocks()
     {
-        var json = TranslateProtocol.BuildRequestJson("en", ["你好，世界", "第二句"]);
+        var english = TranslateProtocol.BuildScreenshotPrompt("en");
+        Assert.Contains("识别图片中所有需要翻译的文字块，翻译成英语。", english);
+        Assert.Contains("\"blocks\"", english);
+        Assert.Contains("\"box\":[l,t,r,b]", english);
+        Assert.Contains("font_size_px", english);
+        Assert.Contains("bg_color", english);
+        Assert.Contains("0-1000", english);
+        Assert.Contains("同一行文字必须是一个块", english);
+        Assert.Contains("已经是目标语言的文字块不要输出", english);
+
+        var auto = TranslateProtocol.BuildScreenshotPrompt("auto");
+        Assert.Contains("如果原文主要是中文就翻译成英文，否则翻译成简体中文", auto);
+        Assert.DoesNotContain("翻译成英语", auto);
+
+        var bogus = TranslateProtocol.BuildScreenshotPrompt("klingon");
+        Assert.Contains("如果原文主要是中文就翻译成英文，否则翻译成简体中文", bogus);
+    }
+
+    [Fact]
+    public void TextSystemPrompt_StatesTheTargetRuleAndForbidsExtras()
+    {
+        var english = TranslateProtocol.BuildTextSystemPrompt("en");
+        Assert.Contains("把用户发来的文字翻译成英语", english);
+        Assert.Contains("只输出译文", english);
+        Assert.Contains("不要解释", english);
+
+        var auto = TranslateProtocol.BuildTextSystemPrompt("auto");
+        Assert.Contains("如果原文主要是中文就翻译成英文，否则翻译成简体中文", auto);
+
+        var bogus = TranslateProtocol.BuildTextSystemPrompt("klingon");
+        Assert.Contains("如果原文主要是中文就翻译成英文，否则翻译成简体中文", bogus);
+    }
+
+    // ---- 请求体 ----
+
+    [Fact]
+    public void VisionRequest_CarriesModelThinkingOffJsonModeImageDataAndPrompt()
+    {
+        var json = TranslateProtocol.BuildVisionRequestJson("提示词", "data:image/png;base64,AAAA");
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
 
-        Assert.Equal("en", root.GetProperty("target_language").GetString());
-        Assert.Equal(["你好，世界", "第二句"], root.GetProperty("text_list").EnumerateArray().Select(e => e.GetString()!));
-        Assert.False(root.TryGetProperty("source_language", out _));
+        Assert.Equal(TranslateProtocol.VisionModel, root.GetProperty("model").GetString());
+        Assert.Equal("disabled", root.GetProperty("thinking").GetProperty("type").GetString());
+        Assert.Equal("json_object", root.GetProperty("response_format").GetProperty("type").GetString());
+        var message = root.GetProperty("messages")[0];
+        Assert.Equal("user", message.GetProperty("role").GetString());
+        var content = message.GetProperty("content");
+        Assert.Equal("image_url", content[0].GetProperty("type").GetString());
+        Assert.Equal("data:image/png;base64,AAAA", content[0].GetProperty("image_url").GetProperty("url").GetString());
+        Assert.Equal("text", content[1].GetProperty("type").GetString());
+        Assert.Equal("提示词", content[1].GetProperty("text").GetString());
+        Assert.Contains("提示词", json);
+    }
+
+    [Fact]
+    public void TextRequest_SendsSystemAndUserMessagesWithThinkingOff()
+    {
+        var json = TranslateProtocol.BuildTextRequestJson("你是翻译引擎。", "你好，世界");
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        Assert.Equal(TranslateProtocol.TextModel, root.GetProperty("model").GetString());
+        Assert.Equal("disabled", root.GetProperty("thinking").GetProperty("type").GetString());
+        Assert.False(root.TryGetProperty("response_format", out _));
+        var messages = root.GetProperty("messages");
+        Assert.Equal("system", messages[0].GetProperty("role").GetString());
+        Assert.Equal("你是翻译引擎。", messages[0].GetProperty("content").GetString());
+        Assert.Equal("user", messages[1].GetProperty("role").GetString());
+        Assert.Equal("你好，世界", messages[1].GetProperty("content").GetString());
         Assert.Contains("你好，世界", json);
     }
 
-    [Fact]
-    public void RequestJson_RefusesEmptyOrTooManyTexts()
-    {
-        Assert.Throws<ArgumentException>(() => TranslateProtocol.BuildRequestJson("en", []));
-        Assert.Throws<ArgumentException>(() =>
-            TranslateProtocol.BuildRequestJson("en", Enumerable.Repeat("x", TranslateProtocol.MaxTextCount + 1).ToArray()));
-
-        var full = TranslateProtocol.BuildRequestJson("en", Enumerable.Repeat("x", TranslateProtocol.MaxTextCount).ToArray());
-        Assert.Contains("text_list", full);
-    }
+    // ---- 回复信封 ----
 
     [Fact]
-    public void ParseResponse_ReadsAndTrimsTheFirstTranslation()
+    public void ParseChatResponse_ReadsContentAndTokenUsage()
     {
-        var reply = TranslateProtocol.ParseResponse("""
-            {"code": 20000000, "message": "ok", "data": {"translation_list": [{"translation": "  Hello, world  ", "detected_source_language": "zh"}]}}
+        var reply = TranslateProtocol.ParseChatResponse("""
+            {"choices":[{"message":{"role":"assistant","content":"Hello, world"}}],"usage":{"prompt_tokens":70,"completion_tokens":19,"total_tokens":89}}
             """);
 
-        Assert.Equal("Hello, world", reply.Translation);
-        Assert.Equal("zh", reply.DetectedSourceLanguage);
+        Assert.Equal("Hello, world", reply.Content);
+        Assert.Equal(70, reply.PromptTokens);
+        Assert.Equal(19, reply.CompletionTokens);
     }
 
     [Fact]
-    public void ParseResponse_MissingOrBlankDetectedLanguage_IsNull()
+    public void ParseChatResponse_MissingUsage_IsZero()
     {
-        var missing = TranslateProtocol.ParseResponse(
-            """{"code": 20000000, "data": {"translation_list": [{"translation": "你好"}]}}""");
-        Assert.Equal("你好", missing.Translation);
-        Assert.Null(missing.DetectedSourceLanguage);
+        var reply = TranslateProtocol.ParseChatResponse("""{"choices":[{"message":{"content":"你好"}}]}""");
 
-        var blank = TranslateProtocol.ParseResponse(
-            """{"code": 20000000, "data": {"translation_list": [{"translation": "你好", "detected_source_language": ""}]}}""");
-        Assert.Null(blank.DetectedSourceLanguage);
+        Assert.Equal("你好", reply.Content);
+        Assert.Equal(0, reply.PromptTokens);
+        Assert.Equal(0, reply.CompletionTokens);
     }
 
     [Theory]
-    [InlineData(45000001, "参数不对")]
-    [InlineData(45000130, "太长")]
-    [InlineData(55000001, "内部出错")]
-    [InlineData(55000999, "内部出错")]
-    [InlineData(12345, "豆包翻译失败")]
-    public void ParseResponse_ServerErrorCode_BecomesTranslateException(int code, string expected)
+    [InlineData("""{"choices":[{"message":{"content":"   "}}]}""")]
+    [InlineData("""{"choices":[{"message":{}}]}""")]
+    public void ParseChatResponse_BlankOrMissingContent_IsAnEmptyResult(string json)
     {
-        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseResponse(
-            $$"""{"code": {{code}}, "message": "detail"}"""));
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseChatResponse(json));
 
-        Assert.Equal(code, error.Code);
-        Assert.Contains(expected, error.Message);
-        Assert.Contains("（detail）", error.Message);
-    }
-
-    [Fact]
-    public void ParseResponse_ResourceNotGranted_SaysServiceNotOpened()
-    {
-        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseResponse(
-            """{"code": 55000000, "message": "[resource_id=volc.speech.mt] requested resource not granted"}"""));
-
-        Assert.Equal(55000000, error.Code);
-        Assert.Contains("没有开通机器翻译服务", error.Message);
-        Assert.DoesNotContain("内部出错", error.Message);
-    }
-
-    [Fact]
-    public void ParseResponse_MissingCode_IsAFailureNotASuccess()
-    {
-        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseResponse(
-            """{"data": {"translation_list": [{"translation": "x"}]}}"""));
-
-        Assert.Equal(0, error.Code);
-        Assert.Contains("豆包翻译失败", error.Message);
+        Assert.Equal("", error.Code);
+        Assert.Contains("空结果", error.Message);
     }
 
     [Theory]
     [InlineData("not json at all")]
     [InlineData("[]")]
     [InlineData("\"just a string\"")]
-    [InlineData("""{"code": 20000000, "data": {"translation_list": ["oops"]}}""")]
-    public void ParseResponse_UnreadableShape_IsReported(string json)
+    [InlineData("""{"id":"x"}""")]
+    [InlineData("""{"choices":[]}""")]
+    [InlineData("""{"choices":[{"message":"oops"}]}""")]
+    public void ParseChatResponse_UnreadableShape_IsReported(string json)
     {
-        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseResponse(json));
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseChatResponse(json));
 
-        Assert.Equal(0, error.Code);
+        Assert.Equal("", error.Code);
         Assert.Contains("看不懂", error.Message);
     }
 
-    [Theory]
-    [InlineData("""{"code": 20000000, "data": {"translation_list": []}}""")]
-    [InlineData("""{"code": 20000000, "data": {"translation_list": [{"translation": "   "}]}}""")]
-    public void ParseResponse_BlankOrEmptyTranslationList_IsAnEmptyResult(string json)
+    [Fact]
+    public void ParseChatResponse_ErrorEnvelope_KeepsCodeAndExplains()
     {
-        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseResponse(json));
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseChatResponse(
+            """{"error":{"code":"AuthenticationError","message":"The API key in the request is invalid."}}"""));
 
-        Assert.Equal(0, error.Code);
+        Assert.Equal("AuthenticationError", error.Code);
+        Assert.Contains("API Key", error.Message);
+    }
+
+    [Fact]
+    public void ParseChatResponse_ModelNotOpened_SaysModelNotOpened()
+    {
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseChatResponse(
+            """{"error":{"code":"InvalidEndpointOrModel.NotFound","message":"The model or endpoint doubao-seed-2-0-lite-260428 does not exist or you do not have access to it."}}"""));
+
+        Assert.Equal("InvalidEndpointOrModel.NotFound", error.Code);
+        Assert.Contains("没有开通豆包模型", error.Message);
+        Assert.Contains(TranslateProtocol.VisionModel, error.Message);
+    }
+
+    [Fact]
+    public void ParseChatResponse_ErrorEnvelope_RateLimitSaysTryLater()
+    {
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseChatResponse(
+            """{"error":{"code":"RateLimitExceeded.EndpointRPMExceeded","message":"rpm limit"}}"""));
+
+        Assert.Equal("RateLimitExceeded.EndpointRPMExceeded", error.Code);
+        Assert.Contains("频繁", error.Message);
+    }
+
+    // ---- 文字块解析 ----
+
+    [Fact]
+    public void ParseBlocks_ReadsCleanJsonBlocksWithAllFields()
+    {
+        var blocks = TranslateProtocol.ParseBlocks("""
+            {"blocks":[
+              {"box":[32,91,204,208],"text":"按住右 Alt 说话","translation":"Hold the right Alt key to talk","color":"#1F2A3B","font_size_px":81,"bold":true,"bg_color":"#fafafa"},
+              {"box":[0,0,10,10],"text":"确定","translation":"OK"}
+            ]}
+            """);
+
+        Assert.Equal(2, blocks.Count);
+        var first = blocks[0];
+        Assert.Equal(32, first.Left);
+        Assert.Equal(91, first.Top);
+        Assert.Equal(204, first.Right);
+        Assert.Equal(208, first.Bottom);
+        Assert.Equal("按住右 Alt 说话", first.Text);
+        Assert.Equal("Hold the right Alt key to talk", first.Translation);
+        Assert.Equal(Color.FromArgb(255, 0x1F, 0x2A, 0x3B), first.TextColor);
+        Assert.Equal(81f, first.FontSizePx);
+        Assert.True(first.Bold);
+        Assert.Equal(Color.FromArgb(255, 0xFA, 0xFA, 0xFA), first.BackgroundColor);
+
+        var second = blocks[1];
+        Assert.Null(second.TextColor);
+        Assert.Null(second.BackgroundColor);
+        Assert.Equal(0f, second.FontSizePx);
+        Assert.False(second.Bold);
+    }
+
+    [Fact]
+    public void ParseBlocks_ToleratesFencesProseAndBareArrays()
+    {
+        var fenced = TranslateProtocol.ParseBlocks("""
+            ```json
+            {"blocks":[{"box":[1,2,300,400],"text":"a","translation":"b"}]}
+            ```
+            """);
+        Assert.Single(fenced);
+
+        var prose = TranslateProtocol.ParseBlocks("""好的，这是结果：{"blocks":[{"box":[1,2,300,400],"text":"a","translation":"b"}]} 希望有用。""");
+        Assert.Single(prose);
+
+        var bare = TranslateProtocol.ParseBlocks("""[{"box":[1,2,300,400],"text":"a","translation":"b"}]""");
+        Assert.Single(bare);
+    }
+
+    [Fact]
+    public void ParseBlocks_EmptyBlocksArray_IsAnEmptyList()
+    {
+        Assert.Empty(TranslateProtocol.ParseBlocks("""{"blocks":[]}"""));
+        Assert.Empty(TranslateProtocol.ParseBlocks("[]"));
+    }
+
+    [Theory]
+    [InlineData("no json here")]
+    [InlineData("{broken")]
+    [InlineData("""{"result":"none"}""")]
+    [InlineData("""{"blocks":"oops"}""")]
+    [InlineData("""[{"box":[1,2,300,400],"text":"a","translation":"b"}""")]
+    public void ParseBlocks_UnreadableContent_IsReported(string content)
+    {
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseBlocks(content));
+
+        Assert.Equal("", error.Code);
+        Assert.Contains("看不懂", error.Message);
+    }
+
+    [Fact]
+    public void ParseBlocks_SkipsBadEntriesAndClampsCoordinates()
+    {
+        var blocks = TranslateProtocol.ParseBlocks("""
+            {"blocks":[
+              {"box":[10,10,20],"text":"bad len","translation":"x"},
+              {"box":[100,100,50,200],"text":"reversed","translation":"x"},
+              {"box":[1,2,3,4],"text":"","translation":"x"},
+              {"box":[1,2,3,4],"text":"x","translation":"   "},
+              "not an object",
+              {"box":[-50,-20,1500,2500],"text":"clamp","translation":"clamped","font_size_px":-3,"bold":"yes","color":"red"}
+            ]}
+            """);
+
+        var block = Assert.Single(blocks);
+        Assert.Equal(0, block.Left);
+        Assert.Equal(0, block.Top);
+        Assert.Equal(1000, block.Right);
+        Assert.Equal(1000, block.Bottom);
+        Assert.Equal("clamp", block.Text);
+        Assert.Equal("clamped", block.Translation);
+        Assert.Equal(0f, block.FontSizePx);
+        Assert.False(block.Bold);
+        Assert.Null(block.TextColor);
+    }
+
+    [Fact]
+    public void ParseBlocks_KeepsIdentityBlocksForTheLayoutToFilter()
+    {
+        var blocks = TranslateProtocol.ParseBlocks("""{"blocks":[{"box":[1,2,300,400],"text":"OK","translation":"OK"}]}""");
+
+        Assert.Single(blocks);
+        Assert.True(TranslateLayout.IsNoOp(blocks[0]));
+    }
+
+    [Fact]
+    public void ParseTranslation_TrimsAndRejectsBlank()
+    {
+        Assert.Equal("Hello", TranslateProtocol.ParseTranslation("  Hello \n"));
+
+        var error = Assert.Throws<TranslateException>(() => TranslateProtocol.ParseTranslation(" \r\n "));
         Assert.Contains("空结果", error.Message);
+    }
+
+    [Fact]
+    public void ParseColor_ReadsSixAndThreeDigitHexAndRejectsJunk()
+    {
+        Assert.Equal(Color.FromArgb(255, 0x1F, 0x2A, 0x3B), TranslateProtocol.ParseColor("#1F2a3B"));
+        Assert.Equal(Color.FromArgb(255, 0x11, 0x22, 0x33), TranslateProtocol.ParseColor("112233"));
+        Assert.Equal(Color.FromArgb(255, 0xAA, 0xBB, 0xCC), TranslateProtocol.ParseColor("#abc"));
+        Assert.Null(TranslateProtocol.ParseColor(null));
+        Assert.Null(TranslateProtocol.ParseColor("  "));
+        Assert.Null(TranslateProtocol.ParseColor("red"));
+        Assert.Null(TranslateProtocol.ParseColor("#12345"));
+        Assert.Null(TranslateProtocol.ParseColor("#GGGGGG"));
     }
 
     // ---- 错误提示 ----
@@ -180,121 +369,247 @@ public class TranslateTests
     [Fact]
     public void ErrorHint_AppendsShortDetailButDropsLongOrBlank()
     {
-        Assert.Equal("豆包翻译失败", TranslateErrors.Describe(12345));
-        Assert.Contains("（细节）", TranslateErrors.Describe(12345, " 细节 "));
-        Assert.DoesNotContain("（", TranslateErrors.Describe(12345, new string('x', 161)));
-        Assert.DoesNotContain("（", TranslateErrors.Describe(12345, "   "));
+        Assert.Equal("豆包翻译失败", TranslateErrors.Describe("SomeCode"));
+        Assert.Contains("（细节）", TranslateErrors.Describe("SomeCode", " 细节 "));
+        Assert.DoesNotContain("（", TranslateErrors.Describe("SomeCode", new string('x', 161)));
+        Assert.DoesNotContain("（", TranslateErrors.Describe("SomeCode", "   "));
+        Assert.Equal("豆包翻译失败", TranslateErrors.Describe("", null));
+    }
+
+    [Theory]
+    [InlineData("ModelNotOpen", "没有开通豆包模型")]
+    [InlineData("InvalidEndpointOrModel.NotFound", "没有开通豆包模型")]
+    [InlineData("AuthenticationError", "拒绝了 API Key")]
+    [InlineData("AccessDenied", "拒绝了 API Key")]
+    [InlineData("RateLimitExceeded", "频繁")]
+    public void ErrorHint_MapsArkCodesToActionableChinese(string code, string expected) =>
+        Assert.Contains(expected, TranslateErrors.Describe(code, null));
+
+    [Fact]
+    public void ErrorHint_DetailAloneCanTriggerModelNotOpenedOrBadKey()
+    {
+        var model = TranslateErrors.Describe("UnknownError", "The requested model does not exist or you do not have access to it.");
+        Assert.Contains("没有开通豆包模型", model);
+        Assert.Contains(TranslateProtocol.VisionModel, model);
+
+        var key = TranslateErrors.Describe("", "Invalid API key");
+        Assert.Contains("拒绝了 API Key", key);
     }
 
     [Theory]
     [InlineData(401, "API Key")]
     [InlineData(403, "API Key")]
-    [InlineData(404, "机器翻译")]
+    [InlineData(404, "找不到这个模型")]
     [InlineData(429, "频繁")]
     [InlineData(500, "HTTP 500")]
+    [InlineData(503, "HTTP 503")]
     [InlineData(418, "HTTP 418")]
     public void HttpStatus_IsTranslatedToAChineseHint(int status, string expected) =>
         Assert.Contains(expected, TranslateErrors.DescribeHttpStatus(status));
 
-    // ---- OCR 文本整理 ----
+    // ---- 覆盖层排版计算 ----
+
+    private static SizeF FakeMeasure(string s, float px) => new(s.Length * px * 0.6f, px * 1.3f);
 
     [Fact]
-    public void LooksChinese_NeedsHanAndNoKanaOrHangul()
+    public void BlockToPixelRect_ScalesNormalizedBoxToTheImage()
     {
-        Assert.True(OcrText.LooksChinese("你好，世界！"));
-        Assert.False(OcrText.LooksChinese("こんにちは世界"));
-        Assert.False(OcrText.LooksChinese("안녕하세요 世界"));
-        Assert.False(OcrText.LooksChinese("Hello world"));
-        Assert.False(OcrText.LooksChinese(""));
+        var block = new TranslateBlock(100, 250, 500, 750, "a", "b", null, 0, false, null);
+
+        var rect = block.ToPixelRect(new Size(200, 400));
+
+        Assert.Equal(20f, rect.X, 3);
+        Assert.Equal(100f, rect.Y, 3);
+        Assert.Equal(80f, rect.Width, 3);
+        Assert.Equal(200f, rect.Height, 3);
     }
 
     [Fact]
-    public void JoinWords_DropsSpacesBetweenCjkAndKeepsThemBetweenLatinWords()
+    public void StartFontPx_TreatsModelFontSizeAsNormalizedHeight()
     {
-        Assert.Equal("你好世界", OcrText.JoinWords(["你", "好", "世", "界"]));
-        Assert.Equal("Hello world", OcrText.JoinWords(["Hello", "world"]));
-        Assert.Equal("Hello world你好世界ok", OcrText.JoinWords(["Hello", "world", "你好", "世界", "ok"]));
-        Assert.Equal("a b", OcrText.JoinWords(["  ", "a", " ", "b"]));
-        Assert.Equal("", OcrText.JoinWords([]));
+        // 720×220 的图：模型报 81，按 0-1000 归一化高度换算是 17.82px（实测字约 20px）。
+        var block = new TranslateBlock(0, 0, 500, 200, "a", "b", null, 81, false, null);
+
+        Assert.Equal(81 * 220 / 1000f, TranslateLayout.StartFontPx(block, new Size(720, 220)), 3);
     }
 
     [Fact]
-    public void Compose_JoinsLinesWithNewlinesAndSkipsBlankOnes()
+    public void StartFontPx_FallsBackToBoxHeightWhenMissingOrClampedByBox()
     {
-        var text = OcrText.Compose([
-            ["Hello", "world"],
-            ["   "],
-            ["你好", "世界"],
-        ]);
+        var image = new Size(1000, 1000);
+        var noSize = new TranslateBlock(0, 0, 500, 80, "a", "b", null, 0, false, null);
+        Assert.Equal(80f, TranslateLayout.StartFontPx(noSize, image), 3);
 
-        Assert.Equal("Hello world\n你好世界", text);
-        Assert.Equal("", OcrText.Compose([]));
+        var huge = new TranslateBlock(0, 0, 500, 30, "a", "b", null, 300, false, null);
+        Assert.Equal(30f, TranslateLayout.StartFontPx(huge, image), 3);
     }
 
     [Fact]
-    public void ChooseBest_PrefersTheReadingWithKana()
+    public void StartFontPx_TreatsSmallValuesAsRawPixelsOrFallsBackToTheMinimum()
     {
-        var best = OcrText.ChooseBest([
-            new OcrReading("zh-Hans-CN", "你好世界，今天天气不错"),
-            new OcrReading("ja-JP", "こんにちは世界"),
-            new OcrReading("en-US", "Hello world"),
-        ]);
+        // 图高 300、报 8：按归一化只有 2.4px，不像；而 8 落在 [6.5, 框高] 里，当像素用。
+        var raw = new TranslateBlock(0, 0, 500, 133, "a", "b", null, 8, false, null);
+        Assert.Equal(8f, TranslateLayout.StartFontPx(raw, new Size(1000, 300)), 3);
 
-        Assert.Equal("こんにちは世界", best);
+        // 报 1：既不到下限也不像一个像素字号，给最小可读字号。
+        var tiny = new TranslateBlock(0, 0, 500, 133, "a", "b", null, 1, false, null);
+        Assert.Equal(TranslateLayout.MinFitFontPx, TranslateLayout.StartFontPx(tiny, new Size(1000, 300)), 3);
     }
 
     [Fact]
-    public void ChooseBest_AmongKanaReadings_TakesTheOneWithMoreKana()
+    public void IsDrawable_FiltersIdentityTinyBoxesAndTinyFonts()
     {
-        var best = OcrText.ChooseBest([
-            new OcrReading("ja-JP", "世界です"),
-            new OcrReading("en-US", "こんにちは"),
-        ]);
+        var image = new Size(1000, 1000);
+        var normal = new TranslateBlock(10, 10, 300, 150, "你好", "Hello", null, 60, false, null);
+        var same = new TranslateBlock(10, 10, 300, 150, " OK ", "ok", null, 60, false, null);
+        var tinyBox = new TranslateBlock(0, 0, 3, 300, "你好", "Hello", null, 60, false, null);
+        var tinyFont = new TranslateBlock(10, 10, 300, 150, "你好", "Hello", null, 8, false, null);
 
-        Assert.Equal("こんにちは", best);
+        Assert.True(TranslateLayout.IsDrawable(normal, image));
+        Assert.False(TranslateLayout.IsDrawable(same, image));
+        Assert.False(TranslateLayout.IsDrawable(tinyBox, image));
+        Assert.False(TranslateLayout.IsDrawable(tinyFont, image));
+
+        var drawable = TranslateLayout.Drawable([normal, same, tinyBox, tinyFont], image);
+        Assert.Single(drawable);
+        Assert.Same(normal, drawable[0]);
     }
 
     [Fact]
-    public void ChooseBest_OtherwisePrefersTheReadingWithMoreCjk()
+    public void MedianColor_TakesThePerChannelMedian()
     {
-        var best = OcrText.ChooseBest([
-            new OcrReading("en-US", "你好世"),
-            new OcrReading("zh-Hans-CN", "你好世界"),
-        ]);
-
-        Assert.Equal("你好世界", best);
+        Assert.Equal(Color.White.ToArgb(), TranslateLayout.MedianColor([]).ToArgb());
+        Assert.Equal(Color.FromArgb(255, 20, 40, 60).ToArgb(), TranslateLayout.MedianColor([
+            Color.FromArgb(255, 10, 0, 100),
+            Color.FromArgb(255, 20, 40, 60),
+            Color.FromArgb(255, 30, 80, 0),
+        ]).ToArgb());
+        Assert.Equal(Color.FromArgb(255, 15, 30, 50).ToArgb(), TranslateLayout.MedianColor([
+            Color.FromArgb(255, 10, 20, 40),
+            Color.FromArgb(255, 20, 40, 60),
+        ]).ToArgb());
     }
 
     [Fact]
-    public void ChooseBest_PureLatinText_PrefersTheNonChineseEngineEvenIfShorter()
+    public void SampleBackground_ReadsTheMedianOfTheRingJustOutsideTheBox()
     {
-        var best = OcrText.ChooseBest([
-            new OcrReading("zh-Hans-CN", "Hello world!!! (junk from the chinese engine)"),
-            new OcrReading("en-US", "Hello world"),
-        ]);
+        using var bitmap = new Bitmap(40, 40);
+        using (var g = Graphics.FromImage(bitmap))
+        {
+            g.Clear(Color.FromArgb(255, 240, 240, 240));
+            using var inner = new SolidBrush(Color.FromArgb(255, 0, 0, 0));
+            g.FillRectangle(inner, 10, 10, 20, 20);
+        }
 
-        Assert.Equal("Hello world", best);
-    }
+        var ring = TranslateLayout.SampleBackground(bitmap, new Rectangle(10, 10, 20, 20));
+        Assert.Equal(Color.FromArgb(255, 240, 240, 240), ring);
 
-    [Fact]
-    public void ChooseBest_OnlyChineseEngineOrBlankReadings_FallsBackGracefully()
-    {
-        Assert.Equal("Hello", OcrText.ChooseBest([new OcrReading("zh-Hans-CN", "Hello")]));
-        Assert.Equal("", OcrText.ChooseBest([new OcrReading("en-US", "  "), new OcrReading("zh-Hans-CN", "")]));
-        Assert.Equal("", OcrText.ChooseBest([]));
+        // 框把整张小图盖满、扩不出圈：采不到样，返回 null 让调用方退到模型报的 bg_color。
+        using var sliver = new Bitmap(2, 2);
+        Assert.Null(TranslateLayout.SampleBackground(sliver, new Rectangle(0, 0, 2, 2)));
     }
 
     [Theory]
-    [InlineData(400, 300, 10000, 3.0)]
-    [InlineData(500, 500, 10000, 3.0)]
-    [InlineData(501, 300, 10000, 2.0)]
-    [InlineData(1200, 800, 10000, 2.0)]
-    [InlineData(1201, 800, 10000, 1.0)]
-    [InlineData(500, 500, 1000, 2.0)]
-    [InlineData(0, 300, 10000, 1.0)]
-    [InlineData(300, -5, 10000, 1.0)]
-    public void ScaleFor_UpscalesSmallCropsAndCapsAtTheEngineLimit(int width, int height, int max, double expected) =>
-        Assert.Equal(expected, OcrText.ScaleFor(width, height, max), 3);
+    [InlineData(255, 255, 255, 0, 0, 0)]
+    [InlineData(0, 0, 0, 255, 255, 255)]
+    [InlineData(30, 30, 30, 255, 255, 255)]
+    [InlineData(240, 240, 240, 0, 0, 0)]
+    public void ContrastColor_PicksBlackOnLightAndWhiteOnDark(int r, int g, int b, int er, int eg, int eb) =>
+        Assert.Equal(Color.FromArgb(255, er, eg, eb).ToArgb(), TranslateLayout.ContrastColor(Color.FromArgb(255, r, g, b)).ToArgb());
+
+    [Fact]
+    public void FitText_KeepsTheStartSizeWhenItAlreadyFits()
+    {
+        var fit = TranslateLayout.FitText("Hello", new SizeF(400, 60), 20, FakeMeasure);
+
+        Assert.True(fit.Fits);
+        Assert.Equal(20f, fit.FontPx, 3);
+        Assert.Equal(["Hello"], fit.Lines);
+    }
+
+    [Fact]
+    public void FitText_ShrinksToTheLargestSizeThatFitsOnOneLine()
+    {
+        // "Hello world" 11 个字符，宽 11×0.6×px；框宽 100 → 字号上限 100/(11×0.6) ≈ 15.15px（框高 22 放不下两行）。
+        var fit = TranslateLayout.FitText("Hello world", new SizeF(100, 22), 20, FakeMeasure);
+
+        Assert.True(fit.Fits);
+        Assert.Equal(["Hello world"], fit.Lines);
+        Assert.InRange(fit.FontPx, 14.95f, 100f / (11 * 0.6f));
+    }
+
+    [Fact]
+    public void FitText_WrapsUpToTwoLinesAndShrinksForTheHeight()
+    {
+        // 框 70×40：20px 时一行只放得下 5 个字符，折成三行放不下；缩到两行（"Hello" / "world"）后受行高限制，
+        // 两行高 2×1.3×px ≤ 40.5 → 字号上限 40.5/2.6 ≈ 15.58px。
+        var fit = TranslateLayout.FitText("Hello world", new SizeF(70, 40), 20, FakeMeasure);
+
+        Assert.True(fit.Fits);
+        Assert.Equal(["Hello", "world"], fit.Lines);
+        Assert.InRange(fit.FontPx, 15.3f, 40.5f / 2.6f);
+    }
+
+    [Fact]
+    public void FitText_TinyBox_ReportsNotFittingAndTruncatesToMaxLines()
+    {
+        var two = TranslateLayout.FitText("Hello world", new SizeF(30, 8), 20, FakeMeasure);
+        Assert.False(two.Fits);
+        Assert.Equal(TranslateLayout.MinFitFontPx, two.FontPx, 3);
+        Assert.Equal(["Hello", "world"], two.Lines);
+
+        var three = TranslateLayout.FitText("one two three", new SizeF(20, 8), 20, FakeMeasure);
+        Assert.False(three.Fits);
+        Assert.Equal(["one", "two"], three.Lines);
+    }
+
+    [Fact]
+    public void WrapLines_BreaksAtWordBoundariesAndDropsLeadingSpaces()
+    {
+        // px=10 时字符宽 6：一行 8 个字符，"one two"（7 字符）再加 " three" 就超宽。
+        var lines = TranslateLayout.WrapLines("  one two three  ", 50, 10, FakeMeasure);
+
+        Assert.Equal(["one two", "three"], lines);
+    }
+
+    [Fact]
+    public void WrapLines_BreaksChineseBetweenCharacters()
+    {
+        // 每字约 6 宽，一行 5 个字。
+        var lines = TranslateLayout.WrapLines("你好世界大家好", 31, 10, FakeMeasure);
+
+        Assert.Equal(["你好世界大", "家好"], lines);
+    }
+
+    [Fact]
+    public void WrapLines_SplitsAWordWiderThanTheWholeLine()
+    {
+        // 单字符宽 6，一行 4 个字符。
+        var lines = TranslateLayout.WrapLines("abcdefghij", 24, 10, FakeMeasure);
+
+        Assert.Equal(["abcd", "efgh", "ij"], lines);
+    }
+
+    [Fact]
+    public void WrapLines_KeepsExplicitLineBreaks()
+    {
+        var lines = TranslateLayout.WrapLines("第一行\n第二行", 200, 10, FakeMeasure);
+
+        Assert.Equal(["第一行", "第二行"], lines);
+    }
+
+    [Fact]
+    public void BlockAt_ReturnsTheTopmostBlockUnderThePoint()
+    {
+        var image = new Size(1000, 1000);
+        var lower = new TranslateBlock(100, 100, 500, 500, "a", "b", null, 0, false, null);
+        var upper = new TranslateBlock(200, 200, 400, 400, "c", "d", null, 0, false, null);
+        IReadOnlyList<TranslateBlock> blocks = [lower, upper];
+
+        Assert.Equal(1, TranslateLayout.BlockAt(blocks, image, new Point(300, 300)));
+        Assert.Equal(0, TranslateLayout.BlockAt(blocks, image, new Point(150, 150)));
+        Assert.Equal(-1, TranslateLayout.BlockAt(blocks, image, new Point(600, 600)));
+    }
 
     // ---- 凭证文件 ----
 

@@ -8,12 +8,12 @@ namespace BobIme.Shell.Translate;
 /// 翻译的总调度：快捷键判定在钩子线程，截图框选、调豆包、弹窗都在界面线程。
 /// 两个入口：截图翻译（<see cref="BeginScreenshot"/>）和翻译窗口（<see cref="ShowWindow"/>），
 /// 设置页的开关和快捷键通过 <see cref="Configure"/> 接上；托盘菜单也能直接调这两个入口。
-/// 截图框选层和翻译结果窗挂到钩子的临时放行名单上：它们在前台时按键全交给窗口自己（只读窗口，不用输入法）；
+/// 截图框选层、译文覆盖层和提示条挂到钩子的临时放行名单上：它们在前台时按键全交给窗口自己（只读，不用输入法）；
 /// 翻译窗口不放行，里面还要用输入法打字。
 /// </summary>
 internal sealed class TranslationManager : IDisposable
 {
-    public const string MissingKeyNotice = "还没填豆包翻译的 API Key：托盘右键 → 设置… →「翻译」页填写";
+    public const string MissingKeyNotice = "还没填豆包翻译（火山方舟）的 API Key：托盘右键 → 设置… →「翻译」页填写";
 
     private readonly Action<Action> _post;
     private readonly LowLevelKeyboardHook _hook;
@@ -31,13 +31,16 @@ internal sealed class TranslationManager : IDisposable
     private ScreenshotOverlayForm? _overlay;
     private nint _overlayHandle;
     private Bitmap? _overlayShot;
-    private TranslateResultForm? _result;
+    private TranslateOverlayForm? _resultOverlay;
+    private nint _resultOverlayHandle;
+    private TranslateNoticeForm? _notice;
+    private nint _noticeHandle;
     private CancellationTokenSource? _pendingShot;
     private TranslateForm? _window;
     private bool _disposed;
 
     /// <param name="post">把活儿派回界面线程。</param>
-    /// <param name="hook">给截图框选层、翻译结果窗挂临时放行。</param>
+    /// <param name="hook">给截图框选层、译文覆盖层和提示条挂临时放行。</param>
     /// <param name="prepare">弹窗前在界面线程上收个尾（收起候选窗、清掉组合、取消语音），参数是原因。</param>
     public TranslationManager(Action<Action> post, LowLevelKeyboardHook hook, Action<string> prepare)
     {
@@ -105,7 +108,7 @@ internal sealed class TranslationManager : IDisposable
         if (_apiKey.Length == 0)
         {
             TranslateLog.Write("截图翻译失败：没有填 API Key");
-            ShowError(MissingKeyNotice);
+            ShowNotice(MissingKeyNotice, error: true, anchor: null);
             return;
         }
 
@@ -117,7 +120,7 @@ internal sealed class TranslationManager : IDisposable
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or ExternalException)
         {
             TranslateLog.Write($"截图翻译失败：截屏出错 {ex.Message}");
-            ShowError($"截屏失败：{ex.Message}");
+            ShowNotice($"截屏失败：{ex.Message}", error: true, anchor: null);
             return;
         }
 
@@ -174,8 +177,8 @@ internal sealed class TranslationManager : IDisposable
             EndOverlay(_overlay, close: true);
         }
 
-        _result?.Close();
-        _result = null;
+        CloseResultOverlay();
+        CloseNotice();
         _window?.Close();
         _window = null;
     }
@@ -184,10 +187,10 @@ internal sealed class TranslationManager : IDisposable
     {
         if (_apiKey.Length == 0)
         {
-            throw new TranslateException(0, MissingKeyNotice);
+            throw new TranslateException("", MissingKeyNotice);
         }
 
-        return await DoubaoTranslateClient.TranslateAsync(text, target, _apiKey, "翻译窗口", ct);
+        return await DoubaoTranslateClient.TranslateTextAsync(text, target, _apiKey, "翻译窗口", ct);
     }
 
     private void OnOverlaySelected(ScreenshotOverlayForm overlay, Rectangle region)
@@ -203,10 +206,11 @@ internal sealed class TranslationManager : IDisposable
             }
         }
 
+        var screenRegion = overlay.RectangleToScreen(region);
         EndOverlay(overlay, close: true);
         if (crop is not null)
         {
-            _ = RunScreenshotTranslationAsync(crop);
+            _ = RunScreenshotTranslationAsync(crop, screenRegion);
         }
     }
 
@@ -234,61 +238,66 @@ internal sealed class TranslationManager : IDisposable
         }
     }
 
-    private async Task RunScreenshotTranslationAsync(Bitmap crop)
+    private async Task RunScreenshotTranslationAsync(Bitmap crop, Rectangle screenRegion)
     {
         _pendingShot?.Cancel();
         var cts = new CancellationTokenSource();
         _pendingShot = cts;
-        var result = EnsureResult();
-        result.BeginProgress("正在识别文字…");
-        Present(result);
-        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，开始识别文字");
+        CloseResultOverlay();
+        ShowNotice("正在翻译…", error: false, screenRegion);
+        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，发给 {TranslateProtocol.VisionModel}");
+        Bitmap? owned = crop;
         try
         {
-            var text = await Task.Run(() => ScreenOcr.RecognizeAsync(crop, cts.Token), cts.Token);
+            var blocks = await Task.Run(() => DoubaoTranslateClient.TranslateScreenshotAsync(crop, _target, _apiKey, cts.Token), cts.Token);
             if (!ReferenceEquals(_pendingShot, cts))
             {
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(text))
+            var drawable = TranslateLayout.Drawable(blocks, crop.Size);
+            if (drawable.Count == 0)
             {
-                TranslateLog.Write("截图翻译：没有识别到文字");
-                result.ShowError("没有识别到文字：请重新框选一块带文字的区域。");
+                TranslateLog.Write($"截图翻译：模型返回 {blocks.Count} 块，没有可画的（已是目标语言、字太小或译文和原文一样）");
+                CloseNotice();
+                ShowNotice("没有找到需要翻译的文字：可能已经是目标语言，或者字太小了。", error: true, screenRegion);
                 return;
             }
 
-            TranslateLog.Write($"截图翻译：识别出 {text.Length} 字：{TranslateLog.Clip(text)}");
-            result.SetSource(text, "正在翻译…");
-            var outcome = await DoubaoTranslateClient.TranslateAsync(text, _target, _apiKey, "截图翻译", cts.Token);
-            if (!ReferenceEquals(_pendingShot, cts))
-            {
-                return;
-            }
-
-            result.ShowResult(text, outcome.Translation, $"已译成{TranslateProtocol.DisplayName(outcome.TargetLanguage)}");
+            CloseNotice();
+            var overlay = new TranslateOverlayForm(crop, screenRegion, drawable);
+            owned = null;
+            var handle = overlay.Handle;
+            _hook.AddPassThrough(handle);
+            _resultOverlay = overlay;
+            _resultOverlayHandle = handle;
+            overlay.FormClosed += (_, _) => EndResultOverlay(overlay, close: false);
+            overlay.Show();
         }
         catch (OperationCanceledException)
         {
-            // 被新的一次截图翻译顶掉了
-        }
-        catch (OcrException ex)
-        {
-            TranslateLog.Write($"截图翻译：识别文字失败：{ex.Message}");
-            result.ShowError(ex.Message);
+            // 被新的一次截图翻译或退出顶掉了
         }
         catch (TranslateException ex)
         {
-            result.ShowError(ex.Message);
+            if (ReferenceEquals(_pendingShot, cts))
+            {
+                CloseNotice();
+                ShowNotice(ex.Message, error: true, screenRegion);
+            }
         }
         catch (Exception ex)
         {
             TranslateLog.Write($"截图翻译：意外出错 {ex.GetType().Name} {ex.Message}");
-            result.ShowError($"翻译失败：{ex.Message}");
+            if (ReferenceEquals(_pendingShot, cts))
+            {
+                CloseNotice();
+                ShowNotice($"翻译失败：{ex.Message}", error: true, screenRegion);
+            }
         }
         finally
         {
-            crop.Dispose();
+            owned?.Dispose();
             if (ReferenceEquals(_pendingShot, cts))
             {
                 _pendingShot = null;
@@ -298,34 +307,62 @@ internal sealed class TranslationManager : IDisposable
         }
     }
 
-    private void ShowError(string message)
-    {
-        var result = EnsureResult();
-        result.BeginProgress("");
-        result.ShowError(message);
-        Present(result);
-    }
+    private void CloseResultOverlay() => EndResultOverlay(_resultOverlay, close: true);
 
-    private TranslateResultForm EnsureResult()
+    private void EndResultOverlay(TranslateOverlayForm? overlay, bool close)
     {
-        if (_result is not null && !_result.IsDisposed)
+        if (overlay is null || !ReferenceEquals(_resultOverlay, overlay))
         {
-            return _result;
+            return;
         }
 
-        var form = new TranslateResultForm();
+        _resultOverlay = null;
+        _hook.RemovePassThrough(_resultOverlayHandle);
+        _resultOverlayHandle = 0;
+        if (close)
+        {
+            overlay.Close();
+        }
+
+        if (!overlay.IsDisposed)
+        {
+            overlay.Dispose();
+        }
+    }
+
+    private void ShowNotice(string message, bool error, Rectangle? anchor)
+    {
+        CloseNotice();
+        var form = new TranslateNoticeForm(message, error, anchor);
         var handle = form.Handle;
         _hook.AddPassThrough(handle);
-        form.FormClosed += (_, _) =>
+        _notice = form;
+        _noticeHandle = handle;
+        form.FormClosed += (_, _) => EndNotice(form, close: false);
+        form.Show();
+    }
+
+    private void CloseNotice() => EndNotice(_notice, close: true);
+
+    private void EndNotice(TranslateNoticeForm? form, bool close)
+    {
+        if (form is null || !ReferenceEquals(_notice, form))
         {
-            _hook.RemovePassThrough(handle);
-            if (ReferenceEquals(_result, form))
-            {
-                _result = null;
-            }
-        };
-        _result = form;
-        return form;
+            return;
+        }
+
+        _notice = null;
+        _hook.RemovePassThrough(_noticeHandle);
+        _noticeHandle = 0;
+        if (close)
+        {
+            form.Close();
+        }
+
+        if (!form.IsDisposed)
+        {
+            form.Dispose();
+        }
     }
 
     private static void Present(Form form)

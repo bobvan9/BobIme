@@ -739,6 +739,85 @@ public class VoiceTests
         Assert.Same(test.Finish(), test.Finish());
     }
 
+    // ---- 能不能启用 ----
+
+    [Theory]
+    [InlineData(true, "sk-abc", true)]
+    [InlineData(true, "", false)]
+    [InlineData(true, "   ", false)]
+    [InlineData(true, null, false)]
+    [InlineData(false, "sk-abc", false)]
+    [InlineData(false, "", false)]
+    public void VoiceAvailability_NeedsBothAMicrophoneAndAKey(bool hasMic, string? key, bool expected) =>
+        Assert.Equal(expected, VoiceAvailability.CanEnable(hasMic, key));
+
+    [Fact]
+    public void VoiceAvailability_BlockReason_NamesWhatIsMissing()
+    {
+        Assert.Equal("", VoiceAvailability.BlockReason(true, "sk-abc"));
+        var noMic = VoiceAvailability.BlockReason(false, "sk-abc");
+        Assert.Contains("麦克风", noMic);
+        Assert.DoesNotContain("API Key", noMic);
+        var noKey = VoiceAvailability.BlockReason(true, "");
+        Assert.Contains("API Key", noKey);
+        Assert.DoesNotContain("麦克风", noKey);
+        var both = VoiceAvailability.BlockReason(false, "");
+        Assert.Contains("麦克风", both);
+        Assert.Contains("API Key", both);
+    }
+
+    // ---- 触发键抬起丢失排查 ----
+
+    [Fact]
+    public void MissedKeyUpProbe_AutoRepeatsAreNotANewPress()
+    {
+        var probe = new MissedKeyUpProbe();
+        Assert.False(probe.OnDown(10_000)); // 正常按下
+        Assert.False(probe.OnDown(10_900)); // 首次连发延迟（系统上限 1 秒）
+        Assert.False(probe.OnDown(11_300)); // 之后连发间隔（系统上限 0.4 秒）
+        Assert.False(probe.OnDown(11_333));
+    }
+
+    [Fact]
+    public void MissedKeyUpProbe_KeyUpThenPressAgain_IsNormal()
+    {
+        var probe = new MissedKeyUpProbe();
+        probe.OnDown(10_000);
+        probe.OnUp();
+        Assert.False(probe.OnDown(60_000));
+    }
+
+    [Fact]
+    public void MissedKeyUpProbe_PressAfterALongGapWithoutKeyUp_IsFlaggedOnce()
+    {
+        var probe = new MissedKeyUpProbe();
+        Assert.False(probe.OnDown(10_000));
+        // 抬起没传到钩子，隔了很久又来一下按下：这就是「第一下没反应」的那一下。
+        Assert.True(probe.OnDown(70_000));
+        // 这一下自己的连发不算新的按下。
+        Assert.False(probe.OnDown(70_033));
+        Assert.False(probe.OnDown(70_066));
+    }
+
+    [Fact]
+    public void MissedKeyUpProbe_AfterFlaggedPress_KeyUpMakesTheNextPressNormal()
+    {
+        var probe = new MissedKeyUpProbe();
+        probe.OnDown(10_000);
+        Assert.True(probe.OnDown(70_000));
+        probe.OnUp();
+        Assert.False(probe.OnDown(71_000));
+    }
+
+    [Fact]
+    public void MissedKeyUpProbe_Reset_StartsFresh()
+    {
+        var probe = new MissedKeyUpProbe();
+        probe.OnDown(10_000);
+        probe.Reset();
+        Assert.False(probe.OnDown(70_000));
+    }
+
     // ---- 工具 ----
 
     private static byte[] Sine(int amplitude, int samples)

@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace BobIme.Shell.Translate;
 
-/// <summary>翻译窗口和截图结果窗共用的一套观感：配色、字体、文本框样式，以及「复制译文」的已复制反馈。</summary>
+/// <summary>翻译窗口（以及覆盖层、提示条）用的观感：配色、字体、文本框样式，以及「复制译文」的已复制反馈。</summary>
 internal static class TranslateUi
 {
     public static readonly Color PanelColor = Color.FromArgb(0xF9, 0xF9, 0xF9);
