@@ -577,6 +577,35 @@ public class TranslateTests
     }
 
     [Fact]
+    public void UndrawableReason_ListsEveryFilterThatRejectedTheBlock()
+    {
+        var image = new Size(1000, 1000);
+        var normal = new TranslateBlock(10, 10, 300, 150, "你好", "Hello", null, 60, false, null);
+        var same = new TranslateBlock(10, 10, 300, 150, " OK ", "ok", null, 60, false, null);
+        var tinyBox = new TranslateBlock(0, 0, 3, 300, "你好", "Hello", null, 60, false, null);
+        var tinyFont = new TranslateBlock(10, 10, 300, 150, "你好", "Hello", null, 8, false, null);
+        var both = new TranslateBlock(0, 0, 3, 300, "你好", "你好", null, 60, false, null);
+
+        Assert.Equal("", TranslateLayout.UndrawableReason(normal, image));
+        Assert.Equal("译文同原文", TranslateLayout.UndrawableReason(same, image));
+        Assert.Equal("框 3×300px", TranslateLayout.UndrawableReason(tinyBox, image));
+        Assert.Equal("字号 8.0px<10", TranslateLayout.UndrawableReason(tinyFont, image));
+        Assert.Equal("译文同原文+框 3×300px", TranslateLayout.UndrawableReason(both, image));
+    }
+
+    [Fact]
+    public void DescribeUndrawable_NumbersEachBlockWithItsReason()
+    {
+        var image = new Size(1000, 1000);
+        var same = new TranslateBlock(10, 10, 300, 150, " OK ", "ok", null, 60, false, null);
+        var tinyFont = new TranslateBlock(10, 10, 300, 150, "你好", "Hello", null, 8, false, null);
+
+        Assert.Equal(
+            "块1：译文同原文；块2：字号 8.0px<10",
+            TranslateLayout.DescribeUndrawable([same, tinyFont], image));
+    }
+
+    [Fact]
     public void MedianColor_TakesThePerChannelMedian()
     {
         Assert.Equal(Color.White.ToArgb(), TranslateLayout.MedianColor([]).ToArgb());
@@ -782,6 +811,10 @@ public class TranslateTests
         Assert.Equal(new string('字', 80) + "…", TranslateLog.Clip(new string('字', 81)));
         Assert.Equal("abc", TranslateLog.Clip("abc", 3));
     }
+
+    [Fact]
+    public void TranslateLogPathFor_AddsTheDayToTheFileName() =>
+        Assert.Equal("translate-2026-12-19.log", Path.GetFileName(TranslateLog.FilePathFor(new DateTime(2026, 12, 19))));
 
     // ---- 设置项 ----
 

@@ -54,16 +54,36 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private InputMode? _forced;
     private nint _forcedWindow;
 
-    /// <summary>
-    /// 当前前台窗口在规则表里被勾了「整窗放行」。钩子回调线程要读它，所以只跟着真正的前台窗口整值改写。
-    /// </summary>
-    private bool _bypass;
+    /// <summary>前台窗口这一侧对按键的处置；互斥状态放一个枚举里，换前台、闸门判定都整值改写，不会留下旧标志。</summary>
+    private enum ForegroundGate
+    {
+        /// <summary>正常组码；语义闸门开着且判定允许或问不出来时也是这一档。</summary>
+        Compose,
 
-    /// <summary>
-    /// 前台窗口其实看不见（停在屏幕外或最小化的窗口被系统点成了前台）。
-    /// 键落不到任何看得见的地方，所以不组码、不出候选窗；跟 <see cref="_bypass"/> 一样在钩子回调线程只读。
-    /// </summary>
-    private bool _hiddenForeground;
+        /// <summary>规则表勾了「整窗放行」：键一个不碰，连语音、翻译快捷键也不判。</summary>
+        PassThrough,
+
+        /// <summary>前台窗口看不见（最小化、屏幕外、过小、不可激活）：键放走，不组码，快捷键照常。</summary>
+        Hidden,
+
+        /// <summary>UIA 说焦点落在按钮、列表项这类不收文本的控件上：键放走，不组码，快捷键照常。</summary>
+        NonText,
+    }
+
+    /// <summary>当前前台窗口对按键的处置；钩子回调线程只读，在消息循环整值改写。</summary>
+    private ForegroundGate _foregroundGate;
+
+    /// <summary>当前前台窗口归语义闸门管（看得见、不是自家或 shell 窗口、规则表里没有它）；换窗口就整值改写。</summary>
+    private bool _gateArmed;
+
+    /// <summary>前台每换一次、每次重新问 UIA 都加一；晚到的答案对不上代数就丢掉。</summary>
+    private int _foregroundSerial;
+
+    /// <summary>闸门挡着时敲键顺带补问 UIA 的最短间隔：有的程序焦点换了不发焦点事件。</summary>
+    private const long ReprobeMs = 250;
+    private long _lastReprobeTick;
+
+    private readonly FocusProbe _focusProbe = new();
 
     private nint _lastUserForeground;
     private SymbolForm? _symbols;
@@ -169,8 +189,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _translate.Configure(_settings, _translateKey);
         _hook.Install();
 
-        // 窗口事件钩子只管前台换人：开机时已经在前台的那个窗口自己补一次，不等事件。
-        _focus = new FocusWatcher { OnForeground = OnForegroundChanged };
+        // 窗口事件钩子只管前台换人和窗口里换焦点控件：开机时已经在前台的那个窗口自己补一次，不等事件。
+        _focus = new FocusWatcher { OnForeground = OnForegroundChanged, OnFocus = OnFocusChanged };
         _focus.Install();
         _lastUserForeground = Native.GetForegroundWindow();
         OnForegroundChanged(_lastUserForeground);
@@ -217,20 +237,33 @@ internal sealed class ImeApplicationContext : ApplicationContext
     }
 
     /// <summary>
-    /// 换前台窗口时按「按程序定档」规则表处置。这条跑在窗口事件的回调里，只读进程名，别在这里问 UIA。
+    /// 换前台窗口时按「按程序定档」规则表处置。这条跑在窗口事件的回调里，只读进程名，别在这里问 UIA
+    /// （语义闸门那一次 UIA 查询丢给 <see cref="FocusProbe"/> 的后台线程，答案回来再改闸）。
     /// 自家的窗口（设置界面、消息框）不参与：它们是弹出来给人打字的，
     /// 跟着规则表走会把用户正在填的内容搅掉。任务栏、桌面这类 shell 窗口同样不参与：
     /// 点托盘就会让它们成为前台，当成「离开表」的话，菜单还没打开档位就先还回去了。
     /// </summary>
     private void OnForegroundChanged(nint hwnd)
     {
+        // 候选窗、符号面板这类自家浮层带 WS_EX_NOACTIVATE，不是用户切换的目标窗口。
+        // 系统偶尔会把刚显示出来的浮层报成前台，这时当没看见：当成「切到自家窗口」会松开语义闸门，
+        // 浮层收起后若不再来前台事件，闸就一直回不来了。
+        if (WindowInfo.IsOwnProcess(hwnd) && WindowInfo.HasNoActivate(hwnd))
+        {
+            return;
+        }
+
         // 录音途中切走窗口（包括弹出自家设置、点任务栏）：说的字不知道该落哪，直接取消。
-        _voice.Cancel("前台窗口变了");
+        // 真有会话时才去读事件窗口的详情，平时换前台不读窗口信息、不写日志。
+        var foregroundDetail = _voice.HasSession ? WindowInfo.Describe(hwnd) : null;
+        _voice.Cancel("前台窗口变了", foregroundDetail);
+        var serial = ++_foregroundSerial;
         if (hwnd == 0 || WindowInfo.IsOwnProcess(hwnd) || WindowInfo.IsShellWindow(hwnd))
         {
-            // 档位的事不参与，但整窗放行的闸门要松开：在游戏里打开设置界面，
+            // 档位的事不参与，但整窗放行和语义闸门都要松开：在游戏里打开设置界面，
             // 那格的程序名还得照常打字。
-            _bypass = false;
+            _foregroundGate = ForegroundGate.Compose;
+            _gateArmed = false;
             return;
         }
 
@@ -238,18 +271,11 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 键发进去没人接，光标也找不到。这时组码只会白白吞键，候选窗还会按鼠标位弹到屏幕角上。
         if (WindowInfo.IsUnseen(hwnd))
         {
-            if (!_hiddenForeground)
-            {
-                _controller.Reset();
-                _candidates.HideComposition();
-            }
-
-            _hiddenForeground = true;
-            _bypass = false;
+            EnterBlocked(ForegroundGate.Hidden);
+            _gateArmed = false;
             return;
         }
 
-        _hiddenForeground = false;
         _lastUserForeground = hwnd;
         _candidates.RequestRelocate();
         var rule = WindowRule.Find(_settings.WindowRules, WindowInfo.ExeName(hwnd));
@@ -258,17 +284,20 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 免得切出去之后某个键把它顶上屏。
         if (rule?.PassThrough ?? false)
         {
-            if (!_bypass)
-            {
-                _controller.Reset();
-                _candidates.HideComposition();
-            }
-
-            _bypass = true;
+            EnterBlocked(ForegroundGate.PassThrough);
+            _gateArmed = false;
             return;
         }
 
-        _bypass = false;
+        _foregroundGate = ForegroundGate.Compose;
+        // 语义闸门默认放行，只问规则表不管的窗口：表里勾了档位的程序就是用户点名的输入对象，
+        // 不再用 UIA 猜它收不收文本。答案在后台回来，对不上这轮代数就丢掉。
+        _gateArmed = rule is null;
+        if (_gateArmed)
+        {
+            StartFocusProbe(serial);
+        }
+
         var target = ModeOnTarget(rule);
         if (target is not null)
         {
@@ -292,6 +321,88 @@ internal sealed class ImeApplicationContext : ApplicationContext
         {
             SetMode(restore.Value);
         }
+    }
+
+    /// <summary>
+    /// 同一个前台窗口里焦点换了控件不发前台事件（从按钮 Tab 到输入框、浏览器里点完侧栏点正文）：
+    /// 再听焦点事件，借它把语义闸门重新问一次。只认当前前台窗口自己的焦点事件。
+    /// </summary>
+    private void OnFocusChanged(nint hwnd)
+    {
+        if (hwnd == 0 || !_gateArmed)
+        {
+            return;
+        }
+
+        var foreground = Native.GetForegroundWindow();
+        if (foreground == 0 || WindowInfo.IsOwnProcess(foreground)
+            || Native.GetAncestor(hwnd, Native.GA_ROOT) != foreground)
+        {
+            return;
+        }
+
+        StartFocusProbe(++_foregroundSerial);
+    }
+
+    /// <summary>
+    /// 进入不组码的状态（看不见、整窗放行、非文本焦点）：手上那半截编码丢掉、候选窗收起。
+    /// 同一状态重复报（同一窗口重复事件、闸门重复判 Block）就不必再收一次。
+    /// </summary>
+    private void EnterBlocked(ForegroundGate gate)
+    {
+        if (_foregroundGate != gate)
+        {
+            _controller.Reset();
+            _candidates.HideComposition();
+        }
+
+        _foregroundGate = gate;
+    }
+
+    /// <summary>把一次「问当前焦点能不能收文本」丢给后台线程；答案回到 UI 线程再核对代数，过期的直接丢。</summary>
+    private void StartFocusProbe(int serial)
+    {
+        _focusProbe.Request(verdict => Post(() => ApplyFocusVerdict(serial, verdict)));
+    }
+
+    private void ApplyFocusVerdict(int serial, FocusVerdict verdict)
+    {
+        if (serial != _foregroundSerial || !_gateArmed)
+        {
+            return;
+        }
+
+        // 问不出来（目标忙、没实现无障碍、焦点切换的那一下 UIA 还没转过弯）时保持原判：
+        // 初始态是放行，所以等于不挡；已经关闸时也不会因为一次问不到就误开闸。
+        if (verdict == FocusVerdict.Unknown)
+        {
+            return;
+        }
+
+        // 只有说得很死的非文本焦点才关闸。
+        if (verdict == FocusVerdict.Block)
+        {
+            EnterBlocked(ForegroundGate.NonText);
+            return;
+        }
+
+        _foregroundGate = ForegroundGate.Compose;
+    }
+
+    /// <summary>
+    /// 敲键时顺带补问一次 UIA，限频：焦点事件没等到或 UIA 当时还没转过弯时，
+    /// 下一次按键之前把闸扳到位。
+    /// </summary>
+    private void ReprobeFocusOnKey()
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastReprobeTick < ReprobeMs)
+        {
+            return;
+        }
+
+        _lastReprobeTick = now;
+        StartFocusProbe(++_foregroundSerial);
     }
 
     /// <summary>
@@ -459,7 +570,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
     private void OnTapKey()
     {
-        if (_bypass)
+        // 整窗放行、看不见的前台、非文本焦点都不归输入法切档。
+        if (_foregroundGate != ForegroundGate.Compose)
         {
             return;
         }
@@ -485,7 +597,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private bool OnKeyDown(KeyEvent key)
     {
         // 整窗放行时回到这儿：不判快捷键、不吃键，Ctrl+Space 那一条本来要吞键，所以闸门得排在它前面。
-        if (_bypass)
+        if (_foregroundGate == ForegroundGate.PassThrough)
         {
             return false;
         }
@@ -503,9 +615,23 @@ internal sealed class ImeApplicationContext : ApplicationContext
         }
 
         // 前台窗口看不见（见 OnForegroundChanged）：组了码也没处上屏，键放走。
-        if (_hiddenForeground)
+        if (_foregroundGate == ForegroundGate.Hidden)
         {
             return false;
+        }
+
+        // 焦点明确落在按钮、列表项这类不收文本的控件上：键照常落进程序，不组码不出候选。
+        if (_foregroundGate == ForegroundGate.NonText)
+        {
+            ReprobeFocusOnKey();
+            return false;
+        }
+
+        // 闸门开着时敲键也顺带补问一次（限频）：有的程序焦点换了不发焦点事件，
+        // 有的在焦点刚换的那一下 UIA 还没转过弯，别让闸门停在过时的判定上。
+        if (_gateArmed)
+        {
+            ReprobeFocusOnKey();
         }
 
         var decision = _controller.OnKeyDown(key);
@@ -757,6 +883,11 @@ internal static class Program
             MessageBox.Show("Bob 五笔已经在运行了，请先到托盘退出。", "Bob 五笔");
             return 0;
         }
+
+        // 每次启动在两份排查日志里各记一行当前构建，换一台机器看日志时先知道跑的是哪个版本。
+        var startup = $"启动：Bob 五笔 {UpdateChecker.CurrentBuild()}";
+        VoiceLog.Write(startup);
+        TranslateLog.Write(startup);
 
         var dictPath = ResolveDictPath(args);
         if (dictPath is null)

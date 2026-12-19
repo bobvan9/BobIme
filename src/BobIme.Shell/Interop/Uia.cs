@@ -3,18 +3,22 @@ using System.Runtime.InteropServices;
 namespace BobIme.Shell.Interop;
 
 /// <summary>
-/// UIA（无障碍接口）的客户端管道：缓存一个 CUIAutomation 实例，向外只给焦点元素和模式接口。
-/// 浏览器、Electron 这类程序不建系统光标，候选窗的位置只能问它。
-/// 只给 <see cref="CaretProbe"/> 的后台线程用（<see cref="CaretLocator"/> 的 UiaProbe）：
-/// COM 对象在那条线程上创建、也只在那条线程上用，别拿到 UI 线程上来调。
+/// UIA（无障碍接口）的客户端管道：缓存一个 CUIAutomation 实例，向外只给焦点元素、模式接口和控件类型。
+/// 浏览器、Electron 这类程序不建系统光标，候选窗的位置只能问它；语义闸门也靠它看焦点落在什么控件上。
+/// 只给后台 MTA 探针线程用（<see cref="CaretProbe"/>、<see cref="FocusProbe"/>），
+/// COM 对象在这些线程上创建和使用，别拿到 UI 线程上来调。
 /// </summary>
 internal static class Uia
 {
     internal const int TextPatternId = 10014;
 
+    /// <summary>UIA 的 ControlType 属性（UIA_ControlTypePropertyId），值是 <c>int</c> 的控件类型编号。</summary>
+    internal const int ControlTypePropertyId = 30003;
+
     /// <summary>UIA 客户端类的注册键；文档里另有一个没登记进注册表的旧值，别照抄。</summary>
     private static readonly Guid AutomationClsid = new("FF48DBA4-60EF-4201-AA87-54103EEF594E");
 
+    private static readonly object Gate = new();
     private static Automation? _automation;
     private static bool _unavailable;
 
@@ -52,6 +56,21 @@ internal static class Uia
         }
     }
 
+    /// <summary>焦点元素的控件类型编号（UIA_ControlTypeIds）；读不到就是 <c>null</c>。</summary>
+    public static int? ControlTypeOf(Element element)
+    {
+        try
+        {
+            return element.GetCurrentPropertyValue(ControlTypePropertyId, out var value) == 0 && value is int type
+                ? type
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static Automation? Instance()
     {
         if (_unavailable)
@@ -64,18 +83,27 @@ internal static class Uia
             return _automation;
         }
 
-        try
+        // 光标探针和语义探针各是一条 MTA 线程，第一次取实例可能撞在一起。
+        lock (Gate)
         {
-            var type = Type.GetTypeFromCLSID(AutomationClsid);
-            _automation = type is null ? null : (Automation?)Activator.CreateInstance(type);
-        }
-        catch
-        {
-            _automation = null;
-        }
+            if (_unavailable || _automation is not null)
+            {
+                return _automation;
+            }
 
-        _unavailable = _automation is null;
-        return _automation;
+            try
+            {
+                var type = Type.GetTypeFromCLSID(AutomationClsid);
+                _automation = type is null ? null : (Automation?)Activator.CreateInstance(type);
+            }
+            catch
+            {
+                _automation = null;
+            }
+
+            _unavailable = _automation is null;
+            return _automation;
+        }
     }
 
     /// <summary>
@@ -104,7 +132,11 @@ internal static class Uia
         void FindFirstBuildCache();
         void FindAllBuildCache();
         void BuildUpdatedCache();
-        void GetCurrentPropertyValue();
+
+        /// <summary>属性值（VARIANT，控件类型这类整型属性回来的是 <c>int</c>）；按 HRESULT 判断成败，不抛。</summary>
+        [PreserveSig]
+        int GetCurrentPropertyValue(int propertyId, [MarshalAs(UnmanagedType.Struct)] out object? value);
+
         void GetCurrentPropertyValueEx();
         void GetCachedPropertyValue();
         void GetCachedPropertyValueEx();

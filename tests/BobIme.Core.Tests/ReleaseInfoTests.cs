@@ -1,7 +1,17 @@
+using BobIme.Shell;
+
 namespace BobIme.Core.Tests;
 
 public class ReleaseInfoTests
 {
+    [Theory]
+    [InlineData("1.1.22+abcdef1234", "1.1.22（源码 abcdef1）")]
+    [InlineData("1.1.22+abc", "1.1.22（源码 abc）")]
+    [InlineData("1.1.22+", "1.1.22")]
+    [InlineData("1.1.22", "1.1.22")]
+    public void FormatBuild_KeepsVersionAndShortCommit(string informational, string expected) =>
+        Assert.Equal(expected, UpdateChecker.FormatBuild(informational));
+
     [Theory]
     [InlineData("v1.2.3", "1.2.3")]
     [InlineData("V1.2.3", "1.2.3")]

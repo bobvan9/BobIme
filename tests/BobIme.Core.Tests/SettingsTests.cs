@@ -850,7 +850,42 @@ public class SettingsTests
         // BkCad.App 那种停在 -32000 的 2x2 WS_VISIBLE 辅助窗：系统会把它点成前台窗口，但它看不见。
         Assert.True(WindowInfo.Unseen(
             visible: true, iconic: false, cloaked: false,
-            bounds: new Rectangle(-32000, -32000, 2, 2), screen: new Rectangle(0, 0, 5120, 1440)));
+            bounds: new Rectangle(-32000, -32000, 2, 2), screen: new Rectangle(0, 0, 5120, 1440), exStyle: 0));
+    }
+
+    [Fact]
+    public void TinyHelperWindowAtOrigin_IsUnseen()
+    {
+        // RustDesk 的 Tao 线程事件目标：停在 (0,0) 的 16x16 可见窗，点了不出字却能让钩子把字母全吞掉。
+        Assert.True(WindowInfo.Unseen(
+            visible: true, iconic: false, cloaked: false,
+            bounds: new Rectangle(0, 0, 16, 16), screen: new Rectangle(0, 0, 5120, 1440),
+            exStyle: Native.WS_EX_NOACTIVATE));
+    }
+
+    [Fact]
+    public void TinyPopupWithoutNoActivate_IsStillUnseen() =>
+        Assert.True(WindowInfo.Unseen(
+            visible: true, iconic: false, cloaked: false,
+            bounds: new Rectangle(0, 0, 24, 24), screen: new Rectangle(0, 0, 5120, 1440), exStyle: 0));
+
+    [Fact]
+    public void NoActivateOverlayWindow_IsUnseen()
+    {
+        // 用户激活不了的覆盖窗（候选窗、屏幕键盘一类）顶到前台时同样不是打字对象。
+        Assert.True(WindowInfo.Unseen(
+            visible: true, iconic: false, cloaked: false,
+            bounds: new Rectangle(0, 0, 400, 300), screen: new Rectangle(0, 0, 5120, 1440),
+            exStyle: Native.WS_EX_NOACTIVATE));
+    }
+
+    [Fact]
+    public void ThinInputBar_StaysTypingTarget()
+    {
+        // 宽是够的，只是矮：无边框单行输入条仍旧能打字，不能按尺寸当看不见。
+        Assert.False(WindowInfo.Unseen(
+            visible: true, iconic: false, cloaked: false,
+            bounds: new Rectangle(100, 100, 240, 24), screen: new Rectangle(0, 0, 5120, 1440), exStyle: 0));
     }
 
     [Theory]
@@ -864,7 +899,7 @@ public class SettingsTests
         var size = position < 0 ? new Size(2, 2) : new Size(0, 0);
         Assert.True(WindowInfo.Unseen(
             visible, iconic, cloaked, new Rectangle(position, position, size.Width, size.Height),
-            new Rectangle(0, 0, 5120, 1440)));
+            new Rectangle(0, 0, 5120, 1440), 0));
     }
 
     [Theory]
@@ -873,7 +908,18 @@ public class SettingsTests
     public void NormalVisibleWindow_IsNotUnseen(int x, int y, int w, int h) =>
         Assert.False(WindowInfo.Unseen(
             visible: true, iconic: false, cloaked: false,
-            bounds: new Rectangle(x, y, w, h), screen: new Rectangle(-2000, 0, 7120, 1440)));
+            bounds: new Rectangle(x, y, w, h), screen: new Rectangle(-2000, 0, 7120, 1440), exStyle: 0));
+
+    [Fact]
+    public void WindowDescription_ForLog_ListsHandleProcessClassAndFlags()
+    {
+        Assert.Equal(
+            "hwnd=0x1234，进程=BobIme.Shell.exe，类=WindowsForms10.Window，自家=是，NOACTIVATE=是",
+            WindowInfo.FormatDescription(0x1234, "BobIme.Shell.exe", "WindowsForms10.Window", ownProcess: true, noActivate: true));
+        Assert.Equal(
+            "hwnd=0x0，进程=?，类=?，自家=否，NOACTIVATE=否",
+            WindowInfo.FormatDescription(0, null, null, ownProcess: false, noActivate: false));
+    }
 
     private static AppSettings Conflicting() => new()
     {

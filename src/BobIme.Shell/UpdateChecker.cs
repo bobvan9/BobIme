@@ -31,11 +31,29 @@ internal static class UpdateChecker
     /// <summary>本机这份的版本号，取 SDK 拼在 InformationalVersion 的 '+' 之前那一段。</summary>
     public static string CurrentVersion()
     {
-        var informational = typeof(UpdateChecker).Assembly
-            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "";
+        var informational = ReadInformationalVersion();
         var plus = informational.IndexOf('+');
         return plus < 0 ? informational : informational[..plus];
     }
+
+    /// <summary>启动日志里记的版本：版本号加源码提交号前 7 位（没有提交号就只有版本号）。</summary>
+    public static string CurrentBuild() => FormatBuild(ReadInformationalVersion());
+
+    internal static string FormatBuild(string informational)
+    {
+        var plus = informational.IndexOf('+');
+        if (plus < 0)
+        {
+            return informational;
+        }
+
+        var version = informational[..plus];
+        var commit = informational[(plus + 1)..];
+        return commit.Length == 0 ? version : $"{version}（源码 {commit[..Math.Min(7, commit.Length)]}）";
+    }
+
+    private static string ReadInformationalVersion() => typeof(UpdateChecker).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "";
 
     public static async Task<Result> CheckAsync()
     {

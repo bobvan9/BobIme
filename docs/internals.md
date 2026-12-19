@@ -146,11 +146,14 @@
   `Duplicates` 单独给设置界面用——保存时撞车要提示，不能悄悄丢掉后一条。
   存文件的短记号是 `程序名:档位`，放行再缀 `+pass`（省略档位的 `wow+pass` 同样认）。
   旧文件没有这个后缀，`Parse` 按未放行处理，不需要迁移。
-- 勾选整窗放行的行走另一条路：不参与档位判断，只把 `_bypass` 置真。
+- 勾选整窗放行的行走另一条路：不参与档位判断，只把前台闸门置成 `ForegroundGate.PassThrough`。
   闸门位于 `OnKeyDown` / `OnTapKey` 最前面，早于三条切换键的比对——放在后面等于仍把切换键吞掉再交还，
-  程序照样收不到。`_bypass` 只跟随真正的前台窗口：自家窗口和 shell 窗口不参与换档，但要把闸门松开，
-  否则在游戏里打开设置界面就填不进程序名。它在钩子回调线程只读、在消息循环整值改写，跟 `_held` 一样不用加锁。
-  进入该窗口时先 `_controller.Reset()` 并 `HideComposition()`，丢掉未完成的编码，避免切出后由某个键顶上屏。
+  程序照样收不到；单敲切档（`OnTap`）在整窗放行、看不见的前台、非文本焦点下同样不响。
+  前台对按键的处置统一成一个四态枚举 `ForegroundGate`（`Compose` / `PassThrough` / `Hidden` / `NonText`），
+  只跟随真正的前台窗口整值改写，不会留下旧布尔标志：自家窗口和 shell 窗口不参与换档，但要回到 `Compose`
+  并把语义闸门松开，否则在游戏里打开设置界面就填不进程序名。它在钩子回调线程只读、在消息循环整值改写，
+  跟 `_held` 一样不用加锁。进入不放行的三档统一走 `EnterBlocked`：换了状态就先 `_controller.Reset()`
+  并 `HideComposition()`，丢掉未完成的编码，避免切出后由某个键顶上屏。
   档位不做替换：用户进入之前是什么档，出来还是什么档。
   这项针对自行占用 `Ctrl+Space`、单敲 Shift 的程序；与「英文档」的区别是英文档仍旧会吞掉这两个键。
   保存设置后用 `GetForegroundWindow()` 重算一次（`ApplySettings`），改表不必等下一次切窗口。
@@ -175,12 +178,52 @@
   落在后面那一次要是当成「离开表」，刚顶上去的档位当场就被还回去，所以三个都必须在名单里。
   2026-11-21 就是靠另一个进程自己挂 `SetWinEventHook` 采了 75 秒前台事件才看清这个先后的。
 - **看不见的前台窗口**（`WindowInfo.IsUnseen`：`IsWindowVisible` 为假、最小化 `IsIconic`、DWM cloaked，
-  或者矩形整个落在虚拟屏之外/零尺寸）单列成 `_hiddenForeground`：不组码、不出候选窗，键原样放走
-  （语音、翻译快捷键照样生效）。系统会把停在屏幕外的辅助窗口点成前台——2026-12-19 本机实测：
+  矩形整个落在虚拟屏之外/零尺寸，两条边都短于 `WindowInfo.MinTypingSide`（32）的辅助小窗，
+  或者带 `WS_EX_NOACTIVATE` 的覆盖窗——用户点不到也激活不了，成了前台只可能是被程序或系统推上去的）
+  单列成 `ForegroundGate.Hidden`：不组码、不出候选窗，键原样放走（语音、翻译快捷键照样生效）。
+  系统会把停在屏幕外的辅助窗口点成前台——2026-12-19 本机实测：
   BkCad.App 那个 2x2、停在 -32000 的 `WS_VISIBLE` WPF 窗口在 RustDesk/Qoder 窗口最小化之后接过了前台，
   钩子于是把字母全吞掉、候选窗按「鼠标位 +24」弹到屏幕角上（鼠标停在左上角就是左上角），看着像「打不出字」。
   实测复现：把那个窗口设为前台后用不带标记的 SendInput 送 `A`，钩子回调返回吞键、候选窗出现在「鼠标 +24」夹进工作区的位置；
   ESC 后收起。前台换回可见窗口即可正常上屏。
+- 同日再发一次（「输入法又跳到左上角去了」）：这次没有 2x2 窗，而是 RustDesk 的 `Tao Thread Event Target`
+  （hwnd 0x20460，`rustdesk.exe`，停在 (0,0) 的 16x16 `WS_VISIBLE` 窗，exStyle `0x80800A0` =
+  `WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT`）：它可见、没 cloaked、矩形也在屏内，
+  旧判据把它当成真窗口。实测把前台切到它后送 `A`：钩子吞键、候选窗出现在「鼠标 +24」（鼠标在左上角即屏幕左上角）、
+  上屏的 `SendInput` 落进这个 16x16 窗里哪儿都看不见。上面补的两条（小窗尺寸、`WS_EX_NOACTIVATE`）专治这类窗口；
+  改后活体验证：前台切到 Tao 窗送 `A` 候选窗不再出现，切回 Qoder 在临时 TextBox 里敲 `g` 候选窗贴光标、`1` 上屏「一」正常。
+  测试 +4（16x16 Tao 窗、纯 NOACTIVATE 覆盖窗、无 NOACTIVATE 的 24x24 小窗、240x24 输入条仍算打字对象），共 589。
+- **别把「有没有光标」做成输入硬闸门**：2026-12-19 拿探针（Win32 走 `GetGUIThreadInfo`、UIA 走 `UiaCaret` 同一套）
+  逐程序实测——WinForms 输入框两边都能探到；Win11 记事本正文、Edge 的 input/textarea/contenteditable/地址栏、
+  资源管理器地址栏、重命名框（Win32 有、UIA 无）只探到一边；**Windows Terminal（TermControl 选区矩形为空）、
+  cmd/conhost（同）、资源管理器搜索框（Edit 有 TextPattern 但选区矩形恒为空，输入文字后也一样）三处是真能打字的
+  却两条路都探不到**；反过来 Edge 里点一段只读正文，UIA 也会在 RootWebArea 上回一个 1px 宽的假光标矩形。
+  所以光标存在性只能当软信号，不能当「无光标就不启用」的硬规则；按钮/列表项/侧栏超链接上 Win32 与 UIA 都无光标，
+  但 Explorer 列表项的 ValuePattern 可用（`vpAvail=True`），判输入焦点看 TextPattern 不看 ValuePattern。
+  RustDesk Tao 窗焦点元素就是它自己（Pane、无 TextPattern），和没 UIA 的游戏窗在 UIA 下分不出来，
+  挡它靠的还是上面的结构判据。
+- **保守语义闸门**（`FocusGate` + `FocusProbe` + `FocusWatcher.OnFocus`）：结构判据挡的是「看不见的前台窗口」，
+  这条补的是「看得见、但焦点根本不在收文本的控件上」——按钮、列表项、侧栏超链接。
+  2026-12-19 UIA 焦点矩阵实测：WinForms 按钮、资源管理器文件列表项（`ListItem` 50007，无 TextPattern）、
+  Qoder 侧栏超链接（`Hyperlink` 50005，无 TextPattern）的焦点元素控制类型明确且无 TextPattern；
+  记事本正文、Edge 输入框、资源管理器地址栏的焦点元素带 TextPattern。
+  `FocusGate.Verdict` 只挡说得很死的：有 TextPattern 先放行（终端这类 Text 区带 TextPattern）；没有时
+  控制类型在非文本名单（Button/Calendar/CheckBox/Hyperlink/Image/ListItem/Menu/MenuItem/RadioButton/TabItem/
+  Text/TreeItem/SplitButton 等）才挡；Edit/Document/ComboBox/Pane/Custom/List/DataItem/DataGrid/Window/Group
+  等收文本或含糊的类型放行；问不到（`null`）是 `Unknown`，不改原判。
+  `FocusProbe` 在专用 MTA 线程上问 `Uia.FocusedElement → TextPatternOf → ControlTypeOf`
+  （`Element.GetCurrentPropertyValue(30003, out VARIANT)`，槽位 8 改成返回 HRESULT），答案 `Post` 回 UI 线程
+  按代数（`_foregroundSerial`）核对，过期的丢。只对规则表不管的窗口装闸（`rule is null`）：
+  表里点名的程序就是用户选定的输入对象，不再用 UIA 猜。
+  重问三路：前台窗口变了；`EVENT_OBJECT_FOCUS`（挂 `WINEVENT_SKIPOWNPROCESS`，只认根窗口等于当前前台的）；
+  敲键时补问一次（限频 250 ms）。判 Block 时经 `EnterBlocked` 丢掉半截编码、收起候选窗并置 `ForegroundGate.NonText`，
+  之后按键在组码前放走；判 Allow 回到 `ForegroundGate.Compose`。
+  已知漏网（UIA 分不出，按放行处理 = 原状）：Windows Terminal、cmd/conhost、资源管理器搜索框、重命名框、游戏窗口。
+  自家不抢焦点的浮层（`WindowInfo.HasNoActivate`）被系统报成前台时 `OnForegroundChanged` 直接忽略：
+  活体探针里候选窗偶发被报成 `EVENT_SYSTEM_FOREGROUND`，若走「自家窗口」分支会松开闸门，
+  浮层收起后不再来前台事件，闸就一直回不来了（同样不可激活的 RustDesk Tao 窗靠 `IsUnseen` 挡）。
+  `FocusGateTests` 30 条，共 619。活体验证（WinForms 探针窗，TextBox/Button 交替聚焦 + 发键）：
+  TextBox 出候选、Button 放键且 `KeyDown` 数数 +1、不出候选，多轮一致。
 - 开机时已经在前台的那个窗口不等事件，构造函数里自己补一次 `OnForegroundChanged`。
 - 表为空等于没这个功能；`FocusWatcher` 装不上也只是规则表不生效，输入法本身照常用。
 
@@ -423,7 +466,7 @@
 `VoiceSmooth`（请求里的 `enable_ddc`）、`VoiceResourceId`（默认 `volc.seedasr.sauc.duration`）。
 
 - **钩子**：`LowLevelKeyboardHook` 多了 `OnKeyUp`（先清 `_downModifiers`、再回调、再查 `_swallowed` 决定吞不吞），
-  抬起要通知到「按住说话」，所以 keyup 在吞掉的分支之前回调。`Program.OnKeyDown` 在 `_bypass` 之后、给 `ImeController` 之前问
+  抬起要通知到「按住说话」，所以 keyup 在吞掉的分支之前回调。`Program.OnKeyDown` 在整窗放行判断之后、给 `ImeController` 之前问
   `_voice.OnKeyDown(key)`，返回 true 这个 keydown 就到此为止；`OnKeyUp` 无条件转给 `_voice.OnKeyUp`。
 - **状态机** `Speech/VoiceHotkey.cs`（纯逻辑；钩子线程喂事件，界面线程 `Cancel`/`Configure` 复位，内部一把 `_gate` 锁）：
   - 单敲修饰键（`IsTap`）Hold 档：keydown 放行 Ctrl/Shift（`IsHarmlessModifier`）、吞掉 Alt（会去激活菜单栏），开始录音；
@@ -494,17 +537,17 @@
   正文先按单行量：≤ 520 px 按实际宽度收窄，超了固定 520 px 再按 `WordBreak` 量高——量画同一宽度，换行位置才对得上。
 - **API Key** `Speech/VoiceCredential.cs`：`%APPDATA%\BobIme\voice-key.txt`（纯文本一行、UTF-8 无 BOM），空串就删文件。
   `settings.json` 里没有这个字段、`AppSettings` 没有这个属性，所以导出配置、恢复默认、安装包都带不走它。
-- **取消与边界**：切前台（`OnForegroundChanged` 首行）、打开设置、停用输入法、退出（`Dispose`）都调 `_voice.Cancel(reason)`（`Abort` + `CancelSession`，`reason` 只进日志）。
+- **取消与边界**：切前台（`OnForegroundChanged` 先忽略自家 `WS_EX_NOACTIVATE` 浮层，再调 `_voice.Cancel`）、打开设置、停用输入法、退出（`Dispose`）都调 `_voice.Cancel(reason, detail)`（`Abort` + `CancelSession`，`reason` 和可选 `detail` 只进日志）。前台事件只在真有会话（`HasSession`）时才读 `WindowInfo.Describe(hwnd)`（句柄、进程名、窗口类、自家、NOACTIVATE）附在取消行后的括号里，平时换前台不读窗口信息也不写日志。
   后台 Task 不裸奔，异常用 `Observe` 看住（`ContinueWith(OnlyOnFaulted|ExecuteSynchronously)` 里读 `t.Exception`）。
-- **日志** `Speech/VoiceLog.cs`：`%APPDATA%\BobIme\voice.log`（和 `settings.json` 同目录），一行一条带毫秒时间戳，超过 256 KB 时旧文件改名 `voice.old.log`；写失败静默，绝不记 API Key。
+- **日志** `Speech/VoiceLog.cs`：按天写到 `%APPDATA%\BobIme\voice-2026-12-19.log`（和 `settings.json` 同目录；旧的固定名 `voice.log` 不再写），一行一条带毫秒时间戳；单日超过 256 KB 时旧文件改名成同日期 `voice-2026-12-19.old.log`，新建当天文件时删掉早于最近 7 天（`KeepDays = 7`）的 `voice-yyyy-MM-dd.log` 与 `.old.log`；写失败静默，绝不记 API Key。每次启动拿到单实例锁后，当天的 `voice`/`translate` 日志各记一行 `启动：Bob 五笔 {版本}（源码 {commit}）`（`UpdateChecker.CurrentBuild`，没有提交号时只有版本）。
   埋点都在界面线程或后台接收/发送任务上，抓音回调 `ReportLevel` 只累计 `Session` 的字节数/块数/电平（峰值、总和），停麦后在 `Finish` 里汇总写入：
-  - 开始（模式 / 触发方式 / 顺滑 / 资源 ID / API Key 字符数）、开始被跳过（程序正在退出 / 语音未启用及缺的条件或开关关着 / 上一段还没收尾）、触发键按下被吞掉但没开始、麦克风打不开、录音结束（字节、时长、块数、音量峰值与平均 dBFS，−50 dBFS 以下记为 `≤-50`）、取消及来源（前台窗口变了 / 打开设置 / 停用输入法 / 程序退出 / 语音开关已关闭 / 触发键取消）。
+  - 开始（模式 / 触发方式 / 顺滑 / 资源 ID / API Key 字符数）、开始被跳过（程序正在退出 / 语音未启用及缺的条件或开关关着 / 上一段还没收尾）、触发键按下被吞掉但没开始、麦克风打不开、录音结束（字节、时长、块数、音量峰值与平均 dBFS，−50 dBFS 以下记为 `≤-50`）、取消及来源（前台窗口变了 / 打开设置 / 停用输入法 / 程序退出 / 语音开关已关闭 / 触发键取消；「前台窗口变了」真取消了会话时后面括号带事件窗口详情 `hwnd=0x…，进程=…，类=…，自家=…，NOACTIVATE=…`）。
   - 排查「停一阵不用，第一次按触发键没反应、第二次才好」（2026-12-19）：`Speech/MissedKeyUpProbe.cs`（纯逻辑，单测覆盖）记着触发键上一次按下之后有没有见到抬起；
     系统连发两次 keydown 最多隔 1 秒（首次延迟上限 1 s、之后间隔上限 0.4 s），没见到抬起却隔了 1.5 秒以上才来的触发键按下是新按下（`RepeatGapMs = 1500`）。
     `VoiceInputManager.OnKeyDown` 先喂探针再问 `VoiceHotkey`：探针说是新按下、而热键回「吞掉但没动作」（`_ignoreUntilUp` 或 `Holding` 残留），
     就 `_post` 回界面线程记「触发键(vk 0x..)按下被吞掉但没开始：热键停在『等它抬起』的旧状态，上一次抬起多半没传到钩子」（钩子回调里只派活，不写文件）。
     `BeginSession` 三道闸门（退出 / 未启用 / 上一段还没收尾）早退时记「开始被跳过：{原因}」，未启用时带上 `BlockReason` 缺的那样。
-    对照 `voice.log`：第一次按的时刻一行都没有 → 键没走到语音逻辑（多半是显示器关闭/睡眠后唤醒的那一下被 Windows 自己吃掉，任何钩子都收不到）；
+    对照当天的 `voice-yyyy-MM-dd.log`：第一次按的时刻一行都没有 → 键没走到语音逻辑（多半是显示器关闭/睡眠后唤醒的那一下被 Windows 自己吃掉，任何钩子都收不到）；
     有「按下被吞掉但没开始」→ 状态机残留等抬起记号；有「开始被跳过」→ 走到了开始但被闸门挡下；有「开始：」再接失败原因 → 麦克风/识别环节。
   - 整句：已连上耗时与发送字节/包数、每帧响应的文本字数/分句数/最后一包/文本片段、没等到最后一包服务端就关连接、结果为空（界面提示「没有听清」）、完成耗时与字数、出错 `code` 与消息、20 s 超时。
   - 实时：已连上耗时 / 连接超时、每帧响应摘要、服务端先收尾、发送完毕包数、发送卡住 / 最后一句没回 / 5 分钟上限各分支、出错、结束共上屏字数。
@@ -544,13 +587,13 @@
 - **客户端** `Translate/DoubaoTranslateClient.cs`：静态 `HttpClient` 超时 90 s。
   `TranslateScreenshotAsync(crop, target, apiKey, ct)`（日志场景「截图翻译」）：PNG 存 `MemoryStream` → base64 data URL → `BuildVisionRequestJson` → `PostAsync` → `ParseBlocks`；解析失败记日志再抛；0 块记日志并抛「没有识别到需要翻译的文字，请重新框选一块带文字的区域。」；成功日志「截图翻译成功：W×H，PNG n KB，N 块，tokens in/out，耗时 ms」；`finish_reason` 不是 `stop`（如 `length` 截断）时成功/失败/0 块日志里都带 `，finish=…`。
   `TranslateTextAsync(text, target, apiKey, scene, ct)`：`ResolveTextTarget` → 系统提示词 → `PostAsync` → `ParseTranslation` → 日志「翻译成功[scene]：target=…，N 字 → M 字，tokens in/out，耗时 ms」。
-  `PostAsync`：调用方取消原样抛 `OperationCanceledException`；超时/连不上翻成中文 `TranslateException`；空响应按 HTTP 状态；解析失败且状态码非 2xx 改成 HTTP 状态提示，其余记 `翻译失败[scene]：HTTP n，code=…，响应摘录`。日志（`translate.log`）**从不记 API Key，也不记图片字节**。
+  `PostAsync`：调用方取消原样抛 `OperationCanceledException`；超时/连不上翻成中文 `TranslateException`；空响应按 HTTP 状态；解析失败且状态码非 2xx 改成 HTTP 状态提示，其余记 `翻译失败[scene]：HTTP n，code=…，响应摘录`。日志（当天的 `translate-yyyy-MM-dd.log`）**从不记 API Key，也不记图片字节**。
 - **截图与框选** `Translate/ScreenCapture.cs`、`ScreenshotOverlayForm.cs`：`CaptureVirtualScreen` 按 `SystemInformation.VirtualScreen` 一次 `CopyFromScreen` 拍下整个虚拟桌面。
   框选层是无边框、TopMost、Cover 整个虚拟屏幕的窗口：画上截图、压一层 0x66 暗色，选中的矩形保持原亮度加 2px 蓝框，顶部用圆角药丸提示「拖动鼠标框选要翻译的区域　Esc / 右键取消」。
   左键拖动（≥8px 才算数）、右键 / Esc / 失去焦点（`OnDeactivate`）取消。框选层、结果层和提示条都挂钩子放行名单（见「钩子与注入事件」）。
   `OnOverlaySelected` 在关框选层之前先记下 `overlay.RectangleToScreen(region)` 当结果层的屏幕位置（多显示器、缩放都跟虚拟屏坐标一致）。
 - **排版计算** `TranslateLayout.cs`（`public static`，可单测）：
-  - `IsNoOp(block)`：译文去空白后和原文相同（忽略大小写）→ 不画；`IsDrawable(block, image)` = 非无改动、像素框宽高 ≥4、`StartFontPx ≥ MinCoverFontPx(10)`；`Drawable(blocks, image)` 过滤出可画列表，并把模型重复报的同一段合并掉：去空白后译文有包含关系、长度比 ≥60%、像素框重叠 ≥ 较小块的 8% 视为重复，只留译文更长（一样长留框更大）的那块（模型偶尔把合并过的整段又单独给其中一行再报一遍，两层叠着画会把译文盖花）。
+  - `IsNoOp(block)`：译文去空白后和原文相同（忽略大小写）→ 不画；`IsDrawable(block, image)` = 非无改动、像素框宽高 ≥4、`StartFontPx ≥ MinCoverFontPx(10)`；`UndrawableReason(block, image)` 逐条列出被挡原因（译文同原文 / 框 W×Hpx / 字号 X.Xpx<10，多条用 `+` 连，能画为空串），`DescribeUndrawable(blocks, image)` 拼成「块1：…；块2：…」给「没有可画的」日志用；`Drawable(blocks, image)` 过滤出可画列表，并把模型重复报的同一段合并掉：去空白后译文有包含关系、长度比 ≥60%、像素框重叠 ≥ 较小块的 8% 视为重复，只留译文更长（一样长留框更大）的那块（模型偶尔把合并过的整段又单独给其中一行再报一遍，两层叠着画会把译文盖花）。
   - `StartFontPx(block, image)`：模型报的 `FontSizePx` 先按归一化换算 `× 图高 / 1000`，≥ `MinFitFontPx(6.5)` 就用（不超过框高）；否则若它本身在 [6.5, 框高] 当像素用；再不行给 `min(框高, max(6.5, 换算值))`；`FontSizePx ≤ 0` 退化为框高。缩字由 `FitText` 兜底。
   - `SampleBackground(bitmap, box)`：取**框内**像素每通道中位数当背景色（文字笔画只占框内少部分，背景是多数），框和图片没交集返回 null（调用方退到模型报的 `bg_color`，再退白）。不取框外一圈：游戏窗口实测模型的框常常贴得很紧、压到上一行文字或深色分隔条上，框外一圈采到的多是相邻内容，会把羊皮纸底色采成深棕、上面再画白字。`ContrastColor(bg)`：按 WCAG 相对亮度（sRGB 线性化 `s ≤ 0.03928 ? s/12.92 : ((s+0.055)/1.055)^2.4`，权重 0.2126/0.7152/0.0722）≥ 0.1791 用黑字，否则白字——黑白对比度相等的分界点；旧的 `0.299R+0.587G+0.114B < 140` 阈值会在中等亮度金棕色羊皮纸上选白字（白字发飘），黑字对比度其实更高。
   - `FitText(text, boxSize, startPx, measure, maxLines=2, minPx=6.5)` → `TextFit(FontPx, Lines, Fits)`：「放得下」= 折行数 ≤ maxLines 且 `measure("国Ag", px).Height × 行数 ≤ 框高 + 0.5`；startPx 放得下就用；放不下在 [minPx, startPx] 二分（最多 16 次、精度 0.2px）找最大的放得下的字号；minPx 都放不下返回 Fits=false（按 minPx 折好、最多 maxLines 行，调用方靠 clip 裁溢出）。结果层对整段合并的块按 `round(框高 / 起始字号行高)` 传 `maxLines`（夹在 `MaxLines=2` 与 `MaxLinesCap=8` 之间）。
@@ -558,14 +601,14 @@
   - `BlockAt(blocks, image, point)` 倒序命中，没中返回 -1。
 - **调度** `Translate/TranslationManager.cs`（`internal sealed`，`IDisposable`）：
   - 钩子线程 `OnKeyDown(key)`：两个快捷键都是组合键形态（`IsCombo`），`Matches(vk, ctrl, alt, shift)` 命中就吞掉并 `_post` 回界面线程；
-    `_heldVk` 认出按住不放的自动连发只触发一次，`OnKeyUp` 松开清掉。`Program.OnKeyDown` 在 `_bypass` 之后、语音之后、`_controller` 之前问它。
+    `_heldVk` 认出按住不放的自动连发只触发一次，`OnKeyUp` 松开清掉。`Program.OnKeyDown` 在整窗放行判断之后、语音之后、`_controller` 之前问它。
   - `Configure(settings, apiKey)` 由 `Program` 在启动和每次保存设置后调用；没启用时两个键都当 `KeyBinding.None`。`_prepare`（`Program.PrepareForTranslate`）弹窗前收起候选窗、清掉组合、取消语音。
   - `BeginScreenshot()`（快捷键和托盘「截图翻译」共用）：已有框选层在开就不重复开；没填 API Key 不截屏，直接在鼠标旁弹提示条 `MissingKeyNotice`；截屏失败（`Win32Exception` / `ExternalException`）同样提示条 + 日志。
     框选完成后在关框选层之前先 `Clone` 出选区（`Format32bppArgb`）并记下选区的屏幕矩形，再关框选层、释放整张截图。
   - `ShowWindow()`（快捷键和托盘「翻译…」共用）：复用还活着的翻译窗口，没有就 `new TranslateForm(_target, TranslateWithKeyAsync)` 并 `Show()`。
   - `RunScreenshotTranslationAsync(crop, screenRegion)`：每次新任务取消上一回的 `_pendingShot`、关掉上一张结果层、弹提示条「正在翻译…」（锚在框选区域上）→
     `Task.Run(DoubaoTranslateClient.TranslateScreenshotAsync(crop, _target, _apiKey, ct))` → 回来先核对 `ReferenceEquals(_pendingShot, cts)` →
-    `TranslateLayout.Drawable(blocks, crop.Size)` 为 0 时提示条改成「没有找到需要翻译的文字：可能已经是目标语言，或者字太小了。」→ 否则关提示条、`new TranslateOverlayForm(crop, screenRegion, drawable)`（位图所有权转交结果层，`owned` 置空不再释放）、结果层挂钩子放行并 `Show()`。
+    `TranslateLayout.Drawable(blocks, crop.Size)` 为 0 时记日志 `截图翻译：模型返回 N 块，没有可画的（target=…；块1：…；块2：…）`（目标语言与每块 `UndrawableReason`），提示条改成「没有找到需要翻译的文字：可能已经是目标语言，或者字太小了。」→ 否则关提示条、`new TranslateOverlayForm(crop, screenRegion, drawable)`（位图所有权转交结果层，`owned` 置空不再释放）、结果层挂钩子放行并 `Show()`。
     `OperationCanceledException` 静默；`TranslateException` 提示条显示 `ex.Message`；其他异常记日志 + 提示条「翻译失败：…」；`finally` 释放还没交出去的 `crop`、清 `_pendingShot`、`cts.Dispose()`。
   - 翻译窗口 `TranslateForm` 和结果层 `TranslateOverlayForm` 都是普通置顶小窗/无边框窗，弹出来用 `WindowFocus.Force` 抢前台：
     `AttachThreadInput(当前线程, 前台的线程)` + `BringWindowToTop` + `SetForegroundWindow` + `Activate`，再从热键/托盘这种后台触发的场景拿回键盘焦点。
@@ -583,12 +626,12 @@
   字体 Microsoft YaHei UI 9.75 / 9.75 加粗 / 10.5），`Box` 造只读或可编辑的多行框，`CopyText` 统一「已复制」反馈；覆盖层/提示条的药丸也复用它 9.75pt 的正文字体。
 - **没填 Key**：`TranslationManager.MissingKeyNotice` 是「还没填豆包翻译（火山方舟）的 API Key：托盘右键 → 设置… →「翻译」页填写」，
   截图翻译用提示条显示它（锚在鼠标旁），翻译窗口在状态行里显示它（`TranslateWithKeyAsync` 抛 `TranslateException("", MissingKeyNotice)`）。
-- **凭证与日志**：`Translate/TranslateCredential.cs` → `%APPDATA%\BobIme\translate-key.txt`；`Translate/TranslateLog.cs` → `%APPDATA%\BobIme\translate.log`（256 KB 轮转 `.old.log`）。
-  两者和语音的凭证/日志共用 `CredentialFile` / `FileLog`，各用各的文件名；Key 文件空串即删除，都不在 `settings.json` 里，导出配置、恢复默认、安装包都带不走。
-  日志埋点：框选尺寸与发给的模型名、截图翻译成功（尺寸、PNG 大小、块数、tokens、耗时）、返回 0 块、翻译窗口成功（目标语言、字数、tokens、耗时）、失败（HTTP 状态、业务码、截断响应摘录 120 字）、异常、没填 Key；不记 Key 和图片字节。
+- **凭证与日志**：`Translate/TranslateCredential.cs` → `%APPDATA%\BobIme\translate-key.txt`；`Translate/TranslateLog.cs` → 按天写到 `%APPDATA%\BobIme\translate-yyyy-MM-dd.log`（单日 256 KB 轮转同日期 `.old.log`，保留最近 7 天，旧固定名 `translate.log` 不再写）。
+  两者和语音的凭证/日志共用 `CredentialFile` / `FileLog`，按天分文件与过期清理在 `FileLog.AppendDated`；Key 文件空串即删除，都不在 `settings.json` 里，导出配置、恢复默认、安装包都带不走。
+  日志埋点：启动版本行、框选尺寸与发给的模型名、截图翻译成功（尺寸、PNG 大小、块数、tokens、耗时）、返回 0 块、没有可画的（目标语言与逐块过滤原因：译文同原文/框尺寸/字号数值）、翻译窗口成功（目标语言、字数、tokens、耗时）、失败（HTTP 状态、业务码、截断响应摘录 120 字）、异常、没填 Key；不记 Key 和图片字节。
 - **托盘菜单**：「截图翻译」「翻译…」直接调 `BeginScreenshot` / `ShowWindow`；`Program.RefreshTranslateMenu()` 按 `_settings.TranslateEnabled` 设两项的 `Visible`（`SyncStatus` 里每次刷新），设置里没勾「启用翻译」时托盘菜单里不显示这两项；Key 没填的提示仍留着兜底。
 - 单测在 `tests/BobIme.Core.Tests/TranslateTests.cs`（语言表与归一、自动目标与 `LooksChinese`、提示词、请求体（含 `max_tokens`/无 `response_format`）、`ParseChatResponse` 成功/错误信封/畸形/空结果、`ParseBlocks` 行格式（括号/逗号/空格/字高/闭括号后的 `[字高]`/坏行/夹坐标/大数字）与旧 JSON 兜底（围栏/闲话/裸数组/坏块/夹坐标/颜色）、`ParseColor`、错误码与 HTTP 状态翻译、`ParseTranslation`、
-  `TranslateLayout` 的坐标换算/字号换算/可画判定/重复块合并/框内中位色/`ContrastColor`/`FitText`/`WrapLines`/`BlockAt`、凭证文件、日志追加与轮转、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；真实豆包请求、覆盖层和提示条的实际外观靠临时探针验证，不在单测里跑。
+  `TranslateLayout` 的坐标换算/字号换算/可画判定与逐块不可画原因/重复块合并/框内中位色/`ContrastColor`/`FitText`/`WrapLines`/`BlockAt`、凭证文件、日志追加/轮转/按天分文件与过期清理、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；真实豆包请求、覆盖层和提示条的实际外观靠临时探针验证，不在单测里跑。
 - **游戏窗口实测（2026-12-19 晚，魔兽世界 `Wow.exe` 窗口化全屏 5076×1392，英文界面）**：产品自己的 `CaptureVirtualScreen`（GDI `CopyFromScreen`）能拍到游戏画面（不是黑屏）；地图与任务日志窗口 1170×610 回 21–22 块约 11–13 s、任务面板 380×610 回 17–18 块约 10–11 s、聊天窗 1020×155 回 7 块约 6.8 s。这轮暴露并修掉的代码问题：框外采样被紧贴的相邻行/深色分隔条污染（`SampleBackground` 改框内中位数）、`ContrastColor` 在金黄色羊皮纸上选白字（改 WCAG 相对亮度）、`464 11 569 39 [17] 译文` 这种字高单独括起来的行正则解析错（改正则→手写扫描）、同段又被单独重报一遍叠画（`Drawable` 合并重复块）。**试过但没采用的提示词改动**：加「同一段文字只输出一项…」和「框要完整包住原文…四周各留出一点余量」句子后，同一张地图窗口截图里框的宽度没有稳定改善，还引入新问题——模型把相邻的「返回」按钮译文拼进面包屑（`银月城  返回`）、把 `(Optional)` 和第二行合并后框只盖第一行；所以 `BuildScreenshotPrompt` 维持原样。**仍是模型侧局限**（客户端兜不住，记着别当成回归）：框偏紧时原文词尾漏出（`ck:`、`receive:`）、小字（字高估到 10px 以下）整块被 `MinCoverFontPx` 滤掉、纯色补丁盖在渐变/纹理羊皮纸和红色按钮上有可见色差、地图上的地名大多被模型跳过、同一术语两次运行译名不一致（全识典册/全卷典籍、玩家坐标/玩家位置、放弃任务/放弃）、偶尔把相邻按钮拼进一项。
 
 ## 退出这条路上谁在问

@@ -1,21 +1,24 @@
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 翻译的排查日志：每次截图识别、翻译在 <c>%APPDATA%\BobIme\translate.log</c> 里留几行，和 settings.json 同目录。
+/// 翻译的排查日志：每次截图识别、翻译按天写到 <c>%APPDATA%\BobIme\translate-2026-12-19.log</c>，和 settings.json 同目录。
 /// 只记框选大小、识别/翻译文字长度和摘录、耗时、服务端响应码和错误，绝不记 API Key；
-/// 超过上限时旧文件改名成 translate.old.log。写不进去也不影响翻译本身。
+/// 单日超过 256 KB 时挪成同日期 .old.log，只保留最近 7 天；写不进去也不影响翻译本身。
 /// </summary>
 internal static class TranslateLog
 {
     internal const long MaxBytes = 256 * 1024;
+    internal const int KeepDays = 7;
 
-    public static string FilePath => CredentialFile.PathOf("translate.log");
+    private static string BasePath => CredentialFile.PathOf("translate.log");
+
+    public static string FilePathFor(DateTime day) => FileLog.DatedPath(BasePath, day);
 
     public static void Write(string message)
     {
         try
         {
-            FileLog.Append(FilePath, MaxBytes, message, DateTime.Now);
+            FileLog.AppendDated(BasePath, MaxBytes, KeepDays, message, DateTime.Now);
         }
         catch (Exception)
         {

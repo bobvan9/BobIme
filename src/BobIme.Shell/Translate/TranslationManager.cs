@@ -258,7 +258,9 @@ internal sealed class TranslationManager : IDisposable
             var drawable = TranslateLayout.Drawable(blocks, crop.Size);
             if (drawable.Count == 0)
             {
-                TranslateLog.Write($"截图翻译：模型返回 {blocks.Count} 块，没有可画的（已是目标语言、字太小或译文和原文一样）");
+                TranslateLog.Write(
+                    $"截图翻译：模型返回 {blocks.Count} 块，没有可画的"
+                    + $"（target={_target}；{TranslateLayout.DescribeUndrawable(blocks, crop.Size)}）");
                 CloseNotice();
                 ShowNotice("没有找到需要翻译的文字：可能已经是目标语言，或者字太小了。", error: true, screenRegion);
                 return;

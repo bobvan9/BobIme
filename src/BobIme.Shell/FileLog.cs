@@ -1,10 +1,12 @@
+using System.Globalization;
 using System.Text;
 
 namespace BobIme.Shell;
 
 /// <summary>
-/// 排查日志的小工具：一行一条追加到 <c>%APPDATA%\BobIme\</c> 下的文本文件，超过上限就把旧文件改名成 .old.log。
-/// 主进程里语音、翻译各用各的文件、各用各的上限。
+/// 排查日志的小工具：一行一条追加到 <c>%APPDATA%\BobIme\</c> 下的文本文件。
+/// 固定路径的 <see cref="Append"/> 给单测和旧路径用；主进程日志走 <see cref="AppendDated"/>：
+/// 按天分文件（voice-2026-12-19.log），单日超过上限改名成同日期 .old.log，只保留最近 keepDays 天。
 /// </summary>
 internal static class FileLog
 {
@@ -15,19 +17,115 @@ internal static class FileLog
     {
         lock (Gate)
         {
-            var directory = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
+            EnsureDirectory(path);
+            AppendTo(path, maxBytes, message, timestamp);
+        }
+    }
 
-            var info = new FileInfo(path);
-            if (info.Exists && info.Length > maxBytes)
+    /// <summary>
+    /// 按天分文件追加到 <c>{basePath 去掉扩展名}-yyyy-MM-dd{扩展名}</c>。当天文件超过 maxBytes 时
+    /// 改名成同日期 .old.log（覆盖上一次的）；新建当天文件时顺手删掉早于最近 keepDays 天的日志（含 .old.log）。
+    /// </summary>
+    public static void AppendDated(string basePath, long maxBytes, int keepDays, string message, DateTime timestamp)
+    {
+        lock (Gate)
+        {
+            EnsureDirectory(basePath);
+            var path = DatedPath(basePath, timestamp);
+            var isNewFile = !File.Exists(path);
+            AppendTo(path, maxBytes, message, timestamp);
+            if (isNewFile)
             {
-                File.Move(path, Path.ChangeExtension(path, ".old.log"), overwrite: true);
+                DeleteOlderDays(basePath, timestamp.Date, keepDays);
             }
+        }
+    }
 
-            File.AppendAllText(path, $"{timestamp:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}", FileEncoding);
+    /// <summary>当天日志路径：<c>voice.log</c> + 日期 → <c>voice-2026-12-19.log</c>。</summary>
+    public static string DatedPath(string basePath, DateTime day)
+    {
+        var name = $"{Path.GetFileNameWithoutExtension(basePath)}-{day:yyyy-MM-dd}{Path.GetExtension(basePath)}";
+        var directory = Path.GetDirectoryName(basePath);
+        return string.IsNullOrEmpty(directory) ? name : Path.Combine(directory, name);
+    }
+
+    private static void EnsureDirectory(string path)
+    {
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+    }
+
+    private static void AppendTo(string path, long maxBytes, string message, DateTime timestamp)
+    {
+        var info = new FileInfo(path);
+        if (info.Exists && info.Length > maxBytes)
+        {
+            File.Move(path, Path.ChangeExtension(path, ".old.log"), overwrite: true);
+        }
+
+        File.AppendAllText(path, $"{timestamp:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}", FileEncoding);
+    }
+
+    private static void DeleteOlderDays(string basePath, DateTime today, int keepDays)
+    {
+        if (keepDays <= 0)
+        {
+            return;
+        }
+
+        var directory = Path.GetDirectoryName(basePath);
+        if (string.IsNullOrEmpty(directory))
+        {
+            directory = ".";
+        }
+
+        var stem = Path.GetFileNameWithoutExtension(basePath);
+        var extension = Path.GetExtension(basePath);
+        var prefix = stem + "-";
+        var cutoff = today.AddDays(-(keepDays - 1));
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(directory, prefix + "*" + extension))
+            {
+                var name = Path.GetFileName(file);
+                if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    || !name.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var middle = name[prefix.Length..^extension.Length];
+                var isLogName = middle.Length == 10
+                    || (middle.Length == 14 && middle.EndsWith(".old", StringComparison.OrdinalIgnoreCase));
+                if (!isLogName
+                    || !DateTime.TryParseExact(middle[..10], "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                        DateTimeStyles.None, out var date)
+                    || date >= cutoff)
+                {
+                    continue;
+                }
+
+                TryDelete(file);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 清理老日志失败不影响写日志本身。
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 被别的程序占着就等下次新建当天文件时再清。
         }
     }
 

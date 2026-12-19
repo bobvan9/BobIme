@@ -55,20 +55,43 @@ public static class TranslateLayout
     }
 
     /// <summary>这块要不要画译文：不是无改动、像素框宽高都 ≥ 4、估算字号 ≥ MinCoverFontPx。</summary>
-    public static bool IsDrawable(TranslateBlock block, Size image)
+    public static bool IsDrawable(TranslateBlock block, Size image) => UndrawableReason(block, image).Length == 0;
+
+    /// <summary>这块为什么画不了（给排查日志看）：译文同原文、框太小、字号太小几条都列出来；能画就是空串。</summary>
+    public static string UndrawableReason(TranslateBlock block, Size image)
     {
+        var reasons = new List<string>();
         if (IsNoOp(block))
         {
-            return false;
+            reasons.Add("译文同原文");
         }
 
         var rect = block.ToPixelRect(image);
         if (rect.Width < 4f || rect.Height < 4f)
         {
-            return false;
+            reasons.Add($"框 {rect.Width:0.#}×{rect.Height:0.#}px");
         }
 
-        return StartFontPx(block, image) >= MinCoverFontPx;
+        var font = StartFontPx(block, image);
+        if (font < MinCoverFontPx)
+        {
+            reasons.Add($"字号 {font:0.0}px<{MinCoverFontPx:0}");
+        }
+
+        return string.Join("+", reasons);
+    }
+
+    /// <summary>整批都画不了时逐块列出原因（块1：…；块2：…），给排查日志用。</summary>
+    public static string DescribeUndrawable(IReadOnlyList<TranslateBlock> blocks, Size image)
+    {
+        var parts = new List<string>(blocks.Count);
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            var reason = UndrawableReason(blocks[i], image);
+            parts.Add($"块{i + 1}：{(reason.Length == 0 ? "可画" : reason)}");
+        }
+
+        return string.Join("；", parts);
     }
 
     public static List<TranslateBlock> Drawable(IReadOnlyList<TranslateBlock> blocks, Size image)

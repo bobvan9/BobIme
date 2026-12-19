@@ -44,10 +44,19 @@ internal static class WindowInfo
     /// <summary>前台窗口是不是任务栏、桌面这类 shell 窗口。</summary>
     public static bool IsShellWindow(nint hwnd) => ShellWindows.IsShell(ClassName(hwnd));
 
+    /// <summary>带 WS_EX_NOACTIVATE 的窗口：点它、把它摆上来都不会真的被激活，用户没法拿它当打字对象。</summary>
+    public static bool HasNoActivate(nint hwnd) =>
+        hwnd != 0 && (Native.GetWindowLongPtrW(hwnd, Native.GWL_EXSTYLE).ToInt64() & Native.WS_EX_NOACTIVATE) != 0;
+
+    /// <summary>两条边都短于这个尺寸的窗口放不下光标和一行字，只是事件目标、辅助窗一类的东西。</summary>
+    internal const int MinTypingSide = 32;
+
     /// <summary>
-    /// 前台窗口其实看不见：最小化、被 DWM 藏起来（cloaked），或者整个停在屏幕外
-    /// （WPF 辅助窗常见的 2x2、坐标 -32000）。系统仍可能把它点成前台窗口，
-    /// 这时键发进去没人接，光标也无从谈起——不能当打字对象。
+    /// 前台窗口没法当打字对象：看不见（最小化、被 DWM 藏起来、零尺寸或整个停在屏幕外，
+    /// WPF 辅助窗常见的 2x2、坐标 -32000），小到放不下光标（RustDesk 的 Tao 线程事件目标
+    /// 就是停在 (0,0) 的 16x16 可见窗），或者带 WS_EX_NOACTIVATE——用户点不到也激活不了，
+    /// 成了前台只可能是被程序或系统推上去的。系统仍可能把这类窗口点成前台，
+    /// 这时键发进去没人接，光标也无从谈起。
     /// </summary>
     public static bool IsUnseen(nint hwnd)
     {
@@ -63,17 +72,22 @@ internal static class WindowInfo
         var bounds = Native.GetWindowRect(hwnd, out var rect)
             ? Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom)
             : Rectangle.Empty;
+        var exStyle = Native.GetWindowLongPtrW(hwnd, Native.GWL_EXSTYLE).ToInt64();
         var virtualScreen = new Rectangle(
             Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN),
             Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN),
             Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN),
             Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
-        return Unseen(visible, iconic, cloaked, bounds, virtualScreen);
+        return Unseen(visible, iconic, cloaked, bounds, virtualScreen, exStyle);
     }
 
-    /// <summary>判据单独摆出来，单测直接喂矩形，不用真去开窗口。</summary>
-    internal static bool Unseen(bool visible, bool iconic, bool cloaked, Rectangle bounds, Rectangle screen) =>
-        !visible || iconic || cloaked || bounds.Width <= 0 || bounds.Height <= 0 || !bounds.IntersectsWith(screen);
+    /// <summary>判据单独摆出来，单测直接喂矩形和样式位，不用真去开窗口。</summary>
+    internal static bool Unseen(
+        bool visible, bool iconic, bool cloaked, Rectangle bounds, Rectangle screen, long exStyle) =>
+        !visible || iconic || cloaked
+        || bounds.Width <= 0 || bounds.Height <= 0 || !bounds.IntersectsWith(screen)
+        || (bounds.Width < MinTypingSide && bounds.Height < MinTypingSide)
+        || (exStyle & Native.WS_EX_NOACTIVATE) != 0;
 
     /// <summary>窗口类名，例如 <c>Shell_TrayWnd</c>；读不到就是 <c>null</c>。</summary>
     public static string? ClassName(nint hwnd)
@@ -87,4 +101,14 @@ internal static class WindowInfo
         var length = Native.GetClassNameW(hwnd, buffer, buffer.Capacity);
         return length == 0 ? null : buffer.ToString(0, length);
     }
+
+    /// <summary>排查日志里的一行窗口描述：句柄、进程名、窗口类、是否自家进程、是否 NOACTIVATE。</summary>
+    public static string Describe(nint hwnd) =>
+        FormatDescription(hwnd, ExeName(hwnd), ClassName(hwnd), IsOwnProcess(hwnd), HasNoActivate(hwnd));
+
+    /// <summary>纯拼字符串，单测直接喂值。</summary>
+    internal static string FormatDescription(
+        nint hwnd, string? exeName, string? className, bool ownProcess, bool noActivate) =>
+        $"hwnd=0x{(long)hwnd:X}，进程={exeName ?? "?"}，类={className ?? "?"}，"
+        + $"自家={(ownProcess ? "是" : "否")}，NOACTIVATE={(noActivate ? "是" : "否")}";
 }

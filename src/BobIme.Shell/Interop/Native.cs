@@ -54,11 +54,15 @@ internal static class Native
     public const int GWL_EXSTYLE = -20;
     public const uint GA_ROOT = 2;
 
-    // 换窗口这件事用系统事件知道，不去轮询。
+    // 换窗口、窗口里换焦点控件都用系统事件知道，不去轮询。
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    public const uint EVENT_OBJECT_FOCUS = 0x8005;
 
     /// <summary>回调在本进程的输入队列里跑，不影响发事件的程序；自家窗口的事件也照收，过滤要自己做。</summary>
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+
+    /// <summary>别的进程发的事件照收，自家进程的不送来。</summary>
+    public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
 
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 

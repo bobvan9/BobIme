@@ -81,7 +81,7 @@ internal sealed class CaretProbe
             }
 
             var thread = new Thread(Loop) { IsBackground = true, Name = "BobIme caret probe" };
-            // UIA 客户端从 MTA 线程调没问题；COM 对象只在这条线程上创建和使用，不跨线程碰。
+            // UIA 客户端从 MTA 线程调没问题；这条线程和焦点探针同属进程唯一的 MTA，共用的 UIA 客户端直接调。
             thread.SetApartmentState(ApartmentState.MTA);
             _thread = thread;
             thread.Start();

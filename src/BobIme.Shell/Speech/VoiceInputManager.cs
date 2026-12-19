@@ -138,11 +138,15 @@ internal sealed class VoiceInputManager : IDisposable
         Dispatch(_hotkey.OnKeyUp(key).Action);
     }
 
-    /// <summary>界面线程调用：取消正在进行的那次录音（切走窗口、打开设置、停用输入法、退出）；reason 只进日志。</summary>
-    public void Cancel(string reason)
+    /// <summary>界面线程调用：当前有没有一段录音或识别还没收尾；需要附带排查详情时才读窗口信息。</summary>
+    public bool HasSession => _session is not null;
+
+    /// <summary>界面线程调用：取消正在进行的那次录音（切走窗口、打开设置、停用输入法、退出）；reason 只进日志，
+    /// detail 非空时附在 reason 后面的括号里。</summary>
+    public void Cancel(string reason, string? detail = null)
     {
         _hotkey.Abort();
-        CancelSession(reason);
+        CancelSession(reason, detail);
     }
 
     public void Dispose()
@@ -305,7 +309,7 @@ internal sealed class VoiceInputManager : IDisposable
         s.StopSignal.TrySetResult();
     }
 
-    private void CancelSession(string reason)
+    private void CancelSession(string reason, string? detail = null)
     {
         var s = _session;
         if (s is null)
@@ -313,7 +317,7 @@ internal sealed class VoiceInputManager : IDisposable
             return;
         }
 
-        VoiceLog.Write($"取消：{reason}");
+        VoiceLog.Write(detail is null ? $"取消：{reason}" : $"取消：{reason}（{detail}）");
         // 先摘掉会话：紧接着再来的一段新录音不用等旧会话的收尾跑完。
         _session = null;
         _overlay.HideOverlay();

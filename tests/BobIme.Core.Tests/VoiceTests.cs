@@ -103,6 +103,71 @@ public class VoiceTests
         Assert.Equal(new string('字', 80) + "…", VoiceLog.Clip(new string('字', 81)));
     }
 
+    [Fact]
+    public void LogPathFor_AddsTheDayToTheFileName() =>
+        Assert.Equal("voice-2026-12-19.log", Path.GetFileName(VoiceLog.FilePathFor(new DateTime(2026, 12, 19))));
+
+    [Fact]
+    public void DatedLog_WritesOneFilePerDayAndRotatesOverflowWithinTheDay()
+    {
+        var dir = TempLogDir();
+        try
+        {
+            var basePath = Path.Combine(dir, "voice.log");
+            FileLog.AppendDated(basePath, 1000, keepDays: 7, "第一行", new DateTime(2026, 12, 18, 9, 5, 3, 7));
+            FileLog.AppendDated(basePath, 1000, keepDays: 7, "第二行", new DateTime(2026, 12, 19, 9, 5, 4, 10));
+
+            var day1 = Path.Combine(dir, "voice-2026-12-18.log");
+            var day2 = Path.Combine(dir, "voice-2026-12-19.log");
+            Assert.Equal("2026-12-18 09:05:03.007 第一行" + Environment.NewLine, File.ReadAllText(day1));
+            Assert.Equal("2026-12-19 09:05:04.010 第二行" + Environment.NewLine, File.ReadAllText(day2));
+
+            File.WriteAllText(day2, new string('x', 100));
+            FileLog.AppendDated(basePath, 50, keepDays: 7, "新的", new DateTime(2026, 12, 19, 9, 5, 5));
+
+            var old = Path.Combine(dir, "voice-2026-12-19.old.log");
+            Assert.True(File.Exists(old));
+            Assert.DoesNotContain("新的", File.ReadAllText(old));
+            Assert.Equal("2026-12-19 09:05:05.000 新的" + Environment.NewLine, File.ReadAllText(day2));
+            Assert.True(File.Exists(day1));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DatedLog_OnNewDayFile_DeletesLogsOutsideKeepDaysButKeepsOtherFiles()
+    {
+        var dir = TempLogDir();
+        try
+        {
+            var basePath = Path.Combine(dir, "translate.log");
+            string InDir(string name) => Path.Combine(dir, name);
+            File.WriteAllText(InDir("translate-2026-12-15.log"), "old");
+            File.WriteAllText(InDir("translate-2026-12-16.log"), "old");
+            File.WriteAllText(InDir("translate-2026-12-16.old.log"), "old");
+            File.WriteAllText(InDir("translate-2026-12-17.log"), "keep");
+            File.WriteAllText(InDir("voice-2026-12-16.log"), "other log");
+            File.WriteAllText(InDir("translate-key.txt"), "key");
+
+            FileLog.AppendDated(basePath, 1000, keepDays: 3, "新的", new DateTime(2026, 12, 19, 9, 0, 0));
+
+            Assert.False(File.Exists(InDir("translate-2026-12-15.log")));
+            Assert.False(File.Exists(InDir("translate-2026-12-16.log")));
+            Assert.False(File.Exists(InDir("translate-2026-12-16.old.log")));
+            Assert.True(File.Exists(InDir("translate-2026-12-17.log")));
+            Assert.True(File.Exists(InDir("translate-2026-12-19.log")));
+            Assert.True(File.Exists(InDir("voice-2026-12-16.log")));
+            Assert.True(File.Exists(InDir("translate-key.txt")));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     // ---- 请求体 ----
 
     [Fact]
@@ -846,6 +911,13 @@ public class VoiceTests
 
     private static string TempLogFile() =>
         Path.Combine(Path.GetTempPath(), $"bobime-voice-log-{Guid.NewGuid():N}.log");
+
+    private static string TempLogDir()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"bobime-log-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
 
     private static byte[] ServerFrame(string json, bool gzip = false, int? sequence = null, bool last = false)
     {
