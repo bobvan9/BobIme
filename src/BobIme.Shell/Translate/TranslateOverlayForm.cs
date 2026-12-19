@@ -4,7 +4,8 @@ using System.Runtime.InteropServices;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 路线一的结果层：把框选的截图原样铺在框选区域上，每个文字块先用采样到的背景色盖掉原文、再统一用 9pt 画译文；
+/// 路线一的结果层：把框选的截图原样铺在框选区域上，每个文字块先用采样到的背景色盖掉原文、再默认用 12pt 画译文
+/// （原框高度连一行 12pt 都放不下时改用 9pt）；放不下的译文折行、能右扩就右扩，仍溢出就加滚动条（和字号无关）；
 /// 点某块文字复制它的译文，Ctrl+C 或右上角「复制全部」复制全部译文，Esc、右键或点击覆盖层外任何地方关闭。
 /// 自己拿焦点（为了接 Esc / Ctrl+C），挂到钩子的临时放行名单上。
 /// 传进来的框选位图归它所有，关掉时释放。
@@ -39,8 +40,10 @@ internal sealed class TranslateOverlayForm : Form
     private readonly List<TranslateBlock> _drawable;
     private readonly List<DrawnBlock> _drawn = new();
     private readonly Dictionary<TranslateBlock, float> _scrollOffsets = new();
-    private readonly Dictionary<bool, Font> _fonts = new();
+    private readonly Dictionary<TranslateBlock, (Color Background, Color Foreground)> _styles = new();
+    private readonly Dictionary<(bool Bold, float FontPx), Font> _fonts = new();
     private float _overlayFontPx;
+    private float _fallbackFontPx;
     private readonly Font _pillFont = TranslateUi.BodyFont();
     private readonly System.Windows.Forms.Timer _toastTimer = new() { Interval = ToastMs };
     private string? _toast;
@@ -148,9 +151,34 @@ internal sealed class TranslateOverlayForm : Form
         }
     }
 
-    /// <summary>流式翻译中途更新文字块：重新排版并重绘，原来的块被新块表替换（已滚动的块保留滚动位置）。</summary>
+    /// <summary>流式翻译中途更新文字块：新增块只排版自己并复算受影响的旧块，重排块表时才整表重建（已滚动的块保留滚动位置）。</summary>
     public void UpdateDrawable(IReadOnlyList<TranslateBlock> drawableBlocks)
     {
+        var common = 0;
+        while (common < _drawable.Count
+            && common < drawableBlocks.Count
+            && Equals(_drawable[common], drawableBlocks[common]))
+        {
+            common++;
+        }
+
+        if (common == _drawable.Count)
+        {
+            if (common == drawableBlocks.Count)
+            {
+                return;
+            }
+
+            for (var i = common; i < drawableBlocks.Count; i++)
+            {
+                _drawable.Add(drawableBlocks[i]);
+            }
+
+            AppendLayout(common);
+            Invalidate();
+            return;
+        }
+
         foreach (var drawn in _drawn)
         {
             if (drawn.Scrollable)
@@ -161,7 +189,6 @@ internal sealed class TranslateOverlayForm : Form
 
         _drawable.Clear();
         _drawable.AddRange(drawableBlocks);
-        _drawn.Clear();
         PrepareLayout();
         Invalidate();
     }
@@ -325,62 +352,219 @@ internal sealed class TranslateOverlayForm : Form
     {
         using var g = Graphics.FromImage(_crop);
         using var screen = Graphics.FromHwnd(IntPtr.Zero);
-        _overlayFontPx = TranslateLayout.OverlayFontPx(screen.DpiY);
+        UpdateFontSizes(screen.DpiY);
         var imageBounds = new RectangleF(0, 0, _crop.Width, _crop.Height);
-        var blocks = new List<(TranslateBlock Block, RectangleF Rect)>(_drawable.Count);
-        foreach (var block in _drawable)
-        {
-            blocks.Add((block, RectangleF.Intersect(block.ToPixelRect(_crop.Size), imageBounds)));
-        }
-
+        var blocks = BlockRects(_drawable);
+        _drawn.Clear();
         for (var i = 0; i < blocks.Count; i++)
         {
-            var (block, rect) = blocks[i];
+            if (LayoutBlock(i, blocks, imageBounds, g, preservedScroll: null) is { } drawn)
+            {
+                _drawn.Add(drawn);
+            }
+        }
+    }
+
+    private void UpdateFontSizes(float dpiY)
+    {
+        _overlayFontPx = TranslateLayout.OverlayFontPx(dpiY);
+        _fallbackFontPx = TranslateLayout.OverlayFallbackFontPx(dpiY);
+    }
+
+    private void AppendLayout(int firstAdded)
+    {
+        using var g = Graphics.FromImage(_crop);
+        using var screen = Graphics.FromHwnd(IntPtr.Zero);
+        UpdateFontSizes(screen.DpiY);
+        var imageBounds = new RectangleF(0, 0, _crop.Width, _crop.Height);
+        var blocks = BlockRects(_drawable);
+        var existingCount = _drawn.Count;
+        var addedRects = new List<RectangleF>(blocks.Count - firstAdded);
+        for (var i = firstAdded; i < blocks.Count; i++)
+        {
+            var rect = blocks[i].Rect;
             if (rect.Width < 2f || rect.Height < 2f)
             {
                 continue;
             }
 
-            var background = TranslateLayout.SampleBackground(_crop, Rectangle.Round(rect)) ?? block.BackgroundColor ?? Color.White;
-            var foreground = block.TextColor is Color guessed && ColorDelta(guessed, background) >= MinColorDelta
-                ? guessed
-                : TranslateLayout.ContrastColor(background);
-            var bold = block.Bold;
-            var font = FontFor(bold);
-            var measure = MeasureFor(g, font);
-            var wrapped = TranslateLayout.WrapAtFont(block.Translation, rect.Width, _overlayFontPx, rect.Height, measure);
-            var box = rect;
-            if (wrapped.Overflows
-                && TryWidenToFitAtFont(i, rect, blocks, imageBounds, block.Translation, _overlayFontPx, background, measure) is RectangleF widened)
+            addedRects.Add(rect);
+            if (LayoutBlock(i, blocks, imageBounds, g, preservedScroll: null) is { } drawn)
             {
-                box = widened;
-                wrapped = TranslateLayout.WrapAtFont(block.Translation, box.Width, _overlayFontPx, box.Height, measure);
+                _drawn.Add(drawn);
+            }
+        }
+
+        if (addedRects.Count == 0)
+        {
+            return;
+        }
+
+        for (var j = 0; j < existingCount; j++)
+        {
+            var drawn = _drawn[j];
+            if (!NeedsRelayout(drawn, addedRects, imageBounds))
+            {
+                continue;
             }
 
-            if (box.Height < wrapped.LineHeight)
+            var index = IndexOfBlock(blocks, drawn.Block);
+            if (index < 0)
             {
-                box = TranslateLayout.GrowToMinHeight(box, wrapped.LineHeight, imageBounds);
-                wrapped = TranslateLayout.WrapAtFont(block.Translation, box.Width, _overlayFontPx, box.Height, measure);
+                continue;
             }
 
-            var scrollable = wrapped.Overflows && wrapped.Lines.Count > 1;
-            if (scrollable)
+            if (LayoutBlock(index, blocks, imageBounds, g, drawn.Scrollable ? drawn.ScrollOffset : null) is { } updated)
             {
-                wrapped = TranslateLayout.WrapAtFont(block.Translation, Math.Max(1f, box.Width - ScrollbarReserve), _overlayFontPx, box.Height, measure);
+                _drawn[j] = updated;
             }
+        }
+    }
 
-            var cover = RectangleF.Intersect(RectangleF.Inflate(box, TranslateLayout.CoverInflate, TranslateLayout.CoverInflate), imageBounds);
-            var textTop = box.Top + Math.Max(0f, (box.Height - wrapped.ContentHeight) / 2f);
-            var drawn = new DrawnBlock(
-                block, cover, box, background, foreground, font, wrapped.Lines, wrapped.LineHeight, box.Left, textTop, wrapped.ContentHeight, scrollable);
-            if (scrollable && _scrollOffsets.TryGetValue(block, out var saved))
+    private List<(TranslateBlock Block, RectangleF Rect)> BlockRects(IReadOnlyList<TranslateBlock> drawableBlocks)
+    {
+        var imageBounds = new RectangleF(0, 0, _crop.Width, _crop.Height);
+        var blocks = new List<(TranslateBlock Block, RectangleF Rect)>(drawableBlocks.Count);
+        foreach (var block in drawableBlocks)
+        {
+            blocks.Add((block, RectangleF.Intersect(block.ToPixelRect(_crop.Size), imageBounds)));
+        }
+
+        return blocks;
+    }
+
+    private bool NeedsRelayout(DrawnBlock drawn, List<RectangleF> addedRects, RectangleF imageBounds)
+    {
+        var original = RectangleF.Intersect(drawn.Block.ToPixelRect(_crop.Size), imageBounds);
+        if (drawn.Box.Width <= original.Width + 0.01f)
+        {
+            return false;
+        }
+
+        foreach (var rect in addedRects)
+        {
+            if (rect.Top < original.Bottom
+                && rect.Bottom > original.Top
+                && rect.Left - TranslateLayout.CoverInflate < drawn.Box.Right - 0.01f)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int IndexOfBlock(List<(TranslateBlock Block, RectangleF Rect)> blocks, TranslateBlock block)
+    {
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            if (ReferenceEquals(blocks[i].Block, block))
+            {
+                return i;
+            }
+        }
+
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            if (Equals(blocks[i].Block, block))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private DrawnBlock? LayoutBlock(
+        int index,
+        List<(TranslateBlock Block, RectangleF Rect)> blocks,
+        RectangleF imageBounds,
+        Graphics g,
+        float? preservedScroll)
+    {
+        var (block, rect) = blocks[index];
+        if (rect.Width < 2f || rect.Height < 2f)
+        {
+            return null;
+        }
+
+        var (background, foreground) = StyleFor(block, rect);
+        // 默认 12pt；只有原框高度连一行 12pt 都放不下才回退 9pt，译文溢不溢出、要不要滚动条都不影响字号。
+        var fontPx = rect.Height + 0.5f >= FontFor(block.Bold, _overlayFontPx).GetHeight(g) ? _overlayFontPx : _fallbackFontPx;
+        var fitted = FitAtFont(index, rect, blocks, imageBounds, block.Translation, block.Bold, fontPx, background, g);
+        var box = fitted.Box;
+        var wrapped = fitted.Wrapped;
+        var font = FontFor(block.Bold, fontPx);
+        var scrollable = wrapped.Overflows && wrapped.Lines.Count > 1;
+        if (scrollable)
+        {
+            wrapped = TranslateLayout.WrapAtFont(block.Translation, Math.Max(1f, box.Width - ScrollbarReserve), fontPx, box.Height, MeasureFor(g, font));
+        }
+
+        var cover = RectangleF.Intersect(RectangleF.Inflate(box, TranslateLayout.CoverInflate, TranslateLayout.CoverInflate), imageBounds);
+        var textTop = box.Top + Math.Max(0f, (box.Height - wrapped.ContentHeight) / 2f);
+        var drawn = new DrawnBlock(
+            block, cover, box, background, foreground, font, wrapped.Lines, wrapped.LineHeight, box.Left, textTop, wrapped.ContentHeight, scrollable);
+        if (scrollable)
+        {
+            if (preservedScroll is float saved)
             {
                 drawn.ScrollOffset = Math.Clamp(saved, 0f, drawn.MaxScroll);
             }
-
-            UpdateScrollbar(drawn);
-            _drawn.Add(drawn);
+            else if (_scrollOffsets.TryGetValue(block, out var remembered))
+            {
+                drawn.ScrollOffset = Math.Clamp(remembered, 0f, drawn.MaxScroll);
+            }
         }
+
+        UpdateScrollbar(drawn);
+        return drawn;
+    }
+
+    private (RectangleF Box, TranslateLayout.WrappedText Wrapped) FitAtFont(
+        int index,
+        RectangleF rect,
+        List<(TranslateBlock Block, RectangleF Rect)> blocks,
+        RectangleF imageBounds,
+        string text,
+        bool bold,
+        float fontPx,
+        Color background,
+        Graphics g)
+    {
+        var measure = MeasureFor(g, FontFor(bold, fontPx));
+        var box = rect;
+        var wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure);
+        if (box.Height < wrapped.LineHeight)
+        {
+            box = TranslateLayout.GrowToMinHeight(box, wrapped.LineHeight, imageBounds);
+            wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure);
+        }
+
+        if (wrapped.Overflows
+            && TryWidenToFitAtFont(index, box, blocks, imageBounds, text, fontPx, background, measure) is RectangleF widened)
+        {
+            box = widened;
+            wrapped = TranslateLayout.WrapAtFont(text, box.Width, fontPx, box.Height, measure);
+        }
+
+        return (box, wrapped);
+    }
+
+    private (Color Background, Color Foreground) StyleFor(TranslateBlock block, RectangleF rect)
+    {
+        if (_styles.TryGetValue(block, out var style))
+        {
+            return style;
+        }
+
+        var background = TranslateLayout.SampleBackground(_crop, Rectangle.Round(rect)) ?? block.BackgroundColor ?? Color.White;
+        var foreground = block.TextColor is Color guessed && ColorDelta(guessed, background) >= MinColorDelta
+            ? guessed
+            : TranslateLayout.ContrastColor(background);
+        style = (background, foreground);
+        _styles[block] = style;
+        return style;
     }
 
     private RectangleF? TryWidenToFitAtFont(
@@ -610,12 +794,12 @@ internal sealed class TranslateOverlayForm : Form
         return new SizeF(measured.Width, font.GetHeight(g));
     }
 
-    private Font FontFor(bool bold)
+    private Font FontFor(bool bold, float fontPx)
     {
-        if (!_fonts.TryGetValue(bold, out var font))
+        if (!_fonts.TryGetValue((bold, fontPx), out var font))
         {
-            font = new Font("Microsoft YaHei UI", _overlayFontPx, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
-            _fonts[bold] = font;
+            font = new Font("Microsoft YaHei UI", fontPx, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+            _fonts[(bold, fontPx)] = font;
         }
 
         return font;

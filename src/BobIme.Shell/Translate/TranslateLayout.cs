@@ -3,17 +3,25 @@ using System.Drawing;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、统一字号、背景取色、
-/// 按统一字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）、点击命中哪一块。
-/// 文字绘制、颜色选择、滚动条这些留在 <c>TranslateOverlayForm</c> 里做。
+/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、默认字号、背景取色、
+/// 按给定字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）、点击命中哪一块。
+/// 文字绘制、颜色选择、字号回退（原框放不下一行 12pt 时改 9pt）、滚动条这些留在 <c>TranslateOverlayForm</c> 里做。
 /// </summary>
 public static class TranslateLayout
 {
-    /// <summary>结果层译文统一用的字号（磅），不随原文字号或模型估算值变化。</summary>
-    public const float OverlayFontPt = 9f;
+    /// <summary>结果层译文默认用的字号（磅），不随原文字号或模型估算值变化。</summary>
+    public const float OverlayFontPt = 12f;
 
-    /// <summary>把统一字号按屏幕 DPI 换算成 GDI+ Pixel 字体的像素大小；排版和绘制共用，避免两边 DPI 不一致。</summary>
-    public static float OverlayFontPx(float dpiY) => OverlayFontPt * dpiY / 72f;
+    /// <summary>原框连一行默认字号都放不下时改用的回退字号（磅，旧版统一字号）。</summary>
+    public const float OverlayFallbackFontPt = 9f;
+
+    /// <summary>把默认字号按屏幕 DPI 换算成 GDI+ Pixel 字体的像素大小；排版和绘制共用，避免两边 DPI 不一致。</summary>
+    public static float OverlayFontPx(float dpiY) => ToPixel(OverlayFontPt, dpiY);
+
+    /// <summary>把回退字号按屏幕 DPI 换算成像素大小。</summary>
+    public static float OverlayFallbackFontPx(float dpiY) => ToPixel(OverlayFallbackFontPt, dpiY);
+
+    private static float ToPixel(float pt, float dpiY) => pt * dpiY / 72f;
 
     /// <summary>盖住原文时框向外多盖一点，吃掉模型框偏紧和抗锯齿边缘（实测 1px 会漏出词尾的字）。</summary>
     public const float CoverInflate = 2f;
@@ -22,7 +30,7 @@ public static class TranslateLayout
     public static bool IsNoOp(TranslateBlock block) =>
         string.Equals(block.Text.Trim(), block.Translation.Trim(), StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>这块要不要画译文：不是无改动、像素框宽高都 ≥ 4；原文字号不参与判断，译文统一 9pt。</summary>
+    /// <summary>这块要不要画译文：不是无改动、像素框宽高都 ≥ 4；原文字号不参与判断，译文默认 12pt（放不下时可能回退 9pt）。</summary>
     public static bool IsDrawable(TranslateBlock block, Size image) => UndrawableReason(block, image).Length == 0;
 
     /// <summary>这块为什么画不了（给排查日志看）：译文同原文、框太小几条都列出来；能画就是空串。</summary>
@@ -250,7 +258,8 @@ public static class TranslateLayout
 
     /// <summary>
     /// 原框比一行译文还矮时，以原框中心为基准把高度撑到一行高（夹在图片范围内）。
-    /// 统一 9pt 后小字原框可能装不下一行，撑开而不是裁掉半行或缩字。
+    /// 固定字号后小字原框可能装不下一行，撑开而不是裁掉半行或缩字；要先撑高再右扩，
+    /// 12pt 行高比多数原文字框高，不先撑高的话单行永远判超框、右扩永远不会成功。
     /// </summary>
     public static RectangleF GrowToMinHeight(RectangleF box, float minHeight, RectangleF bounds)
     {
@@ -265,8 +274,8 @@ public static class TranslateLayout
     }
 
     /// <summary>
-    /// 原框在统一字号下放不下（要滚动）时，尝试向右扩宽到 ≤ maxWidth，找一个能单屏放下、不滚动的最小宽度。
-    /// 原框已经放得下、或扩到 maxWidth 仍放不下（该滚动还得滚动）时返回 null——结果层不缩字、也不白扩。
+    /// 原框在给定字号下放不下（要滚动）时，尝试向右扩宽到 ≤ maxWidth，找一个能单屏放下、不滚动的最小宽度。
+    /// 原框已经放得下、或扩到 maxWidth 仍放不下（该滚动还得滚动）时返回 null——结果层不白扩。
     /// </summary>
     public static float? WidthToFitAtFont(
         string text,

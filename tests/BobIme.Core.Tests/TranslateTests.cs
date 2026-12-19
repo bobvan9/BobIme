@@ -1,4 +1,7 @@
+using System.Collections;
 using System.Drawing;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using BobIme.Shell;
 using BobIme.Shell.Interop;
@@ -593,13 +596,229 @@ public class TranslateTests
     }
 
     [Fact]
-    public void OverlayFont_IsAlwaysNinePointsRegardlessOfOriginalTextSize()
+    public void OverlayFont_DefaultsToTwelvePointsWithNinePointFallbackRegardlessOfOriginalTextSize()
     {
-        Assert.Equal(9f, TranslateLayout.OverlayFontPt);
+        Assert.Equal(12f, TranslateLayout.OverlayFontPt);
+        Assert.Equal(9f, TranslateLayout.OverlayFallbackFontPt);
 
-        // 9pt 按屏幕 DPI 换成 GDI+ Pixel 字体：96 DPI 是 12px，120 DPI 是 15px。
-        Assert.Equal(12f, TranslateLayout.OverlayFontPx(96f), 3);
-        Assert.Equal(15f, TranslateLayout.OverlayFontPx(120f), 3);
+        // 按屏幕 DPI 换成 GDI+ Pixel 字体：96 DPI 下 12pt=16px、9pt=12px；120 DPI 下 20px、15px。
+        Assert.Equal(16f, TranslateLayout.OverlayFontPx(96f), 3);
+        Assert.Equal(20f, TranslateLayout.OverlayFontPx(120f), 3);
+        Assert.Equal(12f, TranslateLayout.OverlayFallbackFontPx(96f), 3);
+        Assert.Equal(15f, TranslateLayout.OverlayFallbackFontPx(120f), 3);
+    }
+
+    [Fact]
+    public void OverlayLayout_UsesTwelvePointFontWhenTheBlockHasRoom()
+    {
+        RunSta(() =>
+        {
+            var block = Block(20, 20, 600, 90, "Hello world");
+            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [block]);
+            var drawn = DrawnBlocks(form)[0]!;
+            var font = (Font)DrawnProp(drawn, "Font");
+
+            Assert.Equal(FormField(form, "_overlayFontPx"), font.Size, 3);
+            Assert.False((bool)DrawnProp(drawn, "Scrollable"));
+        });
+    }
+
+    [Fact]
+    public void OverlayLayout_FallsBackToNinePointWhenTheBoxCannotHoldOneTwelvePointLine()
+    {
+        RunSta(() =>
+        {
+            const string text = "Hello world";
+            var (_, line12, line9) = MeasureOverlayFont(text);
+
+            // 框高在 9pt 行高和 12pt 行高之间：12pt 连一行都放不下 → 回退 9pt；和要不要滚动无关。
+            var boxHeight = (int)MathF.Ceiling((line9 + line12) / 2f);
+            Assert.True(line9 <= boxHeight && boxHeight < line12);
+            var block = Block(20, 20, 600, 20 + boxHeight, text);
+            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [block]);
+            var drawn = DrawnBlocks(form)[0]!;
+            var font = (Font)DrawnProp(drawn, "Font");
+
+            Assert.Equal(FormField(form, "_fallbackFontPx"), font.Size, 3);
+            Assert.False((bool)DrawnProp(drawn, "Scrollable"));
+        });
+    }
+
+    [Fact]
+    public void OverlayLayout_KeepsTwelvePointWithScrollbarWhenTextOverflows()
+    {
+        RunSta(() =>
+        {
+            const string text = "pack my box with five dozen liquor jugs and move it to the old dock now";
+            var (width12, line12, _) = MeasureOverlayFont(text);
+
+            // 框高够一行 12pt，但窄到要折成多行、贴右缘没空间右扩：保持 12pt，溢出的部分用滚动条，不因为要滚动而缩字。
+            var boxWidth = (int)MathF.Round(width12 * 0.5f);
+            var boxHeight = (int)MathF.Ceiling(line12);
+            var boxRight = 990;
+            var block = Block(boxRight - boxWidth, 10, boxRight, 10 + boxHeight, text);
+            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [block]);
+            var drawn = DrawnBlocks(form)[0]!;
+            var font = (Font)DrawnProp(drawn, "Font");
+
+            Assert.Equal(FormField(form, "_overlayFontPx"), font.Size, 3);
+            Assert.True((bool)DrawnProp(drawn, "Scrollable"));
+            Assert.True((float)DrawnProp(drawn, "MaxScroll") > 0f);
+        });
+    }
+
+    [Fact]
+    public void OverlayLayout_ShortBoxUsesNinePointAndStillScrollsWhenTextOverflows()
+    {
+        RunSta(() =>
+        {
+            const string text = "pack my box with five dozen liquor jugs and move it to the old dock now";
+            var (width12, line12, line9) = MeasureOverlayFont(text);
+
+            // 框高只够一行 9pt（12pt 一行放不下 → 9pt），译文又折成多行、贴右缘扩不开：9pt 照样加滚动条。
+            var boxWidth = (int)MathF.Round(width12 * 0.5f);
+            var boxHeight = (int)MathF.Ceiling((line9 + line12) / 2f);
+            var boxRight = 990;
+            var block = Block(boxRight - boxWidth, 10, boxRight, 10 + boxHeight, text);
+            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [block]);
+            var drawn = DrawnBlocks(form)[0]!;
+            var font = (Font)DrawnProp(drawn, "Font");
+
+            Assert.Equal(FormField(form, "_fallbackFontPx"), font.Size, 3);
+            Assert.True((bool)DrawnProp(drawn, "Scrollable"));
+            Assert.True((float)DrawnProp(drawn, "MaxScroll") > 0f);
+        });
+    }
+
+    [Fact]
+    public void OverlayLayout_GrowsShortBoxToOneLineBeforeWideningRight()
+    {
+        RunSta(() =>
+        {
+            var text = "Short box that can still fit on one line by widening to the right";
+            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [Block(100, 100, 150, 112, text)]);
+            var drawn = DrawnBlocks(form)[0]!;
+            var box = (RectangleF)DrawnProp(drawn, "Box");
+            var font = (Font)DrawnProp(drawn, "Font");
+
+            // 12px 高的窄框连 12pt 一行都放不下 → 9pt；9pt 一行也矮于框高 → 先撑到一行高再向右扩成单行。
+            Assert.Equal(FormField(form, "_fallbackFontPx"), font.Size, 3);
+            Assert.True(box.Width > 150f, $"expected a widened box, got width {box.Width}");
+            Assert.True(box.Height >= font.GetHeight(), $"expected the box to grow to one line, got height {box.Height}");
+            Assert.False((bool)DrawnProp(drawn, "Scrollable"));
+        });
+    }
+
+    private static (float Width, float Line12, float Line9) MeasureOverlayFont(string text)
+    {
+        using var metrics = new Bitmap(1, 1);
+        using var g = Graphics.FromImage(metrics);
+        using var screen = Graphics.FromHwnd(IntPtr.Zero);
+        var dpiY = screen.DpiY;
+        using var large = new Font("Microsoft YaHei UI", TranslateLayout.OverlayFontPx(dpiY), FontStyle.Regular, GraphicsUnit.Pixel);
+        using var small = new Font("Microsoft YaHei UI", TranslateLayout.OverlayFallbackFontPx(dpiY), FontStyle.Regular, GraphicsUnit.Pixel);
+        var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+        format.FormatFlags |= StringFormatFlags.NoWrap;
+        return (g.MeasureString(text, large, new PointF(0, 0), format).Width, large.GetHeight(g), small.GetHeight(g));
+    }
+
+    private static float FormField(TranslateOverlayForm form, string name) =>
+        (float)typeof(TranslateOverlayForm)
+            .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(form)!;
+
+    [Fact]
+    public void OverlayUpdate_AppendsOnlyNewBlocksAndKeepsExistingDrawnInstances()
+    {
+        RunSta(() =>
+        {
+            var first = Block(20, 20, 260, 60, "First block");
+            var second = Block(20, 100, 260, 140, "Second block");
+            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [first]);
+            var drawn = DrawnBlocks(form);
+            Assert.Single(drawn);
+            var firstDrawn = drawn[0]!;
+
+            // 最终整份结果重新解析出的等值块也要命中前缀缓存，旧块对象不重建。
+            form.UpdateDrawable([first with { }, second]);
+            Assert.Equal(2, drawn.Count);
+            Assert.Same(firstDrawn, drawn[0]);
+            Assert.Same(second, DrawnProp(drawn[1]!, "Block"));
+
+            form.UpdateDrawable([first with { }, second with { }]);
+            Assert.Equal(2, drawn.Count);
+            Assert.Same(firstDrawn, drawn[0]);
+        });
+    }
+
+    [Fact]
+    public void OverlayUpdate_CachesSampledBackgroundPerBlock()
+    {
+        RunSta(() =>
+        {
+            var crop = WhiteCrop();
+            var first = Block(20, 20, 260, 60, "First block");
+            var second = Block(20, 100, 260, 140, "Second block");
+            using var form = new TranslateOverlayForm(crop, new Rectangle(0, 0, 1000, 1000), [first]);
+            var drawn = DrawnBlocks(form);
+            Assert.Equal(Color.White.ToArgb(), ((Color)DrawnProp(drawn[0]!, "Background")).ToArgb());
+
+            var blue = Color.FromArgb(255, 30, 90, 200);
+            using (var g = Graphics.FromImage(crop))
+            {
+                g.Clear(blue);
+            }
+
+            form.UpdateDrawable([first, second]);
+            Assert.Equal(2, drawn.Count);
+            Assert.Equal(Color.White.ToArgb(), ((Color)DrawnProp(drawn[0]!, "Background")).ToArgb());
+            Assert.Equal(blue.ToArgb(), ((Color)DrawnProp(drawn[1]!, "Background")).ToArgb());
+        });
+    }
+
+    [Fact]
+    public void OverlayUpdate_RelayoutsExistingWidenedBlockWhenNewBlockBlocksItsExtension()
+    {
+        RunSta(() =>
+        {
+            var text = "This translation is deliberately long enough to widen well past the nearby block that arrives later";
+            var wide = Block(100, 100, 150, 118, text);
+            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [wide]);
+            var drawn = DrawnBlocks(form);
+            var oldDrawn = drawn[0]!;
+            var oldBox = (RectangleF)DrawnProp(oldDrawn, "Box");
+            Assert.True(oldBox.Width > 150f, $"expected a widened box, got width {oldBox.Width}");
+
+            var blocker = Block(180, 100, 280, 118, "Nearby");
+            form.UpdateDrawable([wide, blocker]);
+            Assert.Equal(2, drawn.Count);
+            Assert.NotSame(oldDrawn, drawn[0]);
+            var newBox = (RectangleF)DrawnProp(drawn[0]!, "Box");
+            Assert.True(newBox.Right <= 180f - TranslateLayout.CoverInflate + 0.01f, $"box right {newBox.Right}");
+            Assert.True(newBox.Width < oldBox.Width);
+        });
+    }
+
+    [Fact]
+    public void OverlayUpdate_FullRebuildPreservesScrollOffsetByBlockValue()
+    {
+        RunSta(() =>
+        {
+            var scrolling = Block(760, 100, 810, 150, string.Concat(Enumerable.Repeat("scroll ", 30)));
+            var other = Block(20, 20, 260, 60, "Other block");
+            using var form = new TranslateOverlayForm(WhiteCrop(), new Rectangle(0, 0, 1000, 1000), [scrolling, other]);
+            var drawn = DrawnBlocks(form);
+            var scrolled = drawn[0]!;
+            Assert.True((bool)DrawnProp(scrolled, "Scrollable"));
+            Assert.True((float)DrawnProp(scrolled, "MaxScroll") > 20f);
+            DrawnSet(scrolled, "ScrollOffset", 10f);
+
+            form.UpdateDrawable([scrolling with { }]);
+            Assert.Single(drawn);
+            var rebuilt = drawn[0]!;
+            Assert.NotSame(scrolled, rebuilt);
+            Assert.Equal(10f, (float)DrawnProp(rebuilt, "ScrollOffset"), 2);
+        });
     }
 
     [Fact]
@@ -1149,6 +1368,55 @@ public class TranslateTests
 
     private static KeyEvent Key(uint vk, bool ctrl = false, bool alt = false, bool shift = false) =>
         new(vk, 0, ctrl, alt, shift, false);
+
+    private static TranslateBlock Block(int left, int top, int right, int bottom, string translation) =>
+        new(left, top, right, bottom, "原文", translation, null, 0f, false, null);
+
+    private static Bitmap WhiteCrop(int width = 1000, int height = 1000)
+    {
+        var crop = new Bitmap(width, height);
+        using var g = Graphics.FromImage(crop);
+        g.Clear(Color.White);
+        return crop;
+    }
+
+    private static IList DrawnBlocks(TranslateOverlayForm form) =>
+        (IList)typeof(TranslateOverlayForm)
+            .GetField("_drawn", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(form)!;
+
+    private static object DrawnProp(object drawn, string name) =>
+        drawn.GetType()
+            .GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
+            .GetValue(drawn)!;
+
+    private static void DrawnSet(object drawn, string name, object value) =>
+        drawn.GetType()
+            .GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
+            .SetValue(drawn, value);
+
+    private static void RunSta(Action action)
+    {
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (error is not null)
+        {
+            ExceptionDispatchInfo.Capture(error).Throw();
+        }
+    }
 
     private static string TempFile(string extension = ".txt") =>
         Path.Combine(Path.GetTempPath(), $"bobime-translate-{Guid.NewGuid():N}{extension}");
