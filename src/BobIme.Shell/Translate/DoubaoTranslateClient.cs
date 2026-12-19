@@ -7,13 +7,14 @@ namespace BobIme.Shell.Translate;
 
 /// <summary>
 /// 调火山方舟（豆包）多模态大模型：截图翻译把整张截图转成 PNG data URL 连同提示词一次发过去换回文字块；
-/// 翻译窗口发纯文本换回译文。超时 40 秒；所有失败都包成 <see cref="TranslateException"/>（Message 直接给人看）。
-/// 日志只记场景、尺寸/长度、token 用量、耗时、错误码和响应摘录，不记 Key，也不记图片字节。
+/// 翻译窗口发纯文本换回译文。超时 90 秒（真实网页实测 10–30 秒，遇到服务慢时不至于被 40 秒掐掉）；
+/// 所有失败都包成 <see cref="TranslateException"/>（Message 直接给人看）。
+/// 日志只记场景、尺寸/长度、token 用量、耗时、错误码、finish_reason 和响应摘录，不记 Key，也不记图片字节。
 /// </summary>
 internal static class DoubaoTranslateClient
 {
     public const string Endpoint = "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(40) };
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(90) };
 
     /// <summary>路线一截图翻译：整张截图一次请求，返回模型给出的文字块（可能为空表，由调用方决定怎么提示）。</summary>
     public static async Task<IReadOnlyList<TranslateBlock>> TranslateScreenshotAsync(Bitmap crop, string target, string apiKey, CancellationToken ct)
@@ -32,7 +33,7 @@ internal static class DoubaoTranslateClient
         }
         catch (TranslateException ex)
         {
-            TranslateLog.Write($"翻译失败[{scene}]：{ex.Message}，响应 {TranslateLog.Clip(reply.Content, 120)}");
+            TranslateLog.Write($"翻译失败[{scene}]：{ex.Message}{FinishNote(reply)}，响应 {TranslateLog.Clip(reply.Content, 120)}");
             throw;
         }
 
@@ -40,13 +41,16 @@ internal static class DoubaoTranslateClient
         var tokens = $"tokens in {reply.PromptTokens} / out {reply.CompletionTokens}";
         if (blocks.Count == 0)
         {
-            TranslateLog.Write($"截图翻译返回：{size}，0 块，{tokens}，{elapsed} ms");
+            TranslateLog.Write($"截图翻译返回：{size}，0 块，{tokens}{FinishNote(reply)}，{elapsed} ms");
             throw new TranslateException("", "没有识别到需要翻译的文字，请重新框选一块带文字的区域。");
         }
 
-        TranslateLog.Write($"截图翻译成功：{size}，{blocks.Count} 块，{tokens}，{elapsed} ms");
+        TranslateLog.Write($"截图翻译成功：{size}，{blocks.Count} 块，{tokens}{FinishNote(reply)}，{elapsed} ms");
         return blocks;
     }
+
+    private static string FinishNote(ChatReply reply) =>
+        reply.FinishReason is "" or "stop" ? "" : $"，finish={reply.FinishReason}";
 
     /// <summary>翻译窗口：纯文本翻译，自动目标按文字像不像中文现场决定。</summary>
     /// <param name="scene">日志里的场景名（翻译窗口）。</param>

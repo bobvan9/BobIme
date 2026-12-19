@@ -10,8 +10,8 @@ public sealed record TranslateLanguage(string Code, string Name);
 /// <summary>翻译窗口请求的结果：译文、实际用的目标语言。</summary>
 public sealed record TranslateOutcome(string Translation, string TargetLanguage);
 
-/// <summary>方舟一次的回复：正文和 token 用量。</summary>
-public sealed record ChatReply(string Content, int PromptTokens, int CompletionTokens);
+/// <summary>方舟一次的回复：正文、token 用量和结束原因（stop/length 等）。</summary>
+public sealed record ChatReply(string Content, int PromptTokens, int CompletionTokens, string FinishReason = "");
 
 /// <summary>
 /// 路线一模型返回的一个文字块。坐标是 0–1000 归一化值（以图片左上角为原点）；
@@ -91,16 +91,18 @@ public static class TranslateErrors
 
 /// <summary>
 /// 火山方舟（豆包）多模态大模型的协议：语言表、提示词、请求体、响应解析。
-/// 路线一：截图整张发给 <c>doubao-seed-2-0-lite-260428</c>（文本 + 图片输入），提示词要求只输出 JSON，
-/// 每个文字块带 0–1000 归一化坐标、原文、译文、文字颜色、估算字号、是否粗体、背景主色；
-/// 翻译窗口用同一个模型做纯文本翻译（只输出译文）。两路都关掉思考模式（thinking disabled），
-/// 截图那路再要 json_object，省时省钱、输出也干净。
+/// 路线一：截图整张发给 <c>doubao-seed-2-0-lite-260428</c>（文本 + 图片输入），提示词要求每行输出一项
+/// 「[左,上,右,下,字高] 译文」（0–1000 归一化坐标；同一段落的多行合并成一个块）。实测长 JSON 输出会结构性出错
+/// （缺括号、把原文写成键、整段作废）而且字段多、输出长、很慢；行格式单行写坏了只丢一行，速度快一倍多。
+/// 旧 JSON 格式仍留着解析兜底。翻译窗口用同一个模型做纯文本翻译（只输出译文）。
+/// 两路都关掉思考模式（thinking disabled），截图那路限 max_tokens、给足超时。
 /// </summary>
 public static class TranslateProtocol
 {
     public const string AutoTarget = "auto";
     public const string VisionModel = "doubao-seed-2-0-lite-260428";
     public const string TextModel = "doubao-seed-2-0-lite-260428";
+    public const int VisionMaxTokens = 4096;
 
     /// <summary>支持的 32 种语言，按火山引擎文档的顺序。</summary>
     public static IReadOnlyList<TranslateLanguage> Languages { get; } = new TranslateLanguage[]
@@ -181,18 +183,18 @@ public static class TranslateProtocol
     public static bool LooksChinese(string? text) =>
         !string.IsNullOrEmpty(text) && text.Any(IsHan) && !text.Any(IsKana) && !text.Any(IsHangul);
 
-    /// <summary>截图翻译的提示词（路线一骨架）：只输出 JSON 文字块，box 用 0–1000 归一化坐标。</summary>
+    /// <summary>截图翻译的提示词（路线一行格式）：每行一项「[左,上,右,下,字高] 译文」，0–1000 归一化坐标。</summary>
     public static string BuildScreenshotPrompt(string? target)
     {
         var normalized = NormalizeTarget(target);
         var phrase = normalized == AutoTarget
             ? "如果原文主要是中文就翻译成英文，否则翻译成简体中文"
             : $"翻译成{DisplayName(normalized)}";
-        return "识别图片中所有需要翻译的文字块，" + phrase + "。\n"
-            + "只输出 JSON，不要解释。格式：\n"
-            + "{\"blocks\":[{\"box\":[l,t,r,b],\"text\":\"原文\",\"translation\":\"译文\",\"color\":\"#RRGGBB\",\"font_size_px\":整数,\"bold\":true/false,\"bg_color\":\"#RRGGBB\"}]}\n"
-            + "box 使用 0-1000 的归一化坐标，以图片左上角为原点。\n"
-            + "同一行文字必须是一个块，不要合并不同行；装饰性数字、图标内文字可跳过；已经是目标语言的文字块不要输出。\n";
+        return "识别图片中需要翻译的文字，" + phrase + "。\n"
+            + "按版面合并同一段落的多行文字（区域框覆盖整段）；标题、按钮、菜单项、列表项各自一项，不要把一句话拆成多项。\n"
+            + "每行输出一项，格式：[左,上,右,下,字高] 译文\n"
+            + "左/上/右/下是 0-1000 的归一化坐标，以图片左上角为原点；字高是该块单行文字高度占图片高度的千分比。\n"
+            + "只输出这些行，不要解释、不要编号；装饰性数字、图标内文字可跳过；已经是目标语言的文字不要输出。\n";
     }
 
     /// <summary>翻译窗口的系统提示词：只输出译文，不要解释。</summary>
@@ -211,7 +213,7 @@ public static class TranslateProtocol
         {
             ["model"] = VisionModel,
             ["thinking"] = new Dictionary<string, object> { ["type"] = "disabled" },
-            ["response_format"] = new Dictionary<string, object> { ["type"] = "json_object" },
+            ["max_tokens"] = VisionMaxTokens,
             ["messages"] = new object[]
             {
                 new Dictionary<string, object>
@@ -296,7 +298,7 @@ public static class TranslateProtocol
                 completionTokens = Int(usage, "completion_tokens");
             }
 
-            return new ChatReply(content, promptTokens, completionTokens);
+            return new ChatReply(content, promptTokens, completionTokens, Str(choices[0], "finish_reason"));
         }
     }
 
@@ -313,11 +315,242 @@ public static class TranslateProtocol
     }
 
     /// <summary>
-    /// 解析路线一模型输出的 JSON（容忍 ```json 围栏和前后闲话）：<c>{"blocks":[...]}</c> 或直接一个数组。
-    /// 每块校验 box（4 个数字、宽高为正，夹到 0–1000）、text/translation 非空；颜色解析不了就留空；坏块跳过不报错。
-    /// 一个 JSON 都抠不出来、或没有 blocks 数组时才抛 <see cref="TranslateException"/>；<c>{"blocks":[]}</c> 正常返回空表。
+    /// 解析路线一模型输出的文字块。先按行格式解析（每行「[左,上,右,下,(字高)] 译文」，括号/逗号/空格都容忍，
+    /// 字高缺省为 0；坏行跳过不报错）；一行都抠不出来时再按旧 JSON 格式兜底（<c>{"blocks":[...]}</c> 或裸数组；
+    /// 颜色、粗体等字段只是旧格式才有）。两边都没有可用块时抛 <see cref="TranslateException"/>；
+    /// 模型明确说没有可译内容（如 <c>{"blocks":[]}</c>）返回空表。
     /// </summary>
     public static IReadOnlyList<TranslateBlock> ParseBlocks(string content)
+    {
+        var lines = ParseBlockLines(content);
+        if (lines.Count > 0)
+        {
+            return lines;
+        }
+
+        return ParseJsonBlocks(content);
+    }
+
+    private static List<TranslateBlock> ParseBlockLines(string content)
+    {
+        var result = new List<TranslateBlock>();
+        foreach (var raw in content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+        {
+            if (TryParseBlockLine(raw, out var block))
+            {
+                result.Add(block);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 解析一行文字块：可选项目符号和开括号，4 个坐标（逗号、竖线或空白分隔，可带负号），
+    /// 可选第 5 个字高数字（可在坐标括号内用逗号/空白分隔，也可在闭括号后单独写成 [字高]），
+    /// 剩下的是译文。字高缺省为 0；字高数字 >200 当译文开头的数字还原（见调用方）。
+    /// </summary>
+    private static bool TryParseBlockLine(string line, out TranslateBlock block)
+    {
+        block = null!;
+        var s = line.Trim();
+        if (s.Length == 0)
+        {
+            return false;
+        }
+
+        if (s.Length > 1 && s[0] is '-' or '*' or '•' or '·' && char.IsWhiteSpace(s[1]))
+        {
+            s = s[1..].TrimStart();
+        }
+
+        var i = 0;
+        if (i < s.Length && IsOpenBracket(s[i]))
+        {
+            i++;
+        }
+
+        i = SkipSpaces(s, i);
+        var coords = new int[4];
+        if (!TryReadInt(s, ref i, out coords[0]))
+        {
+            return false;
+        }
+
+        for (var k = 1; k < 4; k++)
+        {
+            if (!ConsumeSeparator(s, ref i) || !TryReadInt(s, ref i, out coords[k]))
+            {
+                return false;
+            }
+        }
+
+        int left = coords[0], top = coords[1], right = coords[2], bottom = coords[3];
+        if (right <= left || bottom <= top)
+        {
+            return false;
+        }
+
+        int? rawSize = null;
+        var after = SkipSpaces(s, i);
+        if (after < s.Length && IsCloseBracket(s[after]))
+        {
+            i = SkipSpaces(s, after + 1);
+            if (i < s.Length && TryReadBracketedInt(s, i, out var bracketedSize, out var next))
+            {
+                rawSize = bracketedSize;
+                i = SkipSpaces(s, next);
+            }
+        }
+        else if (ConsumeSeparator(s, ref i))
+        {
+            var t = SkipSpaces(s, i);
+            var bracketed = t < s.Length && IsOpenBracket(s[t]);
+            if (bracketed)
+            {
+                t++;
+            }
+
+            if (TryReadInt(s, ref t, out var candidate))
+            {
+                var u = SkipSpaces(s, t);
+                rawSize = candidate;
+                if (u < s.Length && IsCloseBracket(s[u]))
+                {
+                    i = SkipSpaces(s, u + 1);
+                }
+                else
+                {
+                    i = u;
+                }
+            }
+        }
+
+        var start = SkipSpaces(s, i);
+        if (start < s.Length && s[start] is '|' or '｜' or ':' or '：')
+        {
+            start = SkipSpaces(s, start + 1);
+        }
+
+        var translation = s[start..].Trim();
+        if (translation.Length == 0 || IsOnlyClosingBracket(translation))
+        {
+            return false;
+        }
+
+        var size = 0f;
+        if (rawSize is int value)
+        {
+            if (value > 200)
+            {
+                translation = value.ToString(CultureInfo.InvariantCulture) + " " + translation;
+            }
+            else if (value > 0)
+            {
+                size = value;
+            }
+        }
+
+        left = Math.Clamp(left, 0, 1000);
+        top = Math.Clamp(top, 0, 1000);
+        right = Math.Clamp(right, 0, 1000);
+        bottom = Math.Clamp(bottom, 0, 1000);
+        if (right <= left || bottom <= top)
+        {
+            return false;
+        }
+
+        block = new TranslateBlock(left, top, right, bottom, "", translation, null, size, false, null);
+        return true;
+    }
+
+    private static int SkipSpaces(string s, int i)
+    {
+        while (i < s.Length && char.IsWhiteSpace(s[i]))
+        {
+            i++;
+        }
+
+        return i;
+    }
+
+    private static bool TryReadInt(string s, ref int i, out int value)
+    {
+        value = 0;
+        var start = i;
+        var negative = i < s.Length && s[i] == '-';
+        if (negative)
+        {
+            i++;
+        }
+
+        var digits = i;
+        while (i < s.Length && char.IsAsciiDigit(s[i]))
+        {
+            i++;
+        }
+
+        var length = i - digits;
+        if (length is < 1 or > 5)
+        {
+            i = start;
+            return false;
+        }
+
+        value = int.Parse(s.AsSpan(digits, length), CultureInfo.InvariantCulture) * (negative ? -1 : 1);
+        return true;
+    }
+
+    private static bool ConsumeSeparator(string s, ref int i)
+    {
+        var start = i;
+        while (i < s.Length && char.IsWhiteSpace(s[i]))
+        {
+            i++;
+        }
+
+        var hadSpace = i > start;
+        if (i < s.Length && s[i] is ',' or '，' or '|' or '｜')
+        {
+            i = SkipSpaces(s, i + 1);
+            return true;
+        }
+
+        return hadSpace;
+    }
+
+    private static bool TryReadBracketedInt(string s, int i, out int value, out int next)
+    {
+        value = 0;
+        next = i;
+        if (i >= s.Length || !IsOpenBracket(s[i]))
+        {
+            return false;
+        }
+
+        var j = SkipSpaces(s, i + 1);
+        if (!TryReadInt(s, ref j, out value))
+        {
+            return false;
+        }
+
+        j = SkipSpaces(s, j);
+        if (j >= s.Length || !IsCloseBracket(s[j]))
+        {
+            return false;
+        }
+
+        next = j + 1;
+        return true;
+    }
+
+    private static bool IsOpenBracket(char c) => c is '[' or '【' or '(' or '（';
+
+    private static bool IsCloseBracket(char c) => c is ']' or '】' or ')' or '）';
+
+    private static bool IsOnlyClosingBracket(string text) => text is "]" or "】" or ")" or "）";
+
+    private static IReadOnlyList<TranslateBlock> ParseJsonBlocks(string content)
     {
         var json = ExtractJson(content);
         if (json is null)

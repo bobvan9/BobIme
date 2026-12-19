@@ -526,21 +526,23 @@
 
 - **协议** `Translate/TranslateProtocol.cs`（全 `public`，可单测）：
   - 端点 `POST https://ark.cn-beijing.volces.com/api/v3/chat/completions`，头 `Authorization: Bearer <key>`。模型 `VisionModel` = `TextModel` = `doubao-seed-2-0-lite-260428`（2026-12-19 实测：默认思考约 11 s；`thinking: disabled` 后 4.4–4.6 s（1440×440 图 + `json_object`），prompt ~1580 / completion ~218 tokens，按 0.6/3.6 元每百万 tokens 粗算 ~0.0017 元/张；纯文本 1.5–1.8 s）。
+  - **改用行格式（2026-12-19 晚，真实英文网页实测后）**：旧的「每行一块 + 完整 JSON 字段」提示词在真实网页上输出 1500–2900 tokens、16–40+ s（GitHub Docs 40 s 超时、MDN 一次 123 s），而且长 JSON 经常结构性出错（`{"box":11, "In this article": …}` 式键值串位、缺 `[` 或 `}`）整段作废 →「看不懂的响应」或 0 块。改成每行一项 `[左,上,右,下,字高] 译文`（同段落多行合并一块、不再输出原文/颜色/粗体/背景色，客户端自己采样背景、算对比色），去掉 `response_format`、`max_tokens: 4096`、超时 90 s：1440×900 的 MDN/GitHub Docs/GitHub 首页/Python.org/PyPI 实测 10.5–18 s、29–50 块、791–1379 out tokens，全部成功；单行写坏只丢一行，译文里带数字/逗号/括号不影响别的行。
   - 请求体（`BuildVisionRequestJson` / `BuildTextRequestJson`，`Dictionary<string,object>` 序列化 + `UnsafeRelaxedJsonEscaping`，中文不转义）：
-    `{"model":"…","thinking":{"type":"disabled"},"response_format":{"type":"json_object"},…}`（文本那路没有 `response_format`）；
+    `{"model":"…","thinking":{"type":"disabled"},"max_tokens":4096,…}`（视觉那路带 `max_tokens` 且**没有** `response_format`；文本那路两样都没有）；
     视觉：`messages:[{role:"user",content:[{type:"image_url",image_url:{url:"data:image/png;base64,…"}},{type:"text",text:<提示词>}]}]`；
     文本：`messages:[{role:"system",content:<系统提示词>},{role:"user",content:<原文>}]`。
-  - **提示词**：`BuildScreenshotPrompt(target)` 是路线一骨架——「识别图片中所有需要翻译的文字块，{如果原文主要是中文就翻译成英文，否则翻译成简体中文 | 翻译成<语言名>}。」+「只输出 JSON，不要解释。格式：」+ `{"blocks":[{"box":[l,t,r,b],"text":"原文","translation":"译文","color":"#RRGGBB","font_size_px":整数,"bold":true/false,"bg_color":"#RRGGBB"}]}` +「box 使用 0-1000 的归一化坐标，以图片左上角为原点。」+「同一行文字必须是一个块，不要合并不同行；装饰性数字、图标内文字可跳过；已经是目标语言的文字块不要输出。」；
+  - **提示词**：`BuildScreenshotPrompt(target)`——「识别图片中需要翻译的文字，{如果原文主要是中文就翻译成英文，否则翻译成简体中文 | 翻译成<语言名>}。」+「按版面合并同一段落的多行文字（区域框覆盖整段）；标题、按钮、菜单项、列表项各自一项，不要把一句话拆成多项。」+「每行输出一项，格式：[左,上,右,下,字高] 译文」+「左/上/右/下是 0-1000 的归一化坐标，以图片左上角为原点；字高是该块单行文字高度占图片高度的千分比。」+「只输出这些行，不要解释、不要编号；装饰性数字、图标内文字可跳过；已经是目标语言的文字不要输出。」；
+    实测模型经常不写方括号或用逗号/空格分隔（`317 20 616 43 23 译文`、`379, 27, 510, 50, 25 译文`、`[317, 20, 616, 43, 23] 译文` 都出现过），解析器都认；游戏窗口实测还出现过字高单独写在闭括号后的 `464 11 569 39 [17] 译文`，也认（没认出来前 `[17]` 混进译文、字高变 0，译文被放大到溢出）。
     `BuildTextSystemPrompt(target)`：「你是翻译引擎。{如果原文主要是中文就翻译成英文，否则翻译成简体中文 | 把用户发来的文字翻译成<语言名>}。只输出译文，不要解释，不要加引号或前缀。」
     实测模型会返回照抄原文的恒等块（译文 == 原文），也会对着暗色面板给一个包住整块面板的 box——提示词让「已是目标语言不要输出」，客户端再兜底过滤（见 `TranslateLayout`）。
   - **`font_size_px` 不是像素**：实测是 0–1000 归一化高度（720×220 图上实际 20/16 px 的字报 81/61/60；放大一倍到 1440×440、实际 40/32 px 还是报 70/55/50）。`TranslateBlock.ToPixelRect(Size image)` 把 box 按 图宽/1000、图高/1000 换算成像素矩形。
-  - `ParseChatResponse(json)`：读 `choices[0].message.content` 和 `usage.prompt_tokens`/`completion_tokens` → `ChatReply`；带 `error` 对象折成 `TranslateException(code, TranslateErrors.Describe(code, message))`；没 `choices` / 根不是对象 / JSON 坏了 → 「豆包翻译返回了看不懂的响应」；content 空 → 「豆包翻译返回了空结果」。
-  - `ParseBlocks(content)`：从第一个 `{`/`[` 抠到最后一个 `}`/`]`（容忍 ```json 围栏和前后闲话）；`{"blocks":[...]}` 或裸数组；坏块跳过（box 不是 4 个数字、宽高非正、text/translation 空）；坐标夹到 0–1000 取整；颜色 `#RRGGBB`/`#RGB`/缺 `#` 都认（`ParseColor`），解析不了留空 `null`；`bold` 只认 JSON `true`；`font_size_px` 非数字/负数/NaN → 0；`{"blocks":[]}` 正常返回空表；一个 JSON 都抠不出或没有 `blocks` 数组才抛「看不懂」。`ParseTranslation(content)` 去空白，空即空结果。
+  - `ParseChatResponse(json)`：读 `choices[0].message.content`、`usage.prompt_tokens`/`completion_tokens` 和 `finish_reason` → `ChatReply(Content, PromptTokens, CompletionTokens, FinishReason)`；带 `error` 对象折成 `TranslateException(code, TranslateErrors.Describe(code, message))`；没 `choices` / 根不是对象 / JSON 坏了 → 「豆包翻译返回了看不懂的响应」；content 空 → 「豆包翻译返回了空结果」。
+  - `ParseBlocks(content)`：**先按行格式解析**（每行「[左,上,右,下,(字高)] 译文」，方括号/圆括号/全角括号、逗号/全角逗号/竖线/空白分隔都容忍，坐标可带负号，可选第 5 个字高数字——可在坐标括号内，也可在闭括号后单独写成 `[17]`；手写逐字符扫描，不用正则；字高 >200 视为译文开头的大数字原样保留；只有闭括号没译文的行跳过；坏行跳过不报错；坐标夹到 0–1000 取整；行格式块 `Text=""`、`TextColor=null`、`BackgroundColor=null`、`Bold=false`、`FontSizePx=字高`）。一行都抠不出来时再按旧 JSON 格式兜底：从第一个 `{`/`[` 抠到最后一个 `}`/`]`（容忍 ```json 围栏和前后闲话）；`{"blocks":[...]}` 或裸数组；坏块跳过（box 不是 4 个数字、宽高非正、text/translation 空）；颜色 `#RRGGBB`/`#RGB`/缺 `#` 都认（`ParseColor`），解析不了留空 `null`；`bold` 只认 JSON `true`；`font_size_px` 非数字/负数/NaN → 0；`{"blocks":[]}` 正常返回空表；两边都没有可用块又抠不出 JSON 才抛「看不懂」。`ParseTranslation(content)` 去空白，空即空结果。
   - 语言表 `Languages` 32 种（火山引擎文档顺序，`zh-Hant` 中文繁体也在内），`DisplayName` / `IsKnownLanguage` / `NormalizeTarget` 大小写不敏感。
   - **自动目标**：`ResolveTextTarget(target, text)`（翻译窗口）指定了语言就用指定的；`auto` 时 `LooksChinese(text)`（有汉字、且没有假名 0x3040–0x30FF / 0x31F0–0x31FF 和谚文 0xAC00–0xD7AF / 0x1100–0x11FF / 0x3130–0x318F）→ 译成 `en`，其余一律 `zh`。截图翻译没有本地文字可判，自动规则写在提示词里。
   - `TranslateBlock(Left, Top, Right, Bottom, Text, Translation, Color? TextColor, float FontSizePx, bool Bold, Color? BackgroundColor)`；`TranslateOutcome(Translation, TargetLanguage)`；`TranslateException(string code, string message)`（本地错误 code 为空串）；`TranslateErrors.Describe(code, detail)` 按关键字：模型没开通（`not granted`/`not activated`/`modelnotopen`/`notfound`/`does not exist`/`not found`）→「这个 API Key 没有开通豆包模型（…）：请先在火山方舟控制台开通该模型，或换一个已开通的 Key」；`ratelimit`/`rate limit`/`quota`/`too many requests` →「豆包请求太频繁或额度用完了，请稍后再试」；`authentication`/`invalid api key`/`unauthorized`/`api key`/`accessdenied` →「火山方舟拒绝了 API Key：Key 不对或已失效，请检查设置里填的 Key」；其余细节 ≤160 字附在「豆包翻译失败（…）」里，超长/空只留「豆包翻译失败」。`DescribeHttpStatus`：401/403 Key 不对/失效/没权限、404 找不到模型、429 限流、5xx 繁忙、其余「豆包请求失败（HTTP n）」。
-- **客户端** `Translate/DoubaoTranslateClient.cs`：静态 `HttpClient` 超时 40 s。
-  `TranslateScreenshotAsync(crop, target, apiKey, ct)`（日志场景「截图翻译」）：PNG 存 `MemoryStream` → base64 data URL → `BuildVisionRequestJson` → `PostAsync` → `ParseBlocks`；解析失败记日志再抛；0 块记日志并抛「没有识别到需要翻译的文字，请重新框选一块带文字的区域。」；成功日志「截图翻译成功：W×H，PNG n KB，N 块，tokens in/out，耗时 ms」。
+- **客户端** `Translate/DoubaoTranslateClient.cs`：静态 `HttpClient` 超时 90 s。
+  `TranslateScreenshotAsync(crop, target, apiKey, ct)`（日志场景「截图翻译」）：PNG 存 `MemoryStream` → base64 data URL → `BuildVisionRequestJson` → `PostAsync` → `ParseBlocks`；解析失败记日志再抛；0 块记日志并抛「没有识别到需要翻译的文字，请重新框选一块带文字的区域。」；成功日志「截图翻译成功：W×H，PNG n KB，N 块，tokens in/out，耗时 ms」；`finish_reason` 不是 `stop`（如 `length` 截断）时成功/失败/0 块日志里都带 `，finish=…`。
   `TranslateTextAsync(text, target, apiKey, scene, ct)`：`ResolveTextTarget` → 系统提示词 → `PostAsync` → `ParseTranslation` → 日志「翻译成功[scene]：target=…，N 字 → M 字，tokens in/out，耗时 ms」。
   `PostAsync`：调用方取消原样抛 `OperationCanceledException`；超时/连不上翻成中文 `TranslateException`；空响应按 HTTP 状态；解析失败且状态码非 2xx 改成 HTTP 状态提示，其余记 `翻译失败[scene]：HTTP n，code=…，响应摘录`。日志（`translate.log`）**从不记 API Key，也不记图片字节**。
 - **截图与框选** `Translate/ScreenCapture.cs`、`ScreenshotOverlayForm.cs`：`CaptureVirtualScreen` 按 `SystemInformation.VirtualScreen` 一次 `CopyFromScreen` 拍下整个虚拟桌面。
@@ -548,10 +550,10 @@
   左键拖动（≥8px 才算数）、右键 / Esc / 失去焦点（`OnDeactivate`）取消。框选层、结果层和提示条都挂钩子放行名单（见「钩子与注入事件」）。
   `OnOverlaySelected` 在关框选层之前先记下 `overlay.RectangleToScreen(region)` 当结果层的屏幕位置（多显示器、缩放都跟虚拟屏坐标一致）。
 - **排版计算** `TranslateLayout.cs`（`public static`，可单测）：
-  - `IsNoOp(block)`：译文去空白后和原文相同（忽略大小写）→ 不画；`IsDrawable(block, image)` = 非无改动、像素框宽高 ≥4、`StartFontPx ≥ MinCoverFontPx(10)`；`Drawable(blocks, image)` 过滤出可画列表。
+  - `IsNoOp(block)`：译文去空白后和原文相同（忽略大小写）→ 不画；`IsDrawable(block, image)` = 非无改动、像素框宽高 ≥4、`StartFontPx ≥ MinCoverFontPx(10)`；`Drawable(blocks, image)` 过滤出可画列表，并把模型重复报的同一段合并掉：去空白后译文有包含关系、长度比 ≥60%、像素框重叠 ≥ 较小块的 8% 视为重复，只留译文更长（一样长留框更大）的那块（模型偶尔把合并过的整段又单独给其中一行再报一遍，两层叠着画会把译文盖花）。
   - `StartFontPx(block, image)`：模型报的 `FontSizePx` 先按归一化换算 `× 图高 / 1000`，≥ `MinFitFontPx(6.5)` 就用（不超过框高）；否则若它本身在 [6.5, 框高] 当像素用；再不行给 `min(框高, max(6.5, 换算值))`；`FontSizePx ≤ 0` 退化为框高。缩字由 `FitText` 兜底。
-  - `SampleBackground(bitmap, box, pad=3)`：框外扩 3px 的一圈（裁到图内、扣掉框本身）逐像素采样，`MedianColor` 每通道中位数当背景色；采不到返回 null（调用方退到模型报的 `bg_color`，再退白）。`ContrastColor(bg)`：亮度 0.299R+0.587G+0.114B < 140 用白字，否则黑字。
-  - `FitText(text, boxSize, startPx, measure, maxLines=2, minPx=6.5)` → `TextFit(FontPx, Lines, Fits)`：「放得下」= 折行数 ≤ 2 且 `measure("国Ag", px).Height × 行数 ≤ 框高 + 0.5`；startPx 放得下就用；放不下在 [minPx, startPx] 二分（最多 16 次、精度 0.2px）找最大的放得下的字号；minPx 都放不下返回 Fits=false（按 minPx 折好、最多 2 行，调用方靠 clip 裁溢出）。
+  - `SampleBackground(bitmap, box)`：取**框内**像素每通道中位数当背景色（文字笔画只占框内少部分，背景是多数），框和图片没交集返回 null（调用方退到模型报的 `bg_color`，再退白）。不取框外一圈：游戏窗口实测模型的框常常贴得很紧、压到上一行文字或深色分隔条上，框外一圈采到的多是相邻内容，会把羊皮纸底色采成深棕、上面再画白字。`ContrastColor(bg)`：按 WCAG 相对亮度（sRGB 线性化 `s ≤ 0.03928 ? s/12.92 : ((s+0.055)/1.055)^2.4`，权重 0.2126/0.7152/0.0722）≥ 0.1791 用黑字，否则白字——黑白对比度相等的分界点；旧的 `0.299R+0.587G+0.114B < 140` 阈值会在中等亮度金棕色羊皮纸上选白字（白字发飘），黑字对比度其实更高。
+  - `FitText(text, boxSize, startPx, measure, maxLines=2, minPx=6.5)` → `TextFit(FontPx, Lines, Fits)`：「放得下」= 折行数 ≤ maxLines 且 `measure("国Ag", px).Height × 行数 ≤ 框高 + 0.5`；startPx 放得下就用；放不下在 [minPx, startPx] 二分（最多 16 次、精度 0.2px）找最大的放得下的字号；minPx 都放不下返回 Fits=false（按 minPx 折好、最多 maxLines 行，调用方靠 clip 裁溢出）。结果层对整段合并的块按 `round(框高 / 起始字号行高)` 传 `maxLines`（夹在 `MaxLines=2` 与 `MaxLinesCap=8` 之间）。
   - `WrapLines(text, maxWidth, size, measure)`：先按 `\n` 分段；空格不落行首；CJK/全角/假名/谚文（0x2E80–0x9FFF、0xAC00–0xD7AF、0xF900–0xFAFF、0xFF00–0xFFEF）每字可断，拉丁字母/数字连词，整词放不下才拆字；行尾空格 trim。
   - `BlockAt(blocks, image, point)` 倒序命中，没中返回 -1。
 - **调度** `Translate/TranslationManager.cs`（`internal sealed`，`IDisposable`）：
@@ -569,7 +571,7 @@
     `AttachThreadInput(当前线程, 前台的线程)` + `BringWindowToTop` + `SetForegroundWindow` + `Activate`，再从热键/托盘这种后台触发的场景拿回键盘焦点。
   - `Dispose`：取消 `_pendingShot`、关框选层、关结果层、关提示条、关翻译窗口、取消钩子放行。
 - **结果层** `TranslateOverlayForm`（「截图翻译」，无边框、TopMost、铺满框选区域的屏幕矩形，持有框选位图并在 `Dispose` 时释放）：
-  - 构造时排版：每个可画块用 `ToPixelRect` 得框（裁到图内），覆盖矩形框外扩 1px（`CoverInflate`）；背景色 `SampleBackground ?? bg_color ?? 白`；文字色用模型报的 `text_color`，与背景色差（|ΔR|+|ΔG|+|ΔB|）< 90 时改用 `ContrastColor(背景)`；字号 `FitText(translation, 框, StartFontPx)`，字体 Microsoft YaHei UI `GraphicsUnit.Pixel`（按 0.5px 量化缓存，粗体按模型 `bold`），行高 `font.GetHeight`，译文在框内垂直居中、左对齐框左。
+  - 构造时排版：每个可画块用 `ToPixelRect` 得框（裁到图内），覆盖矩形框外扩 2px（`CoverInflate`，1px 实测会漏出词尾/上一行残留）；背景色 `SampleBackground ?? bg_color ?? 白`（行格式没有 `bg_color`，靠采样）；文字色用模型报的 `text_color`，与背景色差（|ΔR|+|ΔG|+|ΔB|）< 90 时改用 `ContrastColor(背景)`（行格式没有 `text_color`，直接走 `ContrastColor`）；字号 `FitText(translation, 框, StartFontPx, measure, maxLines)`，字体 Microsoft YaHei UI `GraphicsUnit.Pixel`（按 0.5px 量化缓存，粗体按 `bold`），行高 `font.GetHeight`，译文在框内垂直居中、左对齐框左。
   - `OnPaint`：`DrawImageUnscaled(_crop, 0, 0)` 打底；逐块先用背景色填覆盖矩形，再 `SetClip(框)` 里 `DrawString(GenericTypographic + NoWrap)` 逐行画译文；最后画药丸（顶部中间提示「点击某块文字复制译文　Esc / 右键关闭」，窄于 560px 用短句「点击复制译文　Esc 关闭」；右上角「复制全部」，窄或和提示重叠时隐藏；提示 1.8 s 临时换成「已复制：<摘录 24 字>」「已复制全部译文」「复制失败：剪贴板被别的程序占用了」，计时器后还原）。
   - 交互：左键点某块 → `Clipboard.SetText(译文)`（`ExternalException` → 复制失败提示）；左键点「复制全部」或 `Ctrl+C` → 全部译文按换行拼接；`Esc` / 右键关闭；鼠标在块或按钮上变手型；`OnShown` 抢焦点，不因失去焦点关闭。
 - **提示条** `TranslateNoticeForm`：无边框 TopMost 小胶囊（底 `#1F1F1F`、白字，出错时浅红 `#FFC7BF`，标签最多 460px 自动换行、整体 AutoSize）；有框选矩形时水平居中在矩形上方 16px，没有时在鼠标下方 24px，都夹在虚拟屏内；左键或 Esc 关闭，`OnShown` 抢焦点。
@@ -585,8 +587,9 @@
   两者和语音的凭证/日志共用 `CredentialFile` / `FileLog`，各用各的文件名；Key 文件空串即删除，都不在 `settings.json` 里，导出配置、恢复默认、安装包都带不走。
   日志埋点：框选尺寸与发给的模型名、截图翻译成功（尺寸、PNG 大小、块数、tokens、耗时）、返回 0 块、翻译窗口成功（目标语言、字数、tokens、耗时）、失败（HTTP 状态、业务码、截断响应摘录 120 字）、异常、没填 Key；不记 Key 和图片字节。
 - **托盘菜单**：「截图翻译」「翻译…」直接调 `BeginScreenshot` / `ShowWindow`；`Program.RefreshTranslateMenu()` 按 `_settings.TranslateEnabled` 设两项的 `Visible`（`SyncStatus` 里每次刷新），设置里没勾「启用翻译」时托盘菜单里不显示这两项；Key 没填的提示仍留着兜底。
-- 单测在 `tests/BobIme.Core.Tests/TranslateTests.cs`（语言表与归一、自动目标与 `LooksChinese`、提示词、请求体、`ParseChatResponse` 成功/错误信封/畸形/空结果、`ParseBlocks` 围栏/闲话/裸数组/坏块/夹坐标/颜色、`ParseColor`、错误码与 HTTP 状态翻译、`ParseTranslation`、
-  `TranslateLayout` 的坐标换算/字号换算/可画判定/中位色/`FitText`/`WrapLines`/`BlockAt`、凭证文件、日志追加与轮转、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；真实豆包请求、覆盖层和提示条的实际外观靠临时探针验证，不在单测里跑。
+- 单测在 `tests/BobIme.Core.Tests/TranslateTests.cs`（语言表与归一、自动目标与 `LooksChinese`、提示词、请求体（含 `max_tokens`/无 `response_format`）、`ParseChatResponse` 成功/错误信封/畸形/空结果、`ParseBlocks` 行格式（括号/逗号/空格/字高/闭括号后的 `[字高]`/坏行/夹坐标/大数字）与旧 JSON 兜底（围栏/闲话/裸数组/坏块/夹坐标/颜色）、`ParseColor`、错误码与 HTTP 状态翻译、`ParseTranslation`、
+  `TranslateLayout` 的坐标换算/字号换算/可画判定/重复块合并/框内中位色/`ContrastColor`/`FitText`/`WrapLines`/`BlockAt`、凭证文件、日志追加与轮转、设置默认值/往返/手改容错/冲突/克隆/导入标记、快捷键分发与连发去重）；真实豆包请求、覆盖层和提示条的实际外观靠临时探针验证，不在单测里跑。
+- **游戏窗口实测（2026-12-19 晚，魔兽世界 `Wow.exe` 窗口化全屏 5076×1392，英文界面）**：产品自己的 `CaptureVirtualScreen`（GDI `CopyFromScreen`）能拍到游戏画面（不是黑屏）；地图与任务日志窗口 1170×610 回 21–22 块约 11–13 s、任务面板 380×610 回 17–18 块约 10–11 s、聊天窗 1020×155 回 7 块约 6.8 s。这轮暴露并修掉的代码问题：框外采样被紧贴的相邻行/深色分隔条污染（`SampleBackground` 改框内中位数）、`ContrastColor` 在金黄色羊皮纸上选白字（改 WCAG 相对亮度）、`464 11 569 39 [17] 译文` 这种字高单独括起来的行正则解析错（改正则→手写扫描）、同段又被单独重报一遍叠画（`Drawable` 合并重复块）。**试过但没采用的提示词改动**：加「同一段文字只输出一项…」和「框要完整包住原文…四周各留出一点余量」句子后，同一张地图窗口截图里框的宽度没有稳定改善，还引入新问题——模型把相邻的「返回」按钮译文拼进面包屑（`银月城  返回`）、把 `(Optional)` 和第二行合并后框只盖第一行；所以 `BuildScreenshotPrompt` 维持原样。**仍是模型侧局限**（客户端兜不住，记着别当成回归）：框偏紧时原文词尾漏出（`ck:`、`receive:`）、小字（字高估到 10px 以下）整块被 `MinCoverFontPx` 滤掉、纯色补丁盖在渐变/纹理羊皮纸和红色按钮上有可见色差、地图上的地名大多被模型跳过、同一术语两次运行译名不一致（全识典册/全卷典籍、玩家坐标/玩家位置、放弃任务/放弃）、偶尔把相邻按钮拼进一项。
 
 ## 退出这条路上谁在问
 

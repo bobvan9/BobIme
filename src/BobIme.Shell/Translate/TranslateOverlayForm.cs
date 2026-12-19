@@ -208,11 +208,14 @@ internal sealed class TranslateOverlayForm : Form
                 : TranslateLayout.ContrastColor(background);
             var bold = block.Bold;
             var start = TranslateLayout.StartFontPx(block, _crop.Size);
+            var lineHeightAtStart = Math.Max(1f, MeasureLine(g, "国Ag", start, bold).Height);
+            var maxLines = Math.Clamp((int)MathF.Round(box.Height / lineHeightAtStart), TranslateLayout.MaxLines, TranslateLayout.MaxLinesCap);
             var fit = TranslateLayout.FitText(
                 block.Translation,
                 new SizeF(box.Width, box.Height),
                 start,
-                (text, px) => MeasureLine(g, text, px, bold));
+                (text, px) => MeasureLine(g, text, px, bold),
+                maxLines);
             var font = FontFor(fit.FontPx, bold);
             var lineHeight = font.GetHeight(g);
             var textTop = box.Top + Math.Max(0f, (box.Height - lineHeight * fit.Lines.Count) / 2f);

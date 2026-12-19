@@ -81,17 +81,15 @@ public class TranslateTests
     // ---- 提示词 ----
 
     [Fact]
-    public void ScreenshotPrompt_FixesTheTargetWordingAndAsksForNormalizedJsonBlocks()
+    public void ScreenshotPrompt_FixesTheTargetWordingAndAsksForNormalizedBlockLines()
     {
         var english = TranslateProtocol.BuildScreenshotPrompt("en");
-        Assert.Contains("识别图片中所有需要翻译的文字块，翻译成英语。", english);
-        Assert.Contains("\"blocks\"", english);
-        Assert.Contains("\"box\":[l,t,r,b]", english);
-        Assert.Contains("font_size_px", english);
-        Assert.Contains("bg_color", english);
+        Assert.Contains("识别图片中需要翻译的文字，翻译成英语。", english);
+        Assert.Contains("[左,上,右,下,字高] 译文", english);
         Assert.Contains("0-1000", english);
-        Assert.Contains("同一行文字必须是一个块", english);
-        Assert.Contains("已经是目标语言的文字块不要输出", english);
+        Assert.Contains("合并同一段落", english);
+        Assert.Contains("已经是目标语言的文字不要输出", english);
+        Assert.DoesNotContain("\"blocks\"", english);
 
         var auto = TranslateProtocol.BuildScreenshotPrompt("auto");
         Assert.Contains("如果原文主要是中文就翻译成英文，否则翻译成简体中文", auto);
@@ -119,7 +117,7 @@ public class TranslateTests
     // ---- 请求体 ----
 
     [Fact]
-    public void VisionRequest_CarriesModelThinkingOffJsonModeImageDataAndPrompt()
+    public void VisionRequest_CarriesModelThinkingOffMaxTokensImageDataAndPrompt()
     {
         var json = TranslateProtocol.BuildVisionRequestJson("提示词", "data:image/png;base64,AAAA");
         using var doc = JsonDocument.Parse(json);
@@ -127,7 +125,8 @@ public class TranslateTests
 
         Assert.Equal(TranslateProtocol.VisionModel, root.GetProperty("model").GetString());
         Assert.Equal("disabled", root.GetProperty("thinking").GetProperty("type").GetString());
-        Assert.Equal("json_object", root.GetProperty("response_format").GetProperty("type").GetString());
+        Assert.Equal(TranslateProtocol.VisionMaxTokens, root.GetProperty("max_tokens").GetInt32());
+        Assert.False(root.TryGetProperty("response_format", out _));
         var message = root.GetProperty("messages")[0];
         Assert.Equal("user", message.GetProperty("role").GetString());
         var content = message.GetProperty("content");
@@ -162,12 +161,13 @@ public class TranslateTests
     public void ParseChatResponse_ReadsContentAndTokenUsage()
     {
         var reply = TranslateProtocol.ParseChatResponse("""
-            {"choices":[{"message":{"role":"assistant","content":"Hello, world"}}],"usage":{"prompt_tokens":70,"completion_tokens":19,"total_tokens":89}}
+            {"choices":[{"message":{"role":"assistant","content":"Hello, world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":70,"completion_tokens":19,"total_tokens":89}}
             """);
 
         Assert.Equal("Hello, world", reply.Content);
         Assert.Equal(70, reply.PromptTokens);
         Assert.Equal(19, reply.CompletionTokens);
+        Assert.Equal("stop", reply.FinishReason);
     }
 
     [Fact]
@@ -178,6 +178,7 @@ public class TranslateTests
         Assert.Equal("你好", reply.Content);
         Assert.Equal(0, reply.PromptTokens);
         Assert.Equal(0, reply.CompletionTokens);
+        Assert.Equal("", reply.FinishReason);
     }
 
     [Theory]
@@ -238,6 +239,91 @@ public class TranslateTests
     }
 
     // ---- 文字块解析 ----
+
+    [Fact]
+    public void ParseBlocks_ReadsBlockLinesWithBracketsCommasSpacesAndSize()
+    {
+        var blocks = TranslateProtocol.ParseBlocks("""
+            [317, 20, 616, 43, 23] 从我们的课程合作伙伴 Scrimba 处学习前端、后端和 AI
+            379, 27, 510, 50, 25 本文也提供简体中文版本。
+            123 100 200 123 25 选择您的方案：
+            - [10, 11, 120, 40] 没有字高的一项
+            """);
+
+        Assert.Equal(4, blocks.Count);
+        var first = blocks[0];
+        Assert.Equal(317, first.Left);
+        Assert.Equal(20, first.Top);
+        Assert.Equal(616, first.Right);
+        Assert.Equal(43, first.Bottom);
+        Assert.Equal(23f, first.FontSizePx);
+        Assert.Equal("从我们的课程合作伙伴 Scrimba 处学习前端、后端和 AI", first.Translation);
+        Assert.Equal("", first.Text);
+        Assert.Null(first.TextColor);
+        Assert.Null(first.BackgroundColor);
+        Assert.False(first.Bold);
+        Assert.Equal(25f, blocks[1].FontSizePx);
+        Assert.Equal("本文也提供简体中文版本。", blocks[1].Translation);
+        Assert.Equal(25f, blocks[2].FontSizePx);
+        Assert.Equal("选择您的方案：", blocks[2].Translation);
+        Assert.Equal("没有字高的一项", blocks[3].Translation);
+        Assert.Equal(0f, blocks[3].FontSizePx);
+    }
+
+    [Fact]
+    public void ParseBlocks_LineFormatSkipsBadLinesAndClampsCoordinates()
+    {
+        var blocks = TranslateProtocol.ParseBlocks("""
+            以下是翻译：
+            not a block
+            [100, 100, 50, 200, 23] 倒框跳过
+            [0, 0, 0, 0, 23] 零框跳过
+            [1, 2, 3, 4, 23]
+            [-50, -20, 1500, 2500, 30] 夹到整张图
+            [317, 20, 616, 43, 23] 末行
+            """);
+
+        Assert.Equal(2, blocks.Count);
+        Assert.Equal("夹到整张图", blocks[0].Translation);
+        Assert.Equal(0, blocks[0].Left);
+        Assert.Equal(0, blocks[0].Top);
+        Assert.Equal(1000, blocks[0].Right);
+        Assert.Equal(1000, blocks[0].Bottom);
+        Assert.Equal(30f, blocks[0].FontSizePx);
+        Assert.Equal("末行", blocks[1].Translation);
+    }
+
+    [Fact]
+    public void ParseBlocks_LineFormatAcceptsASizeInItsOwnBrackets()
+    {
+        var blocks = TranslateProtocol.ParseBlocks("""
+            464 11 569 39 [17] 地图与任务日志
+            [691, 73, 752, 101] [20] 返回
+            [691, 73, 752, 101] 返回
+            """);
+
+        Assert.Equal(3, blocks.Count);
+        Assert.Equal(17f, blocks[0].FontSizePx);
+        Assert.Equal("地图与任务日志", blocks[0].Translation);
+        Assert.Equal(20f, blocks[1].FontSizePx);
+        Assert.Equal("返回", blocks[1].Translation);
+        Assert.Equal(0f, blocks[2].FontSizePx);
+        Assert.Equal("返回", blocks[2].Translation);
+    }
+
+    [Fact]
+    public void ParseBlocks_LineFormatKeepsALeadingNumberThatIsTooBigForFontSize()
+    {
+        var bracketed = TranslateProtocol.ParseBlocks("[10, 20, 500, 60] 2026 年路线图");
+        var spaced = TranslateProtocol.ParseBlocks("10 20 500 60 2026 年路线图");
+
+        Assert.Single(bracketed);
+        Assert.Equal("2026 年路线图", bracketed[0].Translation);
+
+        Assert.Single(spaced);
+        Assert.Equal("2026 年路线图", spaced[0].Translation);
+        Assert.Equal(0f, spaced[0].FontSizePx);
+    }
 
     [Fact]
     public void ParseBlocks_ReadsCleanJsonBlocksWithAllFields()
@@ -457,6 +543,21 @@ public class TranslateTests
     }
 
     [Fact]
+    public void Drawable_DropsADuplicateSubLineThatOverlapsItsParagraph()
+    {
+        var image = new Size(1000, 1000);
+        var full = new TranslateBlock(10, 100, 700, 160, "", "0/1 在魔导师平台图书馆与罗马斯和昂布里克会面", null, 40, false, null);
+        var duplicate = new TranslateBlock(10, 150, 500, 180, "", "在魔导师平台图书馆与罗马斯和昂布里克会面", null, 40, false, null);
+        var separate = new TranslateBlock(10, 300, 500, 340, "", "在魔导师平台图书馆与罗马斯和昂布里克会面", null, 40, false, null);
+
+        var drawable = TranslateLayout.Drawable([full, duplicate, separate], image);
+
+        Assert.Equal(2, drawable.Count);
+        Assert.Same(full, drawable[0]);
+        Assert.Same(separate, drawable[1]);
+    }
+
+    [Fact]
     public void IsDrawable_FiltersIdentityTinyBoxesAndTinyFonts()
     {
         var image = new Size(1000, 1000);
@@ -491,22 +592,24 @@ public class TranslateTests
     }
 
     [Fact]
-    public void SampleBackground_ReadsTheMedianOfTheRingJustOutsideTheBox()
+    public void SampleBackground_ReadsTheMedianInsideTheBox()
     {
         using var bitmap = new Bitmap(40, 40);
         using (var g = Graphics.FromImage(bitmap))
         {
             g.Clear(Color.FromArgb(255, 240, 240, 240));
-            using var inner = new SolidBrush(Color.FromArgb(255, 0, 0, 0));
-            g.FillRectangle(inner, 10, 10, 20, 20);
+            using var ink = new SolidBrush(Color.FromArgb(255, 0, 0, 0));
+            g.FillRectangle(ink, 14, 16, 12, 2);
+            g.FillRectangle(ink, 14, 22, 12, 2);
         }
 
-        var ring = TranslateLayout.SampleBackground(bitmap, new Rectangle(10, 10, 20, 20));
-        Assert.Equal(Color.FromArgb(255, 240, 240, 240), ring);
+        // 框内是浅底加几条深色笔画：笔画占少数，中位数应取到浅底。
+        var background = TranslateLayout.SampleBackground(bitmap, new Rectangle(10, 10, 20, 20));
+        Assert.Equal(Color.FromArgb(255, 240, 240, 240), background);
 
-        // 框把整张小图盖满、扩不出圈：采不到样，返回 null 让调用方退到模型报的 bg_color。
+        // 框和图片没有交集：返回 null 让调用方退到模型报的 bg_color。
         using var sliver = new Bitmap(2, 2);
-        Assert.Null(TranslateLayout.SampleBackground(sliver, new Rectangle(0, 0, 2, 2)));
+        Assert.Null(TranslateLayout.SampleBackground(sliver, new Rectangle(5, 5, 4, 4)));
     }
 
     [Theory]
@@ -514,7 +617,9 @@ public class TranslateTests
     [InlineData(0, 0, 0, 255, 255, 255)]
     [InlineData(30, 30, 30, 255, 255, 255)]
     [InlineData(240, 240, 240, 0, 0, 0)]
-    public void ContrastColor_PicksBlackOnLightAndWhiteOnDark(int r, int g, int b, int er, int eg, int eb) =>
+    [InlineData(164, 129, 74, 0, 0, 0)]
+    [InlineData(105, 67, 47, 255, 255, 255)]
+    public void ContrastColor_PicksWhicheverOfBlackOrWhiteContrastsMore(int r, int g, int b, int er, int eg, int eb) =>
         Assert.Equal(Color.FromArgb(255, er, eg, eb).ToArgb(), TranslateLayout.ContrastColor(Color.FromArgb(255, r, g, b)).ToArgb());
 
     [Fact]

@@ -14,13 +14,13 @@ public static class TranslateLayout
     /// <summary>缩字的下限：再小就不缩了（宁可溢一点或截断），小于它的块视为放不下。</summary>
     public const float MinFitFontPx = 6.5f;
 
+    /// <summary>单行文字块至少允许折成两行；整段合并的块按框高另算，最多 MaxLinesCap 行。</summary>
     public const int MaxLines = 2;
 
-    /// <summary>采样背景色时在框外扩的像素圈宽。</summary>
-    public const int RingPad = 3;
+    public const int MaxLinesCap = 8;
 
-    /// <summary>盖住原文时框向外多盖一点，吃掉抗锯齿边缘。</summary>
-    public const float CoverInflate = 1f;
+    /// <summary>盖住原文时框向外多盖一点，吃掉模型框偏紧和抗锯齿边缘（实测 1px 会漏出词尾的字）。</summary>
+    public const float CoverInflate = 2f;
 
     /// <summary>译文和原文一样（模型照抄）就没必要盖。</summary>
     public static bool IsNoOp(TranslateBlock block) =>
@@ -76,13 +76,89 @@ public static class TranslateLayout
         var list = new List<TranslateBlock>();
         foreach (var block in blocks)
         {
-            if (IsDrawable(block, image))
+            if (!IsDrawable(block, image))
             {
-                list.Add(block);
+                continue;
             }
+
+            // 模型偶尔把合并过的整段又单独给其中一行再报一遍（译文是整段的子串、框叠在整段上），
+            // 两层叠在一起会把译文盖花；同一段只留译文最长、框最大的那一块。
+            var duplicate = list.FindIndex(existing => IsDuplicateBlock(existing, block, image));
+            if (duplicate >= 0)
+            {
+                if (PreferDuplicate(block, list[duplicate], image))
+                {
+                    list[duplicate] = block;
+                }
+
+                continue;
+            }
+
+            list.Add(block);
         }
 
         return list;
+    }
+
+    private static bool IsDuplicateBlock(TranslateBlock a, TranslateBlock b, Size image)
+    {
+        var ta = Compact(a.Translation);
+        var tb = Compact(b.Translation);
+        if (ta.Length == 0 || tb.Length == 0)
+        {
+            return false;
+        }
+
+        var shorter = Math.Min(ta.Length, tb.Length);
+        var longer = Math.Max(ta.Length, tb.Length);
+        if (shorter * 10 < longer * 6)
+        {
+            return false;
+        }
+
+        if (!ta.Contains(tb, StringComparison.Ordinal) && !tb.Contains(ta, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var ra = a.ToPixelRect(image);
+        var rb = b.ToPixelRect(image);
+        var overlap = RectangleF.Intersect(ra, rb);
+        if (overlap.Width <= 0 || overlap.Height <= 0)
+        {
+            return false;
+        }
+
+        var smaller = Math.Min(ra.Width * ra.Height, rb.Width * rb.Height);
+        return smaller > 0 && overlap.Width * overlap.Height >= smaller * 0.08f;
+    }
+
+    private static bool PreferDuplicate(TranslateBlock candidate, TranslateBlock current, Size image)
+    {
+        var tc = Compact(candidate.Translation).Length;
+        var te = Compact(current.Translation).Length;
+        if (tc != te)
+        {
+            return tc > te;
+        }
+
+        var rc = candidate.ToPixelRect(image);
+        var re = current.ToPixelRect(image);
+        return rc.Width * rc.Height > re.Width * re.Height;
+    }
+
+    private static string Compact(string text)
+    {
+        var builder = new System.Text.StringBuilder(text.Length);
+        foreach (var ch in text)
+        {
+            if (!char.IsWhiteSpace(ch))
+            {
+                builder.Append(ch);
+            }
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>各通道取中位数（偶数个取中间两个平均）。空表返回白色。</summary>
@@ -101,40 +177,46 @@ public static class TranslateLayout
     }
 
     /// <summary>
-    /// 在框外一圈（外扩 pad，裁到图内、扣掉框本身）采样像素，取每通道中位数当背景色。
-    /// 框贴着图边或图太小导致采不到样时返回 null（调用方再退到模型报的 bg_color）。
+    /// 采样背景色：取框内像素的每通道中位数。文字笔画只占框内少部分，背景是多数。
+    /// 不取框外一圈：模型的框常常贴得很紧，甚至压到上一行文字或相邻的深色分隔条上，框外反而更容易采错。
+    /// 框和图片没有交集时返回 null（调用方再退到模型报的 bg_color）。
     /// </summary>
-    public static Color? SampleBackground(Bitmap bitmap, Rectangle box, int pad = RingPad)
+    public static Color? SampleBackground(Bitmap bitmap, Rectangle box)
     {
         var inner = Rectangle.Intersect(box, new Rectangle(0, 0, bitmap.Width, bitmap.Height));
-        var outer = Rectangle.Intersect(Rectangle.Inflate(box, pad, pad), new Rectangle(0, 0, bitmap.Width, bitmap.Height));
-        if (outer.Width <= 0 || outer.Height <= 0)
+        if (inner.Width <= 0 || inner.Height <= 0)
         {
             return null;
         }
 
-        var samples = new List<Color>();
-        for (var y = outer.Top; y < outer.Bottom; y++)
+        var samples = new List<Color>(inner.Width * inner.Height);
+        for (var y = inner.Top; y < inner.Bottom; y++)
         {
-            for (var x = outer.Left; x < outer.Right; x++)
+            for (var x = inner.Left; x < inner.Right; x++)
             {
-                if (inner.Width > 0 && inner.Height > 0 && inner.Contains(x, y))
-                {
-                    continue;
-                }
-
                 samples.Add(bitmap.GetPixel(x, y));
             }
         }
 
-        return samples.Count == 0 ? null : MedianColor(samples);
+        return MedianColor(samples);
     }
 
-    /// <summary>按背景亮度选黑或白：亮底用黑字，暗底用白字（亮度阈值 140，0.299R+0.587G+0.114B）。</summary>
-    public static Color ContrastColor(Color background)
+    /// <summary>
+    /// 按相对亮度选黑或白：比较两者与背景的对比度，哪个高选哪个（分界约 L=0.179）。
+    /// 不用简单的 0.299R+0.587G+0.114B 阈值：中等亮度的棕色、金色背景上黑字的对比度比白字高，白字会发飘。
+    /// </summary>
+    public static Color ContrastColor(Color background) =>
+        RelativeLuminance(background) >= 0.1791 ? Color.Black : Color.White;
+
+    private static double RelativeLuminance(Color color)
     {
-        var luminance = 0.299 * background.R + 0.587 * background.G + 0.114 * background.B;
-        return luminance < 140 ? Color.White : Color.Black;
+        static double Linear(byte value)
+        {
+            var s = value / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+
+        return 0.2126 * Linear(color.R) + 0.7152 * Linear(color.G) + 0.0722 * Linear(color.B);
     }
 
     public sealed record TextFit(float FontPx, IReadOnlyList<string> Lines, bool Fits);
