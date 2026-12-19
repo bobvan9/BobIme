@@ -593,35 +593,13 @@ public class TranslateTests
     }
 
     [Fact]
-    public void StartFontPx_TreatsModelFontSizeAsNormalizedHeight()
+    public void OverlayFont_IsAlwaysNinePointsRegardlessOfOriginalTextSize()
     {
-        // 720×220 的图：模型报 81，按 0-1000 归一化高度换算是 17.82px（实测字约 20px）。
-        var block = new TranslateBlock(0, 0, 500, 200, "a", "b", null, 81, false, null);
+        Assert.Equal(9f, TranslateLayout.OverlayFontPt);
 
-        Assert.Equal(81 * 220 / 1000f, TranslateLayout.StartFontPx(block, new Size(720, 220)), 3);
-    }
-
-    [Fact]
-    public void StartFontPx_FallsBackToBoxHeightWhenMissingOrClampedByBox()
-    {
-        var image = new Size(1000, 1000);
-        var noSize = new TranslateBlock(0, 0, 500, 80, "a", "b", null, 0, false, null);
-        Assert.Equal(80f, TranslateLayout.StartFontPx(noSize, image), 3);
-
-        var huge = new TranslateBlock(0, 0, 500, 30, "a", "b", null, 300, false, null);
-        Assert.Equal(30f, TranslateLayout.StartFontPx(huge, image), 3);
-    }
-
-    [Fact]
-    public void StartFontPx_TreatsSmallValuesAsRawPixelsOrFallsBackToTheMinimum()
-    {
-        // 图高 300、报 8：按归一化只有 2.4px，不像；而 8 落在 [6.5, 框高] 里，当像素用。
-        var raw = new TranslateBlock(0, 0, 500, 133, "a", "b", null, 8, false, null);
-        Assert.Equal(8f, TranslateLayout.StartFontPx(raw, new Size(1000, 300)), 3);
-
-        // 报 1：既不到下限也不像一个像素字号，给最小可读字号。
-        var tiny = new TranslateBlock(0, 0, 500, 133, "a", "b", null, 1, false, null);
-        Assert.Equal(TranslateLayout.MinFontPx, TranslateLayout.StartFontPx(tiny, new Size(1000, 300)), 3);
+        // 9pt 按屏幕 DPI 换成 GDI+ Pixel 字体：96 DPI 是 12px，120 DPI 是 15px。
+        Assert.Equal(12f, TranslateLayout.OverlayFontPx(96f), 3);
+        Assert.Equal(15f, TranslateLayout.OverlayFontPx(120f), 3);
     }
 
     [Fact]
@@ -640,22 +618,23 @@ public class TranslateTests
     }
 
     [Fact]
-    public void IsDrawable_FiltersIdentityTinyBoxesAndTinyFonts()
+    public void IsDrawable_FiltersIdentityAndTinyBoxesButIgnoresOriginalFontSize()
     {
         var image = new Size(1000, 1000);
         var normal = new TranslateBlock(10, 10, 300, 150, "你好", "Hello", null, 60, false, null);
         var same = new TranslateBlock(10, 10, 300, 150, " OK ", "ok", null, 60, false, null);
         var tinyBox = new TranslateBlock(0, 0, 3, 300, "你好", "Hello", null, 60, false, null);
-        var tinyFont = new TranslateBlock(10, 10, 300, 150, "你好", "Hello", null, 8, false, null);
+        var tinyFont = new TranslateBlock(10, 300, 300, 450, "你好", "Hello", null, 8, false, null);
 
         Assert.True(TranslateLayout.IsDrawable(normal, image));
         Assert.False(TranslateLayout.IsDrawable(same, image));
         Assert.False(TranslateLayout.IsDrawable(tinyBox, image));
-        Assert.False(TranslateLayout.IsDrawable(tinyFont, image));
+        Assert.True(TranslateLayout.IsDrawable(tinyFont, image));
 
         var drawable = TranslateLayout.Drawable([normal, same, tinyBox, tinyFont], image);
-        Assert.Single(drawable);
+        Assert.Equal(2, drawable.Count);
         Assert.Same(normal, drawable[0]);
+        Assert.Same(tinyFont, drawable[1]);
     }
 
     [Fact]
@@ -671,7 +650,7 @@ public class TranslateTests
         Assert.Equal("", TranslateLayout.UndrawableReason(normal, image));
         Assert.Equal("译文同原文", TranslateLayout.UndrawableReason(same, image));
         Assert.Equal("框 3×300px", TranslateLayout.UndrawableReason(tinyBox, image));
-        Assert.Equal("字号 8.0px<10", TranslateLayout.UndrawableReason(tinyFont, image));
+        Assert.Equal("", TranslateLayout.UndrawableReason(tinyFont, image));
         Assert.Equal("译文同原文+框 3×300px", TranslateLayout.UndrawableReason(both, image));
     }
 
@@ -680,11 +659,11 @@ public class TranslateTests
     {
         var image = new Size(1000, 1000);
         var same = new TranslateBlock(10, 10, 300, 150, " OK ", "ok", null, 60, false, null);
-        var tinyFont = new TranslateBlock(10, 10, 300, 150, "你好", "Hello", null, 8, false, null);
+        var tinyBox = new TranslateBlock(0, 0, 3, 300, "你好", "Hello", null, 60, false, null);
 
         Assert.Equal(
-            "块1：译文同原文；块2：字号 8.0px<10",
-            TranslateLayout.DescribeUndrawable([same, tinyFont], image));
+            "块1：译文同原文；块2：框 3×300px",
+            TranslateLayout.DescribeUndrawable([same, tinyBox], image));
     }
 
     [Fact]
@@ -745,6 +724,29 @@ public class TranslateTests
     [InlineData(105, 67, 47, 255, 255, 255)]
     public void ContrastColor_PicksWhicheverOfBlackOrWhiteContrastsMore(int r, int g, int b, int er, int eg, int eb) =>
         Assert.Equal(Color.FromArgb(255, er, eg, eb).ToArgb(), TranslateLayout.ContrastColor(Color.FromArgb(255, r, g, b)).ToArgb());
+
+    [Fact]
+    public void GrowToMinHeight_ExpandsTinyBoxAroundCenterAndClampsToImage()
+    {
+        var bounds = new RectangleF(0, 0, 200, 100);
+
+        var centered = TranslateLayout.GrowToMinHeight(new RectangleF(10, 40, 80, 8), 16, bounds);
+        Assert.Equal(10f, centered.X, 3);
+        Assert.Equal(36f, centered.Y, 3);
+        Assert.Equal(80f, centered.Width, 3);
+        Assert.Equal(16f, centered.Height, 3);
+
+        var atTop = TranslateLayout.GrowToMinHeight(new RectangleF(10, 0, 80, 8), 16, bounds);
+        Assert.Equal(0f, atTop.Y, 3);
+        Assert.Equal(16f, atTop.Height, 3);
+
+        var atBottom = TranslateLayout.GrowToMinHeight(new RectangleF(10, 92, 80, 8), 16, bounds);
+        Assert.Equal(84f, atBottom.Y, 3);
+        Assert.Equal(16f, atBottom.Height, 3);
+
+        var tall = new RectangleF(10, 20, 80, 20);
+        Assert.Equal(tall, TranslateLayout.GrowToMinHeight(tall, 16, bounds));
+    }
 
     [Fact]
     public void WrapAtFont_KeepsTheStartSizeAndWrapsAtBoxWidth()

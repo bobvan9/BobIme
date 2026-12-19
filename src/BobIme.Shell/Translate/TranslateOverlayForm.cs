@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 路线一的结果层：把框选的截图原样铺在框选区域上，每个文字块先用采样到的背景色盖掉原文、再按估算字号画译文；
+/// 路线一的结果层：把框选的截图原样铺在框选区域上，每个文字块先用采样到的背景色盖掉原文、再统一用 9pt 画译文；
 /// 点某块文字复制它的译文，Ctrl+C 或右上角「复制全部」复制全部译文，Esc、右键或点击覆盖层外任何地方关闭。
 /// 自己拿焦点（为了接 Esc / Ctrl+C），挂到钩子的临时放行名单上。
 /// 传进来的框选位图归它所有，关掉时释放。
@@ -39,7 +39,8 @@ internal sealed class TranslateOverlayForm : Form
     private readonly List<TranslateBlock> _drawable;
     private readonly List<DrawnBlock> _drawn = new();
     private readonly Dictionary<TranslateBlock, float> _scrollOffsets = new();
-    private readonly Dictionary<(int HalfPx, bool Bold), Font> _fonts = new();
+    private readonly Dictionary<bool, Font> _fonts = new();
+    private float _overlayFontPx;
     private readonly Font _pillFont = TranslateUi.BodyFont();
     private readonly System.Windows.Forms.Timer _toastTimer = new() { Interval = ToastMs };
     private string? _toast;
@@ -323,6 +324,8 @@ internal sealed class TranslateOverlayForm : Form
     private void PrepareLayout()
     {
         using var g = Graphics.FromImage(_crop);
+        using var screen = Graphics.FromHwnd(IntPtr.Zero);
+        _overlayFontPx = TranslateLayout.OverlayFontPx(screen.DpiY);
         var imageBounds = new RectangleF(0, 0, _crop.Width, _crop.Height);
         var blocks = new List<(TranslateBlock Block, RectangleF Rect)>(_drawable.Count);
         foreach (var block in _drawable)
@@ -343,25 +346,30 @@ internal sealed class TranslateOverlayForm : Form
                 ? guessed
                 : TranslateLayout.ContrastColor(background);
             var bold = block.Bold;
-            var start = TranslateLayout.StartFontPx(block, _crop.Size);
-            var measure = MeasureFor(g, bold);
-            var wrapped = TranslateLayout.WrapAtFont(block.Translation, rect.Width, start, rect.Height, measure);
+            var font = FontFor(bold);
+            var measure = MeasureFor(g, font);
+            var wrapped = TranslateLayout.WrapAtFont(block.Translation, rect.Width, _overlayFontPx, rect.Height, measure);
             var box = rect;
             if (wrapped.Overflows
-                && TryWidenToFitAtFont(i, rect, blocks, imageBounds, block.Translation, start, background, measure) is RectangleF widened)
+                && TryWidenToFitAtFont(i, rect, blocks, imageBounds, block.Translation, _overlayFontPx, background, measure) is RectangleF widened)
             {
                 box = widened;
-                wrapped = TranslateLayout.WrapAtFont(block.Translation, box.Width, start, box.Height, measure);
+                wrapped = TranslateLayout.WrapAtFont(block.Translation, box.Width, _overlayFontPx, box.Height, measure);
+            }
+
+            if (box.Height < wrapped.LineHeight)
+            {
+                box = TranslateLayout.GrowToMinHeight(box, wrapped.LineHeight, imageBounds);
+                wrapped = TranslateLayout.WrapAtFont(block.Translation, box.Width, _overlayFontPx, box.Height, measure);
             }
 
             var scrollable = wrapped.Overflows && wrapped.Lines.Count > 1;
             if (scrollable)
             {
-                wrapped = TranslateLayout.WrapAtFont(block.Translation, Math.Max(1f, box.Width - ScrollbarReserve), start, box.Height, measure);
+                wrapped = TranslateLayout.WrapAtFont(block.Translation, Math.Max(1f, box.Width - ScrollbarReserve), _overlayFontPx, box.Height, measure);
             }
 
             var cover = RectangleF.Intersect(RectangleF.Inflate(box, TranslateLayout.CoverInflate, TranslateLayout.CoverInflate), imageBounds);
-            var font = FontFor(start, bold);
             var textTop = box.Top + Math.Max(0f, (box.Height - wrapped.ContentHeight) / 2f);
             var drawn = new DrawnBlock(
                 block, cover, box, background, foreground, font, wrapped.Lines, wrapped.LineHeight, box.Left, textTop, wrapped.ContentHeight, scrollable);
@@ -381,13 +389,13 @@ internal sealed class TranslateOverlayForm : Form
         List<(TranslateBlock Block, RectangleF Rect)> blocks,
         RectangleF imageBounds,
         string text,
-        float startPx,
+        float fontPx,
         Color background,
         Func<string, float, SizeF> measure)
     {
         var maxRight = MaxRightEdge(index, rect, blocks, imageBounds);
         var maxWidth = Math.Max(rect.Width, maxRight - rect.Left);
-        if (TranslateLayout.WidthToFitAtFont(text, rect, maxWidth, startPx, measure) is not float wantedWidth)
+        if (TranslateLayout.WidthToFitAtFont(text, rect, maxWidth, fontPx, measure) is not float wantedWidth)
         {
             return null;
         }
@@ -399,7 +407,7 @@ internal sealed class TranslateOverlayForm : Form
         var stop = FreeRightEdge(scanStart, scanEnd, scanTop, scanBottom, background);
         var freeRight = Math.Max(rect.Right, stop - TranslateLayout.CoverInflate);
         var freeMaxWidth = Math.Max(rect.Width, freeRight - rect.Left);
-        return TranslateLayout.WidthToFitAtFont(text, rect, freeMaxWidth, startPx, measure) is float fitWidth
+        return TranslateLayout.WidthToFitAtFont(text, rect, freeMaxWidth, fontPx, measure) is float fitWidth
             ? new RectangleF(rect.X, rect.Y, fitWidth, rect.Height)
             : null;
     }
@@ -519,7 +527,7 @@ internal sealed class TranslateOverlayForm : Form
         Invalidate();
     }
 
-    private Func<string, float, SizeF> MeasureFor(Graphics g, bool bold) => (text, px) => MeasureLine(g, text, px, bold);
+    private static Func<string, float, SizeF> MeasureFor(Graphics g, Font font) => (text, _) => MeasureLine(g, text, font);
 
     private float MaxRightEdge(int index, RectangleF rect, List<(TranslateBlock Block, RectangleF Rect)> blocks, RectangleF imageBounds)
     {
@@ -596,21 +604,18 @@ internal sealed class TranslateOverlayForm : Form
         return null;
     }
 
-    private SizeF MeasureLine(Graphics g, string text, float px, bool bold)
+    private static SizeF MeasureLine(Graphics g, string text, Font font)
     {
-        var font = FontFor(px, bold);
         var measured = g.MeasureString(text, font, new PointF(0, 0), Typographic);
         return new SizeF(measured.Width, font.GetHeight(g));
     }
 
-    private Font FontFor(float px, bool bold)
+    private Font FontFor(bool bold)
     {
-        var half = Math.Max(8, (int)MathF.Round(px * 2f));
-        var key = (HalfPx: half, Bold: bold);
-        if (!_fonts.TryGetValue(key, out var font))
+        if (!_fonts.TryGetValue(bold, out var font))
         {
-            font = new Font("Microsoft YaHei UI", half / 2f, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
-            _fonts[key] = font;
+            font = new Font("Microsoft YaHei UI", _overlayFontPx, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+            _fonts[bold] = font;
         }
 
         return font;

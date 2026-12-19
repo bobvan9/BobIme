@@ -3,17 +3,17 @@ using System.Drawing;
 namespace BobIme.Shell.Translate;
 
 /// <summary>
-/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、字号估算、背景取色、
-/// 按起始字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）、点击命中哪一块。
+/// 路线一覆盖层的排版计算（不碰窗口，方便单测）：归一化坐标 → 像素、统一字号、背景取色、
+/// 按统一字号换行（WrapLines/WrapAtFont）、右扩找不滚动的宽度（WidthToFitAtFont）、点击命中哪一块。
 /// 文字绘制、颜色选择、滚动条这些留在 <c>TranslateOverlayForm</c> 里做。
 /// </summary>
 public static class TranslateLayout
 {
-    /// <summary>估算字号小于这个像素数的块认为太小、不值得盖译文，保持原样。</summary>
-    public const float MinCoverFontPx = 10f;
+    /// <summary>结果层译文统一用的字号（磅），不随原文字号或模型估算值变化。</summary>
+    public const float OverlayFontPt = 9f;
 
-    /// <summary>字号估算的下限：小于它的归一字号/像素值按最小可读字号 6.5px 算。</summary>
-    public const float MinFontPx = 6.5f;
+    /// <summary>把统一字号按屏幕 DPI 换算成 GDI+ Pixel 字体的像素大小；排版和绘制共用，避免两边 DPI 不一致。</summary>
+    public static float OverlayFontPx(float dpiY) => OverlayFontPt * dpiY / 72f;
 
     /// <summary>盖住原文时框向外多盖一点，吃掉模型框偏紧和抗锯齿边缘（实测 1px 会漏出词尾的字）。</summary>
     public const float CoverInflate = 2f;
@@ -22,38 +22,10 @@ public static class TranslateLayout
     public static bool IsNoOp(TranslateBlock block) =>
         string.Equals(block.Text.Trim(), block.Translation.Trim(), StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// 起始字号（像素）。模型报的 font_size_px 实测是 0–1000 归一化高度（乘图高除 1000 才是像素）；
-    /// 但有的模型或旧数据可能直接报像素。规则：归一到像素后 ≥ MinFontPx 就按归一化值用；
-    /// 否则如果它在 [MinFontPx, 框高] 之间，就当像素用；都不是就给个最小可读字号（不超过框高）。
-    /// 最终不超过框高（字号不会比框还高）。FontSizePx ≤ 0 时退化为框高。结果层不再缩字，放不下靠滚动条。
-    /// </summary>
-    public static float StartFontPx(TranslateBlock block, Size image)
-    {
-        var height = Math.Max(1f, block.ToPixelRect(image).Height);
-        if (block.FontSizePx <= 0)
-        {
-            return height;
-        }
-
-        var fromNorm = block.FontSizePx * image.Height / 1000f;
-        if (fromNorm >= MinFontPx)
-        {
-            return Math.Min(fromNorm, height);
-        }
-
-        if (block.FontSizePx >= MinFontPx && block.FontSizePx <= height)
-        {
-            return block.FontSizePx;
-        }
-
-        return Math.Min(height, Math.Max(MinFontPx, fromNorm));
-    }
-
-    /// <summary>这块要不要画译文：不是无改动、像素框宽高都 ≥ 4、估算字号 ≥ MinCoverFontPx。</summary>
+    /// <summary>这块要不要画译文：不是无改动、像素框宽高都 ≥ 4；原文字号不参与判断，译文统一 9pt。</summary>
     public static bool IsDrawable(TranslateBlock block, Size image) => UndrawableReason(block, image).Length == 0;
 
-    /// <summary>这块为什么画不了（给排查日志看）：译文同原文、框太小、字号太小几条都列出来；能画就是空串。</summary>
+    /// <summary>这块为什么画不了（给排查日志看）：译文同原文、框太小几条都列出来；能画就是空串。</summary>
     public static string UndrawableReason(TranslateBlock block, Size image)
     {
         var reasons = new List<string>();
@@ -66,12 +38,6 @@ public static class TranslateLayout
         if (rect.Width < 4f || rect.Height < 4f)
         {
             reasons.Add($"框 {rect.Width:0.#}×{rect.Height:0.#}px");
-        }
-
-        var font = StartFontPx(block, image);
-        if (font < MinCoverFontPx)
-        {
-            reasons.Add($"字号 {font:0.0}px<{MinCoverFontPx:0}");
         }
 
         return string.Join("+", reasons);
@@ -283,7 +249,23 @@ public static class TranslateLayout
     }
 
     /// <summary>
-    /// 原框在起始字号下放不下（要滚动）时，尝试向右扩宽到 ≤ maxWidth，找一个能单屏放下、不滚动的最小宽度。
+    /// 原框比一行译文还矮时，以原框中心为基准把高度撑到一行高（夹在图片范围内）。
+    /// 统一 9pt 后小字原框可能装不下一行，撑开而不是裁掉半行或缩字。
+    /// </summary>
+    public static RectangleF GrowToMinHeight(RectangleF box, float minHeight, RectangleF bounds)
+    {
+        var height = Math.Min(Math.Max(box.Height, minHeight), bounds.Height);
+        if (height <= box.Height)
+        {
+            return box;
+        }
+
+        var top = Math.Clamp(box.Top - (height - box.Height) / 2f, bounds.Top, bounds.Bottom - height);
+        return new RectangleF(box.X, top, box.Width, height);
+    }
+
+    /// <summary>
+    /// 原框在统一字号下放不下（要滚动）时，尝试向右扩宽到 ≤ maxWidth，找一个能单屏放下、不滚动的最小宽度。
     /// 原框已经放得下、或扩到 maxWidth 仍放不下（该滚动还得滚动）时返回 null——结果层不缩字、也不白扩。
     /// </summary>
     public static float? WidthToFitAtFont(

@@ -329,7 +329,7 @@ internal sealed class TranslationManager : IDisposable
                     + $"（target={_target}；{TranslateLayout.DescribeUndrawable(blocks, crop.Size)}）");
                 CloseResultOverlay();
                 CloseNotice();
-                ShowNotice("没有找到需要翻译的文字：可能已经是目标语言，或者字太小了。", error: true, screenRegion);
+                ShowNotice("没有找到需要翻译的文字：可能已经是目标语言，或者文字框太小了。", error: true, screenRegion);
                 return;
             }
 
