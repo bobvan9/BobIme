@@ -738,6 +738,29 @@ public class SettingsTests
         Assert.True(WindowRule.Find([new WindowRule("Wow.exe", WindowMode.English, PassThrough: true)], name)!.PassThrough);
 
     [Theory]
+    [InlineData("rustdesk.exe")]
+    [InlineData("RustDesk")]
+    [InlineData(@"C:\Program Files\RustDesk\RustDesk.exe")]
+    [InlineData("ToDesk.exe")]
+    [InlineData("AnyDesk.exe")]
+    [InlineData("SunloginClient.exe")]
+    [InlineData("TeamViewer.exe")]
+    [InlineData("vncviewer.exe")]
+    [InlineData("tvnviewer.exe")]
+    [InlineData("Moonlight.exe")]
+    [InlineData("parsecd.exe")]
+    public void RemoteControlViewers_AreRecognised(string name) => Assert.True(RemoteViewer.IsViewer(name));
+
+    [Theory]
+    [InlineData("mstsc.exe")] // RDP 客户端自己转发本地输入法的组码上屏，放行反而打不了中文
+    [InlineData("msrdc.exe")]
+    [InlineData("notepad.exe")]
+    [InlineData("rustdesk-helper.exe")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void OtherPrograms_AreNotRemoteViewers(string? name) => Assert.False(RemoteViewer.IsViewer(name));
+
+    [Theory]
     [InlineData("")]
     [InlineData("   ")]
     [InlineData(":english")]

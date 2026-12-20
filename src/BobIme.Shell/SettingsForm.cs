@@ -126,6 +126,53 @@ internal sealed class SettingsForm : Form
         PlaceholderText = "粘贴火山方舟控制台的 API Key",
         Margin = new Padding(0, 2, 0, 2),
     };
+    private readonly ComboBox _translateEngine = Picker();
+    private readonly CheckBox _translateApiEnabled = new()
+    {
+        Text = "开放本机翻译接口（只监听 127.0.0.1，供 BkCAD 等本机软件调用）",
+        AutoSize = true,
+    };
+    private readonly NumericUpDown _translateApiPort = new()
+    {
+        Minimum = AppSettings.MinTranslateApiPort,
+        Maximum = AppSettings.MaxTranslateApiPort,
+        Increment = 1,
+        TextAlign = HorizontalAlignment.Left,
+        Width = 80,
+    };
+    private readonly TextBox _msKey = new()
+    {
+        UseSystemPasswordChar = true,
+        Width = 360,
+        PlaceholderText = "粘贴 Azure 翻译资源的密钥",
+        Margin = new Padding(0, 2, 0, 2),
+    };
+    private readonly TextBox _msRegion = new()
+    {
+        Width = 360,
+        PlaceholderText = "资源所在区域，如 eastasia",
+        Margin = new Padding(0, 2, 0, 2),
+    };
+    private readonly TextBox _xfyunAppId = new()
+    {
+        Width = 360,
+        PlaceholderText = "讯飞控制台应用的 APPID",
+        Margin = new Padding(0, 2, 0, 2),
+    };
+    private readonly TextBox _xfyunKey = new()
+    {
+        UseSystemPasswordChar = true,
+        Width = 360,
+        PlaceholderText = "讯飞控制台应用的 APIKey",
+        Margin = new Padding(0, 2, 0, 2),
+    };
+    private readonly TextBox _xfyunSecret = new()
+    {
+        UseSystemPasswordChar = true,
+        Width = 360,
+        PlaceholderText = "讯飞控制台应用的 APISecret",
+        Margin = new Padding(0, 2, 0, 2),
+    };
     private readonly Button _micButton = new() { Text = "测试麦克风", AutoSize = true };
     private readonly MicMeter _micMeter = new();
     private readonly Label _micResult = new()
@@ -192,7 +239,7 @@ internal sealed class SettingsForm : Form
         {
             HeaderText = "整窗放行",
             Name = "pass",
-            ToolTipText = "该程序在前台时键盘钩子不介入任何按键，切换快捷键全部交还给它",
+            ToolTipText = "该程序在前台时 Bob 五笔整个撒手：不组码、不弹候选框、不响应自己的快捷键，单敲 Shift 也不切档，按键原样交给程序",
             Width = 88,
             SortMode = DataGridViewColumnSortMode.NotSortable,
             Resizable = DataGridViewTriState.False,
@@ -243,7 +290,9 @@ internal sealed class SettingsForm : Form
     /// <param name="candidateLookup">按编码和来源查当前候选，给「五笔词序」「拼音词序」两块各列自己那一侧的次序。</param>
     /// <param name="apiKey">本机存的豆包语音 API Key；它只跟着这台机器走，恢复默认、导入配置都不动它。</param>
     /// <param name="translateApiKey">本机存的豆包翻译 API Key，待遇同上。</param>
-    public SettingsForm(AppSettings settings, bool hasPinyin, string? lastForegroundExe, Func<string, CandidateSource, IReadOnlyList<Candidate>> candidateLookup, string apiKey, string translateApiKey)
+    /// <param name="microsoftTranslate">本机存的微软翻译凭据，待遇同上。</param>
+    /// <param name="xfyunTranslate">本机存的讯飞机器翻译凭据，待遇同上。</param>
+    public SettingsForm(AppSettings settings, bool hasPinyin, string? lastForegroundExe, Func<string, CandidateSource, IReadOnlyList<Candidate>> candidateLookup, string apiKey, string translateApiKey, MicrosoftTranslateCredential? microsoft = null, XfyunTranslateCredential? xfyun = null)
     {
         _hasPinyin = hasPinyin;
         _candidateLookup = candidateLookup;
@@ -261,7 +310,7 @@ internal sealed class SettingsForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
-        // 设置项多了，一页铺不下，分成六页：常规、候选、词序、按程序定档、语音、翻译（末尾再加只读的说明、关于两页）。
+        // 设置项多了，一页铺不下，分成六页：常规、候选、词序、按程序定档、语音、翻译（末尾再加只读的帮助、说明、关于三页）。
         // 每页里还是原来那套排法：BeginBlock/Flush 把两块并排成一行，只攒一块就跨两列。
         BeginPage("常规");
         BeginBlock(BlockNoteWrap, "启动档位");
@@ -332,7 +381,8 @@ internal sealed class SettingsForm : Form
         AddRow("", Note(
             "表内的程序获得焦点时先切到它那一档，离开时还回原来那档；在其中手动切过档位则以手动那次为准。"
             + "中文档只把中文模式打开，码表档仍旧用当前那一档。"
-            + "勾选「整窗放行」的行不参与切档：该程序在前台时键盘钩子不介入任何按键，切换快捷键全部交还给它。"
+            + "勾选「整窗放行」的行不参与切档，该程序在前台时 Bob 五笔整个撒手，一个键都不拦：不组码、不弹候选框，也不响应截图翻译、语音这些快捷键，单敲 Shift 也不切档，按键原样交给程序。"
+            + "例如给 rustdesk.exe 勾上，用它远程控制别的电脑时，按键原样进 RustDesk 转给被控端，由那边的输入法组码、弹候选，这边不再截键，候选框也不会弹到屏幕左上角。"
             + $"程序名只认文件名，最多 {WindowRule.Max} 条；选中一行点「删除一行」，按 Del 也一样。"));
         Flush();
 
@@ -378,19 +428,72 @@ internal sealed class SettingsForm : Form
             Margin = new Padding(2, 4, 0, 0),
         }));
         AddRow("", Note(
-            $"截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给豆包视觉大模型识别，等待期间选区先原地清空成截图背景色并显示旋转等待图案，停留稍久的阶段会在下方显示一行状态（已发送、等待豆包响应；已响应、正在接收译文及已收到字数），转瞬即逝的阶段不显示，译完后在同一位置一次性换成译文；整次框选作为一个文字块，按返回的字符数和实际折行自动放大到能填满整个选区的最大整数字号（上不封顶），「最小字号」是缩小的下限（默认 {TranslateLayout.DefaultOverlayFontPt}pt，可设 {TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}pt），缩到最小字号仍放不下才出现滚动条；译文块右上角有复制、关闭两个图标，点复制图标或按 Ctrl+C 复制译文，点关闭图标、按 Esc、右键或点选区外空白处关闭；翻译失败或没认出可翻文字时，原因直接显示在这一块里。"
+            $"截图翻译：按下快捷键后屏幕定格，拖动鼠标框选一块区域，整张截图交给所选的翻译引擎识别，等待期间选区先原地清空成截图背景色并显示旋转等待图案，停留稍久的阶段会在下方显示一行状态（正在本机识别文字；已发送，等待翻译服务响应；已响应，正在接收译文及已收到字数），转瞬即逝的阶段不显示，译完后在同一位置一次性换成译文；整次框选作为一个文字块，按返回的字符数和实际折行自动放大到能填满整个选区的最大整数字号（上不封顶），「最小字号」是缩小的下限（默认 {TranslateLayout.DefaultOverlayFontPt}pt，可设 {TranslateLayout.MinOverlayFontPt}–{TranslateLayout.MaxOverlayFontPt}pt），缩到最小字号仍放不下才出现滚动条；译文块右上角有复制、关闭两个图标，点复制图标或按 Ctrl+C 复制译文，点关闭图标、按 Esc、右键或点选区外空白处关闭；翻译失败或没认出可翻文字时，原因直接显示在这一块里。"
             + "翻译窗口：按下快捷键弹出小窗，输入或粘贴文字，译成所选语言。"
             + "两个快捷键都要带 Ctrl / Alt / Shift，启用后归翻译用，打字时不再输入它们；跟别的快捷键撞了保存时会提示。"
             + "翻译语言选「自动」时，中文译成英文、其他语言译成中文。"));
 
+        BeginBlock(BlockNoteWrap, "翻译引擎");
+        AddRow("翻译引擎", _translateEngine);
+        AddRow("", Note(
+            "必应网页翻译（免 Key）：本机 OCR + 必应网页翻译，先在本机认出文字，再把文字发给必应翻译网页（www.bing.com），不需要任何凭据，选上就能用。"
+            + "微软翻译（Azure）：本机 OCR + 微软翻译，要填 Azure 翻译资源的密钥和区域。"
+            + "讯飞机器翻译（新）：本机 OCR + 讯飞机器翻译，要填讯飞应用的 APPID、APIKey、APISecret，只能在中文和外文之间互译。"
+            + "豆包（默认）：截图翻译把框选的截图整张发给豆包视觉大模型，一次完成文字识别和翻译，图片会上传到豆包，要填火山方舟 API Key。"
+            + "前三种是「本机 OCR + 云端翻译」：先用本机 OCR 模型（PaddleOCR PP-OCRv6 中文小模型，随安装包带上、不联网）在电脑上认出文字，图片不上传，只把认出的文字发给所选翻译服务；首次使用先加载模型（约 1 秒内），之后每次约 0.1–0.5 秒，加载后常驻内存约 250 MB。"
+            + "翻译窗口在四种引擎下都只发文字：选豆包时发给豆包，其余三种发给各自的服务。"));
+        Flush();
+
         BeginBlock(BlockNoteWrap, "豆包翻译");
         AddRow("API Key", _translateApiKey);
         AddRow("", Note(
-            "翻译由豆包（火山引擎）方舟多模态大模型在云端完成：截图翻译会把框选的截图整张发给豆包视觉大模型换回译文，翻译窗口会把要翻译的文字发给豆包。"
+            "翻译引擎选「豆包（火山方舟）」时填这里：截图翻译把框选的截图整张发给豆包视觉大模型换回译文，翻译窗口把要翻译的文字发给豆包。"
             + $"API Key 由每个人用自己的火山引擎（火山方舟）账号申请（需开通 {TranslateProtocol.VisionModel} 和 {TranslateProtocol.TextModel} 模型），只保存在本机 {TranslateCredential.FilePath}，不写进配置、不随导出配置带走。"));
+
+        BeginBlock(BlockNoteWrap, "微软翻译（Azure）");
+        AddRow("微软 Key", _msKey);
+        AddRow("微软区域", _msRegion);
+        AddRow("", Note(
+            "翻译引擎选「微软翻译（Azure）」时填这里。在 Azure 门户顶部搜索「翻译工具」创建单服务的 Translator 资源，部署后点「转到资源」→「资源管理」→「密钥和终结点」复制「密钥 1」填到「微软 Key」，同一页「位置/区域」的英文名（如 eastasia、southeastasia）填到「微软区域」；免费层 F0 每月 200 万字符、不收费，但必须先注册 Azure 订阅并验证支付方式（绑卡，F0 不扣费）。"
+            + $"微软凭据只保存在本机 {MicrosoftTranslateCredential.FilePath}，不写进配置、不随导出配置带走。"));
         Flush();
 
-        // 说明和关于不再是独立窗口，收进设置最后两页：只读富文本铺满整页，不进 _pageGrids，窗口大小仍由前六页定。
+        BeginBlock(BlockNoteWrap, "讯飞机器翻译（新）");
+        AddRow("讯飞 APPID", _xfyunAppId);
+        AddRow("讯飞 APIKey", _xfyunKey);
+        AddRow("讯飞 APISecret", _xfyunSecret);
+        AddRow("", Note(
+            "翻译引擎选「讯飞机器翻译（新）」时填这里。申请步骤：登录讯飞开放平台（www.xfyun.cn，未实名要先完成实名认证）→ 右上角「控制台」→「我的应用」→ 创建新应用（若让选服务就勾上「机器翻译」）→ 进入应用后在左侧服务列表选「机器翻译」（它的 WebAPI 文档就是「机器翻译（新）」，接口 itrans.xf-yun.com/v1/its）→ 在应用的「服务接口认证信息」里复制 APPID、APIKey、APISecret 填到这里。还要在机器翻译产品页（www.xfyun.cn/services/xftrans）领取新用户礼包（200 万字符，免费，有效期一年）或购买字符包，不领额度调用会报无权限或额度不足。"
+            + "只能在中文和外文之间互译（例如日语译英语、英语译法语要用微软翻译），不支持繁体中文，原文语种按文字判断、拉丁字母一律当英文（法语、德语等译成中文也要用微软翻译）。"
+            + $"讯飞凭据只保存在本机 {XfyunTranslateCredential.FilePath}，不写进配置、不随导出配置带走。"));
+
+        BeginBlock(BlockNoteWrap, "必应网页翻译（免 Key）");
+        AddRow("", Note(
+            "翻译引擎选「必应网页翻译（免 Key）」时不需要填任何凭据。翻译时先打开 www.bing.com/translator 取一次会话（约 1 小时有效），再把文字发给必应翻译网页自己用的翻译接口；文字会发给必应，和你在浏览器里用必应翻译一样。"
+            + "这是必应翻译网页的内部接口，不是公开 API：偶尔可能要求人机验证或限流，遇到时请过一会儿再试，或换用微软翻译、讯飞机器翻译、豆包。"));
+        Flush();
+
+        BeginBlock(BlockNoteWrap, "本机接口（给 BkCAD 等本机软件调用）");
+        AddRow("", _translateApiEnabled);
+        AddRow("接口端口", Flow(_translateApiPort, new Label
+        {
+            Text = $"（{AppSettings.MinTranslateApiPort}–{AppSettings.MaxTranslateApiPort}，默认 {AppSettings.DefaultTranslateApiPort}）",
+            AutoSize = true,
+            ForeColor = HintColor,
+            Margin = new Padding(2, 4, 0, 0),
+        }));
+        AddRow("", Note(
+            "勾上「开放本机翻译接口」且「启用翻译」也勾着时，Bob 五笔在本机 127.0.0.1 上用 HTTP JSON 接口开放翻译功能，供同一台电脑上的其他软件（如 BkCAD）直接调用；只监听本机回环地址，不暴露到外网，不需要管理员权限。"
+            + $"接口地址为 http://127.0.0.1:端口/v1/（默认端口 {AppSettings.DefaultTranslateApiPort}）：GET /v1/ping 查状态，GET /v1/engines 列出引擎和可选语言，POST /v1/translate 用指定或默认引擎翻译文字，POST /v1/translate/compare 同时用多个引擎翻译对照。"
+            + $"除 /v1/ping 外每个请求都要带请求头 X-BobIme-Token，令牌是首次开启时随机生成的，存在本机 {TranslateApiToken.FilePath}，调用方读这个文件即可。"
+            + "接口开关和端口保存后立即生效；完整接口说明和 C# 调用示例见设置「帮助」页最后一节。"));
+        Flush();
+
+        // 帮助、说明和关于不再是独立窗口，收进设置最后三页：只读富文本铺满整页，不进 _pageGrids，窗口大小仍由前六页定。
+        var helpView = InfoPages.NewBox(_bodyFont);
+        _tabs.TabPages.Add(InfoTab("帮助", helpView));
+        InfoPages.FillHelp(helpView, InfoPages.HelpDocument(), _bodyFont, _boldFont, OnHelpLink);
+
         var usageView = InfoPages.NewBox(_bodyFont);
         _tabs.TabPages.Add(InfoTab("说明", usageView));
         InfoPages.Fill(usageView, InfoPages.Usage(), _bodyFont, _boldFont);
@@ -434,8 +537,19 @@ internal sealed class SettingsForm : Form
         FillPageKeys();
         FillPlacements();
         FillTranslateTargets();
+        FillTranslateOptions();
+        _translateEngine.SelectedIndexChanged += (_, _) => RefreshTranslateGate();
+        _translateEnabled.CheckedChanged += (_, _) => RefreshTranslateGate();
+        _translateApiEnabled.CheckedChanged += (_, _) => RefreshTranslateGate();
         _voiceApiKey.Text = apiKey;
         _translateApiKey.Text = translateApiKey;
+        var ms = (microsoft ?? MicrosoftTranslateCredential.Empty).Clean();
+        _msKey.Text = ms.Key;
+        _msRegion.Text = ms.Region;
+        var xf = (xfyun ?? XfyunTranslateCredential.Empty).Clean();
+        _xfyunAppId.Text = xf.AppId;
+        _xfyunKey.Text = xf.ApiKey;
+        _xfyunSecret.Text = xf.ApiSecret;
         WriteControls(Settings);
 
         // 每页按内容量一次，宽高都取最大的那页：所有页同一个尺寸，切页时窗口不跳、按钮不动。
@@ -477,6 +591,14 @@ internal sealed class SettingsForm : Form
 
     /// <summary>界面上填的豆包翻译 API Key；点保存才算数，单独存文件，不进配置。</summary>
     public string TranslateApiKey => _translateApiKey.Text.Trim();
+
+    /// <summary>界面上填的微软翻译凭据；点保存才算数，单独存文件，不进配置。</summary>
+    public MicrosoftTranslateCredential MicrosoftTranslate =>
+        new MicrosoftTranslateCredential { Key = _msKey.Text, Region = _msRegion.Text }.Clean();
+
+    /// <summary>界面上填的讯飞机器翻译凭据；点保存才算数，单独存文件，不进配置。</summary>
+    public XfyunTranslateCredential XfyunTranslate =>
+        new XfyunTranslateCredential { AppId = _xfyunAppId.Text, ApiKey = _xfyunKey.Text, ApiSecret = _xfyunSecret.Text }.Clean();
 
     private static RadioButton Mode(string label, InputMode mode) =>
         new() { Text = label, AutoSize = true, Tag = mode };
@@ -737,7 +859,7 @@ internal sealed class SettingsForm : Form
         return page;
     }
 
-    /// <summary>只读页（说明、关于）：整页一个富文本框，跟着页签大小走，不算进设置页的尺寸测量。</summary>
+    /// <summary>只读页（帮助、说明、关于）：整页一个富文本框，跟着页签大小走，不算进设置页的尺寸测量。</summary>
     private static TabPage InfoTab(string title, RichTextBox view)
     {
         var page = new TabPage(title)
@@ -749,6 +871,9 @@ internal sealed class SettingsForm : Form
         page.Controls.Add(view);
         return page;
     }
+
+    /// <summary>「帮助」页里的网址：都是完整地址，叫系统浏览器打开。</summary>
+    private void OnHelpLink(string url) => UpdateFlow.OpenInBrowser(this, url, "帮助");
 
     /// <summary>「关于」页里的两条链接：版本号后面那条查更新，另一条开项目主页。</summary>
     private void OnAboutLink(string label)
@@ -846,6 +971,14 @@ internal sealed class SettingsForm : Form
         }
     }
 
+    private void FillTranslateOptions()
+    {
+        foreach (var (choice, _, fullName) in TranslateEngineChoices.All)
+        {
+            _translateEngine.Items.Add(new Option(fullName, choice));
+        }
+    }
+
     private void SelectTarget(string target)
     {
         var normalized = TranslateProtocol.NormalizeTarget(target);
@@ -890,10 +1023,13 @@ internal sealed class SettingsForm : Form
         _voiceSmooth.Checked = settings.VoiceSmooth;
         _voiceResource.Text = settings.VoiceResourceId;
         _translateEnabled.Checked = settings.TranslateEnabled;
+        Select(_translateEngine, TranslateEngineChoices.ChoiceOf(settings));
         _translateShotKey.Binding = settings.TranslateScreenshotKey;
         _translateWindowKey.Binding = settings.TranslateWindowKey;
         SelectTarget(settings.TranslateTarget);
         _translateFontPt.Value = TranslateLayout.ClampOverlayFontPt(settings.TranslateOverlayFontPt);
+        _translateApiEnabled.Checked = settings.TranslateApiEnabled;
+        _translateApiPort.Value = Math.Clamp(settings.TranslateApiPort, AppSettings.MinTranslateApiPort, AppSettings.MaxTranslateApiPort);
         _pageSize.Value = settings.PageSize;
         Select(_pageKeys, settings.PageKeys);
         Select(_candidatePlacement, settings.CandidatePlacement);
@@ -903,6 +1039,26 @@ internal sealed class SettingsForm : Form
         _wubiOrders.Load(settings.WordOrders);
         _pinyinOrders.Load(settings.PinyinWordOrders);
         RefreshVoiceGate();
+        RefreshTranslateGate();
+    }
+
+    private TranslateChoice SelectedChoice =>
+        _translateEngine.SelectedItem is Option { Value: TranslateChoice choice } ? choice : TranslateChoice.Doubao;
+
+    /// <summary>按选中的翻译引擎把用不到的凭据栏灰掉：豆包只填豆包 Key，微软只填微软密钥和区域，讯飞只填讯飞三项，必应不用填；翻译总开关没勾时本机接口的开关和端口也灰掉。</summary>
+    private void RefreshTranslateGate()
+    {
+        var choice = SelectedChoice;
+        _translateApiKey.Enabled = choice == TranslateChoice.Doubao;
+        var useMicrosoft = choice == TranslateChoice.Microsoft;
+        var useXfyun = choice == TranslateChoice.Xfyun;
+        _msKey.Enabled = useMicrosoft;
+        _msRegion.Enabled = useMicrosoft;
+        _xfyunAppId.Enabled = useXfyun;
+        _xfyunKey.Enabled = useXfyun;
+        _xfyunSecret.Enabled = useXfyun;
+        _translateApiEnabled.Enabled = _translateEnabled.Checked;
+        _translateApiPort.Enabled = _translateEnabled.Checked && _translateApiEnabled.Checked;
     }
 
     /// <summary>
@@ -1016,22 +1172,72 @@ internal sealed class SettingsForm : Form
             return;
         }
 
-        if (draft.TranslateEnabled && TranslateApiKey.Length == 0)
+        if (draft.TranslateEnabled)
         {
-            MessageBox.Show(
-                "「启用翻译」已经勾上，但还没填豆包翻译（火山方舟）的 API Key。请先填上，再点保存。",
-                Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            if (_translatePage is not null)
+            if (draft.TranslateEngine == TranslateEngine.Doubao && TranslateApiKey.Length == 0)
             {
-                _tabs.SelectedTab = _translatePage;
+                WarnTranslate("「启用翻译」已经勾上，但还没填豆包翻译（火山方舟）的 API Key。请先填上，再点保存。", _translateApiKey);
+                return;
             }
 
-            _translateApiKey.Focus();
-            return;
+            if (draft.TranslateEngine == TranslateEngine.LocalOcr && draft.TranslateTextProvider == TranslateTextProvider.Microsoft)
+            {
+                var ms = MicrosoftTranslate;
+                if (ms.Key.Length == 0)
+                {
+                    WarnTranslate("「启用翻译」已经勾上，翻译引擎选了微软翻译（Azure），但还没填微软翻译的密钥（Key）。请先填上，再点保存。", _msKey);
+                    return;
+                }
+
+                if (ms.Region.Length == 0)
+                {
+                    WarnTranslate("「启用翻译」已经勾上，翻译引擎选了微软翻译（Azure），但还没填微软翻译的资源区域（如 eastasia）。请先填上，再点保存。", _msRegion);
+                    return;
+                }
+            }
+
+            if (draft.TranslateEngine == TranslateEngine.LocalOcr && draft.TranslateTextProvider == TranslateTextProvider.Xfyun)
+            {
+                var xf = XfyunTranslate;
+                if (xf.AppId.Length == 0)
+                {
+                    WarnTranslate("「启用翻译」已经勾上，翻译引擎选了讯飞机器翻译（新），但还没填讯飞应用的 APPID。请先填上，再点保存。", _xfyunAppId);
+                    return;
+                }
+
+                if (xf.ApiKey.Length == 0)
+                {
+                    WarnTranslate("「启用翻译」已经勾上，翻译引擎选了讯飞机器翻译（新），但还没填讯飞应用的 APIKey。请先填上，再点保存。", _xfyunKey);
+                    return;
+                }
+
+                if (xf.ApiSecret.Length == 0)
+                {
+                    WarnTranslate("「启用翻译」已经勾上，翻译引擎选了讯飞机器翻译（新），但还没填讯飞应用的 APISecret。请先填上，再点保存。", _xfyunSecret);
+                    return;
+                }
+
+                if (draft.TranslateTarget != TranslateProtocol.AutoTarget && XfyunTranslateClient.MapLanguage(draft.TranslateTarget) is null)
+                {
+                    WarnTranslate($"讯飞机器翻译不支持译成{TranslateProtocol.DisplayName(draft.TranslateTarget)}，请改用必应网页翻译或微软翻译，或者在「翻译语言」里换一种。", _translateTarget);
+                    return;
+                }
+            }
         }
 
         Settings = draft;
         DialogResult = DialogResult.OK;
+    }
+
+    private void WarnTranslate(string message, Control focus)
+    {
+        MessageBox.Show(message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        if (_translatePage is not null)
+        {
+            _tabs.SelectedTab = _translatePage;
+        }
+
+        focus.Focus();
     }
 
     private AppSettings ReadDraft()
@@ -1051,10 +1257,24 @@ internal sealed class SettingsForm : Form
         draft.VoiceSmooth = _voiceSmooth.Checked;
         draft.VoiceResourceId = _voiceResource.Text.Trim();
         draft.TranslateEnabled = _translateEnabled.Checked;
+        var choice = SelectedChoice;
+        draft.TranslateEngine = choice == TranslateChoice.Doubao ? TranslateEngine.Doubao : TranslateEngine.LocalOcr;
+        if (choice != TranslateChoice.Doubao)
+        {
+            draft.TranslateTextProvider = choice switch
+            {
+                TranslateChoice.Bing => TranslateTextProvider.Bing,
+                TranslateChoice.Xfyun => TranslateTextProvider.Xfyun,
+                _ => TranslateTextProvider.Microsoft,
+            };
+        }
+
         draft.TranslateScreenshotKey = _translateShotKey.Binding;
         draft.TranslateWindowKey = _translateWindowKey.Binding;
         draft.TranslateTarget = (_translateTarget.SelectedItem as LangOption)?.Value ?? TranslateProtocol.AutoTarget;
         draft.TranslateOverlayFontPt = (int)_translateFontPt.Value;
+        draft.TranslateApiEnabled = _translateApiEnabled.Checked;
+        draft.TranslateApiPort = (int)_translateApiPort.Value;
         draft.PageSize = (int)_pageSize.Value;
         draft.PageKeys = (PageKeySet)((Option)_pageKeys.SelectedItem!).Value;
         draft.CandidatePlacement = (CandidatePlacement)((Option)_candidatePlacement.SelectedItem!).Value;

@@ -24,7 +24,11 @@ internal sealed class TranslationManager : IDisposable
     private KeyBinding _windowKey = KeyBinding.None;
     private string _target = TranslateProtocol.AutoTarget;
     private int _overlayFontPt = TranslateLayout.DefaultOverlayFontPt;
+    private TranslateEngine _engine = TranslateEngine.Doubao;
+    private TranslateTextProvider _textProvider = TranslateTextProvider.Microsoft;
     private string _apiKey = "";
+    private MicrosoftTranslateCredential _microsoft = MicrosoftTranslateCredential.Empty;
+    private XfyunTranslateCredential _xfyun = XfyunTranslateCredential.Empty;
 
     // 钩子线程只碰这几个：按住快捷键的连发不重复触发。
     // 抬起丢了（回调超时/锁屏/UAC 等）时，隔了远超连发间隔的同键按下要当成新按下重新触发，
@@ -57,14 +61,37 @@ internal sealed class TranslationManager : IDisposable
     }
 
     /// <summary>界面线程调用：把设置页或启动时读到的值接上。</summary>
-    public void Configure(AppSettings settings, string apiKey)
+    public void Configure(
+        AppSettings settings,
+        string apiKey,
+        MicrosoftTranslateCredential? microsoft = null,
+        XfyunTranslateCredential? xfyun = null)
     {
         _enabled = settings.TranslateEnabled;
         _screenshotKey = _enabled ? settings.TranslateScreenshotKey : KeyBinding.None;
         _windowKey = _enabled ? settings.TranslateWindowKey : KeyBinding.None;
         _target = settings.TranslateTarget;
         _overlayFontPt = TranslateLayout.ClampOverlayFontPt(settings.TranslateOverlayFontPt);
+        _engine = settings.TranslateEngine;
+        _textProvider = settings.TranslateTextProvider;
         _apiKey = apiKey?.Trim() ?? "";
+        _microsoft = (microsoft ?? MicrosoftTranslateCredential.Empty).Clean();
+        _xfyun = (xfyun ?? XfyunTranslateCredential.Empty).Clean();
+    }
+
+    /// <summary>设置里选的那一种引擎；本机翻译接口没指定 engine 时用它。</summary>
+    internal TranslateChoice DefaultChoice => TranslateEngineChoices.ChoiceOf(_engine, _textProvider);
+
+    /// <summary>按当前设置选的引擎看凭据还缺什么；齐了返回空串。</summary>
+    internal string MissingCredentialNotice() => MissingCredentialNoticeFor(DefaultChoice);
+
+    /// <summary>看某一种引擎的凭据还缺什么；齐了返回空串。翻译窗口、截图翻译启动前的检查共用。</summary>
+    internal string MissingCredentialNoticeFor(TranslateChoice choice)
+    {
+        var provider = TranslateEngineChoices.ProviderOf(choice);
+        return provider is null
+            ? (_apiKey.Length == 0 ? MissingKeyNotice : "")
+            : TextTranslateRouter.MissingCredentialNotice(provider.Value, _microsoft, _xfyun);
     }
 
     /// <summary>当前翻译快捷键里有没有生效的「Alt 不带 Ctrl」组合键；钩子据此决定是否先把物理 Alt 扣住。</summary>
@@ -132,10 +159,11 @@ internal sealed class TranslationManager : IDisposable
         }
 
         _prepare("打开截图翻译");
-        if (_apiKey.Length == 0)
+        var missing = MissingCredentialNotice();
+        if (missing.Length > 0)
         {
-            TranslateLog.Write("截图翻译失败：没有填 API Key");
-            ShowNotice(MissingKeyNotice, error: true, anchor: null);
+            TranslateLog.Write("截图翻译失败：没有填齐翻译凭据");
+            ShowNotice(missing, error: true, anchor: null);
             return;
         }
 
@@ -177,7 +205,7 @@ internal sealed class TranslationManager : IDisposable
             return;
         }
 
-        var form = new TranslateForm(_target, TranslateWithKeyAsync);
+        var form = new TranslateForm(_target, TranslateEngineChoices.ChoiceOf(_engine, _textProvider), TranslateWithChoiceAsync);
         _window = form;
         form.FormClosed += (_, _) =>
         {
@@ -210,18 +238,39 @@ internal sealed class TranslationManager : IDisposable
         _window = null;
     }
 
-    private async Task<TranslateOutcome> TranslateWithKeyAsync(
+    /// <summary>本机翻译接口的入口：按指定引擎翻译一段文字，日志场景记作「翻译 API」。</summary>
+    internal Task<TranslateOutcome> TranslateForApiAsync(TranslateChoice choice, string text, string target, CancellationToken ct) =>
+        TranslateChoiceAsync(choice, text, target, "翻译 API", null, ct);
+
+    private Task<TranslateOutcome> TranslateWithChoiceAsync(
+        TranslateChoice choice,
         string text,
         string target,
         IProgress<string>? progress,
+        CancellationToken ct) =>
+        TranslateChoiceAsync(choice, text, target, "翻译窗口", progress, ct);
+
+    private async Task<TranslateOutcome> TranslateChoiceAsync(
+        TranslateChoice choice,
+        string text,
+        string target,
+        string scene,
+        IProgress<string>? progress,
         CancellationToken ct)
     {
-        if (_apiKey.Length == 0)
+        var missing = MissingCredentialNoticeFor(choice);
+        if (missing.Length > 0)
         {
-            throw new TranslateException("", MissingKeyNotice);
+            throw new TranslateException("", missing);
         }
 
-        return await DoubaoTranslateClient.TranslateTextAsync(text, target, _apiKey, "翻译窗口", ct, progress);
+        var provider = TranslateEngineChoices.ProviderOf(choice);
+        if (provider is null)
+        {
+            return await DoubaoTranslateClient.TranslateTextAsync(text, target, _apiKey, scene, ct, progress);
+        }
+
+        return await TextTranslateRouter.TranslateAsync(provider.Value, text, target, _microsoft, _xfyun, scene, ct, progress);
     }
 
     private void OnOverlaySelected(ScreenshotOverlayForm overlay, Rectangle region)
@@ -275,7 +324,10 @@ internal sealed class TranslationManager : IDisposable
         var cts = new CancellationTokenSource();
         _pendingShot = cts;
         CloseResultOverlay();
-        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，最小字号 {_overlayFontPt}pt，发给 {TranslateProtocol.VisionModel}");
+        var engineNote = _engine == TranslateEngine.Doubao
+            ? $"发给 {TranslateProtocol.VisionModel}"
+            : $"本机 OCR + {TextTranslateRouter.ProviderName(_textProvider)}";
+        TranslateLog.Write($"截图翻译：框选 {crop.Width}×{crop.Height}，最小字号 {_overlayFontPt}pt，{engineNote}");
         Bitmap? owned = crop;
         TranslateOverlayForm? overlay = null;
 
@@ -305,7 +357,9 @@ internal sealed class TranslationManager : IDisposable
                 }
             });
             var blocks = await Task.Run(
-                () => DoubaoTranslateClient.TranslateScreenshotAsync(crop, _target, _apiKey, cts.Token, onProgress),
+                () => _engine == TranslateEngine.Doubao
+                    ? DoubaoTranslateClient.TranslateScreenshotAsync(crop, _target, _apiKey, cts.Token, onProgress)
+                    : LocalOcrTranslateClient.TranslateScreenshotAsync(crop, _target, _textProvider, _microsoft, _xfyun, cts.Token, onProgress),
                 cts.Token);
             if (!ReferenceEquals(_pendingShot, cts) || overlay.IsDisposed)
             {

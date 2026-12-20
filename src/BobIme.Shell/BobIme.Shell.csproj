@@ -6,10 +6,17 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Sdcb.SimdPaddleOCR" Version="3.0.0" />
+    <PackageReference Include="Sdcb.SimdPaddleOCR.Models.ChineseV6Small" Version="1.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Content Include="..\..\data\dict\jidian86.tsv" Link="dict\jidian86.tsv" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\data\dict\pinyin_base.tsv" Link="dict\pinyin_base.tsv" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\assets\app.ico" Link="app.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\assets\app-en.ico" Link="app-en.ico" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="..\..\docs\translate-credentials.md" LogicalName="BobIme.Shell.TranslateCredentials.md" />
+    <EmbeddedResource Include="..\..\docs\translate-api.md" LogicalName="BobIme.Shell.TranslateApi.md" />
   </ItemGroup>
 
   <PropertyGroup>

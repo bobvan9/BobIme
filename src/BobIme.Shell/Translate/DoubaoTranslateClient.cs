@@ -5,16 +5,6 @@ using System.Text;
 
 namespace BobIme.Shell.Translate;
 
-/// <summary>截图翻译等待阶段：已发出请求等响应，或已收到响应并累计了模型输出的字符数。</summary>
-internal enum TranslateWaitPhase
-{
-    None = 0,
-    WaitingResponse = 1,
-    Receiving = 2,
-}
-
-internal readonly record struct TranslateWaitProgress(TranslateWaitPhase Phase, int ReceivedChars);
-
 /// <summary>
 /// 路线一截图翻译把整张截图转成 PNG data URL 连同提示词发给模型，等整段回复收完再解析文字块（不逐行回调界面）；
 /// 翻译窗口发纯文本，把译文增量通过 <see cref="IProgress{T}"/> 报出去。

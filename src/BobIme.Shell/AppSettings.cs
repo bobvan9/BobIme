@@ -76,6 +76,21 @@ public enum VoiceOutputMode
     Live,
 }
 
+/// <summary>截图翻译走哪套引擎：豆包多模态（截图直接发豆包），还是本机 OCR 认出文字再交给云端文本翻译。</summary>
+public enum TranslateEngine
+{
+    Doubao,
+    LocalOcr,
+}
+
+/// <summary>本机 OCR 路线用的云端文本翻译服务：必应网页翻译（免 Key，用必应翻译网页自己的接口）、微软翻译、讯飞机器翻译。</summary>
+public enum TranslateTextProvider
+{
+    Microsoft,
+    Xfyun,
+    Bing,
+}
+
 /// <summary>
 /// 一个可绑定的按键。三种形态：带修饰键的组合（<c>Ctrl+.</c>）、单敲一个修饰键
 /// （按住期间没碰过别的键才算，用来承接原来「左 Shift 单敲切中英」），
@@ -425,8 +440,14 @@ public sealed class AppSettings
 
     public const string DefaultVoiceResourceId = "volc.seedasr.sauc.duration";
 
-    /// <summary>翻译总开关，默认关着：和语音一样，开了还得自己填豆包翻译的 API Key 才能用。</summary>
+    /// <summary>翻译总开关，默认关着：和语音一样，开了还得自己填所选引擎的凭据才能用。</summary>
     public bool TranslateEnabled { get; set; }
+
+    /// <summary>翻译引擎：默认豆包（截图整张发给豆包）；本机 OCR 是先用本机 PaddleOCR 认出文字再交给下面的文本翻译服务。</summary>
+    public TranslateEngine TranslateEngine { get; set; } = TranslateEngine.Doubao;
+
+    /// <summary>本机 OCR 路线发文字给哪家翻译：默认微软翻译（Azure AI Translator），可选讯飞机器翻译（新）或免 Key 的必应网页翻译。</summary>
+    public TranslateTextProvider TranslateTextProvider { get; set; } = TranslateTextProvider.Microsoft;
 
     /// <summary>截图翻译的快捷键，默认 Ctrl+Alt+A。</summary>
     public KeyBinding TranslateScreenshotKey { get; set; } = KeyBinding.Combo(0x41, ctrl: true, alt: true);
@@ -439,6 +460,16 @@ public sealed class AppSettings
 
     /// <summary>截图翻译结果层的最小字号（磅），默认 10，可在设置里自行调整；结果层按返回字数放大到填满选区（上不封顶），缩到该字号仍放不下才滚动。</summary>
     public int TranslateOverlayFontPt { get; set; } = TranslateLayout.DefaultOverlayFontPt;
+
+    /// <summary>本机翻译接口（给 BkCAD 等本机软件调用）：默认开着，但要「启用翻译」也开着才在 127.0.0.1 上监听。</summary>
+    public bool TranslateApiEnabled { get; set; } = true;
+
+    /// <summary>本机翻译接口监听的端口，默认 17628，可设 1024–65535。</summary>
+    public int TranslateApiPort { get; set; } = DefaultTranslateApiPort;
+
+    public const int DefaultTranslateApiPort = 17628;
+    public const int MinTranslateApiPort = 1024;
+    public const int MaxTranslateApiPort = 65535;
 
     /// <summary>候选窗每页几条，1–9 的数字键按这个数选词。</summary>
     public int PageSize { get; set; } = 9;
@@ -494,10 +525,14 @@ public sealed class AppSettings
         VoiceSmooth = VoiceSmooth,
         VoiceResourceId = VoiceResourceId,
         TranslateEnabled = TranslateEnabled,
+        TranslateEngine = TranslateEngine,
+        TranslateTextProvider = TranslateTextProvider,
         TranslateScreenshotKey = TranslateScreenshotKey,
         TranslateWindowKey = TranslateWindowKey,
         TranslateTarget = TranslateTarget,
         TranslateOverlayFontPt = TranslateOverlayFontPt,
+        TranslateApiEnabled = TranslateApiEnabled,
+        TranslateApiPort = TranslateApiPort,
         PageSize = PageSize,
         PageKeys = PageKeys,
         CandidatePlacement = CandidatePlacement,
@@ -557,7 +592,7 @@ public sealed class AppSettings
 
         // 随便一份 json 都能反序列化成「全是默认值的那一份」，先认一个只有我们才写的属性名。
         // 手改的精简文件只会留几项，所以任意一项对上就算这份配置。
-        string[] markers = ["startupMode", "chinesePunctuation", "englishToggle", "windowRules", "wordOrders", "translateEnabled", "translateOverlayFontPt"];
+        string[] markers = ["startupMode", "chinesePunctuation", "englishToggle", "windowRules", "wordOrders", "translateEnabled", "translateOverlayFontPt", "translateApiEnabled"];
         if (!markers.Any(marker => text.Contains(marker, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
@@ -605,12 +640,26 @@ public sealed class AppSettings
             VoiceOutputMode = VoiceOutputMode.Whole;
         }
 
+        if (!Enum.IsDefined(TranslateEngine))
+        {
+            TranslateEngine = TranslateEngine.Doubao;
+        }
+
+        if (!Enum.IsDefined(TranslateTextProvider))
+        {
+            TranslateTextProvider = TranslateTextProvider.Microsoft;
+        }
+
         VoiceResourceId = string.IsNullOrWhiteSpace(VoiceResourceId)
             ? DefaultVoiceResourceId
             : VoiceResourceId.Trim();
 
         TranslateTarget = TranslateProtocol.NormalizeTarget(TranslateTarget);
         TranslateOverlayFontPt = TranslateLayout.ClampOverlayFontPt(TranslateOverlayFontPt);
+        if (TranslateApiPort < MinTranslateApiPort || TranslateApiPort > MaxTranslateApiPort)
+        {
+            TranslateApiPort = DefaultTranslateApiPort;
+        }
 
         WindowRules = [.. WindowRule.Normalize(WindowRules)];
         WordOrders = [.. WordOrder.Normalize(WordOrders)];

@@ -41,9 +41,12 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly ImeController _controller;
     private readonly VoiceInputManager _voice;
     private readonly TranslationManager _translate;
+    private readonly TranslateApiHost _translateApi;
     private AppSettings _settings;
     private string _voiceKey = "";
     private string _translateKey = "";
+    private MicrosoftTranslateCredential _microsoftTranslate = MicrosoftTranslateCredential.Empty;
+    private XfyunTranslateCredential _xfyunTranslate = XfyunTranslateCredential.Empty;
 
     /// <summary>
     /// 进表时记下的那一档（离开时还回去）、我们顶上来的那一档、以及顶那一档的是哪个窗口。
@@ -194,10 +197,18 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _hook = new LowLevelKeyboardHook { OnKeyDown = OnKeyDown, OnKeyUp = OnKeyUp, OnTap = OnTapKey };
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
-        // 翻译：豆包翻译的 API Key 也单独存一个文件；截图框选层、译文覆盖层和提示条要从钩子那里临时放行。
+        // 翻译：豆包翻译的 API Key、微软翻译和讯飞机器翻译的凭据也分别单独存文件；截图框选层、译文覆盖层和提示条要从钩子那里临时放行。
         _translateKey = TranslateCredential.Load();
+        _microsoftTranslate = MicrosoftTranslateCredential.Load();
+        _xfyunTranslate = XfyunTranslateCredential.Load();
         _translate = new TranslationManager(Post, _hook, PrepareForTranslate);
-        _translate.Configure(_settings, _translateKey);
+        _translate.Configure(_settings, _translateKey, _microsoftTranslate, _xfyunTranslate);
+        // 本机翻译接口（供 BkCAD 等本机软件调用）：跟「启用翻译」总开关走，只监听 127.0.0.1，端口和开关见设置「翻译」页。
+        _translateApi = new TranslateApiHost(
+            () => _translate.DefaultChoice,
+            choice => _translate.MissingCredentialNoticeFor(choice),
+            (choice, text, target, ct) => _translate.TranslateForApiAsync(choice, text, target, ct));
+        _translateApi.Configure(_settings.TranslateEnabled && _settings.TranslateApiEnabled, _settings.TranslateApiPort);
         _hook.DeferAlt = ShouldDeferAlt;
         _hook.DeferAltWithShift = ShouldDeferAltWithShift;
         _hook.Install();
@@ -315,7 +326,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _lastUserForeground = hwnd;
         _candidates.RequestRelocate();
-        var rule = WindowRule.Find(_settings.WindowRules, WindowInfo.ExeName(hwnd));
+        var exeName = WindowInfo.ExeName(hwnd);
+        var rule = WindowRule.Find(_settings.WindowRules, exeName);
 
         // 勾了整窗放行的窗口：键一个不碰，档位也不替他顶，手上那半截编码先丢掉，
         // 免得切出去之后某个键把它顶上屏。
@@ -324,6 +336,18 @@ internal sealed class ImeApplicationContext : ApplicationContext
             EnterBlocked(ForegroundGate.PassThrough);
             _gateArmed = false;
             InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：规则表整窗放行，闸={GateName(_foregroundGate)}");
+            return;
+        }
+
+        // 远程控制软件的查看窗口自动整窗放行：键原样交给远程会话，由被控端的输入法组码。
+        // 不挡的话，RustDesk 的 Flutter 查看窗在 UIA 里只报一个 Pane、语义闸门会放行，
+        // 控制端就在这儿组码吞键，字母根本到不了远程页面（2026-12-20）。规则表里单独写过
+        // 这个程序的规则时以规则表为准：那是用户点名要在这儿打字的窗口。
+        if (rule is null && RemoteViewer.IsViewer(exeName))
+        {
+            EnterBlocked(ForegroundGate.PassThrough);
+            _gateArmed = false;
+            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：远程控制窗口自动放行，闸={GateName(_foregroundGate)}");
             return;
         }
 
@@ -899,7 +923,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         try
         {
             using var dialog = new SettingsForm(
-                _settings, _hasPinyin, WindowInfo.ExeName(_lastUserForeground), _controller.Peek, _voiceKey, _translateKey);
+                _settings, _hasPinyin, WindowInfo.ExeName(_lastUserForeground), _controller.Peek, _voiceKey, _translateKey,
+                _microsoftTranslate, _xfyunTranslate);
             _settingsForm = dialog;
             _hook.CaptureOwner = dialog.Handle;
             if (dialog.ShowDialog() != DialogResult.OK)
@@ -954,7 +979,45 @@ internal sealed class ImeApplicationContext : ApplicationContext
                 }
             }
 
+            var microsoft = dialog.MicrosoftTranslate;
+            if (microsoft != _microsoftTranslate)
+            {
+                _microsoftTranslate = microsoft;
+                try
+                {
+                    MicrosoftTranslateCredential.Save(microsoft);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    MessageBox.Show(
+                        dialog,
+                        $"微软翻译凭据没能写入 {MicrosoftTranslateCredential.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
+                        "Bob 五笔");
+                }
+            }
+
+            var xfyun = dialog.XfyunTranslate;
+            if (xfyun != _xfyunTranslate)
+            {
+                _xfyunTranslate = xfyun;
+                try
+                {
+                    XfyunTranslateCredential.Save(xfyun);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    MessageBox.Show(
+                        dialog,
+                        $"讯飞机器翻译凭据没能写入 {XfyunTranslateCredential.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
+                        "Bob 五笔");
+                }
+            }
+
             ApplySettings();
+            if (_translateApi.Notice is { Length: > 0 } apiNotice)
+            {
+                MessageBox.Show(dialog, apiNotice, "Bob 五笔", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
         finally
         {
@@ -973,7 +1036,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _candidates.Placement = _settings.CandidatePlacement;
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
         _voice.Configure(_settings, _voiceKey);
-        _translate.Configure(_settings, _translateKey);
+        _translate.Configure(_settings, _translateKey, _microsoftTranslate, _xfyunTranslate);
+        _translateApi.Configure(_settings.TranslateEnabled && _settings.TranslateApiEnabled, _settings.TranslateApiPort);
         // 规则表刚改完就得对得上：刚切回来的那个程序可能正是这轮加进表里或从表里删掉的那个。
         // 拿真正的前台窗口重算，别替已经切走的窗口扳闸门。
         OnForegroundChanged(Native.GetForegroundWindow());
@@ -1025,6 +1089,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
             _updateNotice.Dispose();
             _hook.Dispose();
             _voice.Dispose();
+            _translateApi.Dispose();
             _translate.Dispose();
             _focus.Dispose();
             _tray.Dispose();

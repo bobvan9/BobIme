@@ -120,6 +120,10 @@ internal sealed class RoundedButton : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int MinWidth { get; set; } = 68;
 
+    /// <summary>按钮圆角外露出的底色：窗口上默认是窗口底色，放在白卡片里时改成白色。</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color SurfaceColor { get; set; } = TranslateUi.WindowColor;
+
     protected override void OnTextChanged(EventArgs e)
     {
         base.OnTextChanged(e);
@@ -206,7 +210,7 @@ internal sealed class RoundedButton : Control
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(TranslateUi.WindowColor);
+        g.Clear(SurfaceColor);
 
         var rect = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
         using var path = TranslateDraw.RoundedRect(rect, Radius);
@@ -358,12 +362,12 @@ internal sealed class HeaderBar : Control
         using (var format = TranslateDraw.Typographic(StringAlignment.Near, StringAlignment.Near))
         {
             titleHeight = g.MeasureString("翻译", _titleFont, new PointF(0, 0), format).Height;
-            smallHeight = g.MeasureString("豆包翻译", _smallFont, new PointF(0, 0), format).Height;
+            smallHeight = g.MeasureString("多引擎翻译", _smallFont, new PointF(0, 0), format).Height;
         }
 
         var top = (Height - (titleHeight + smallHeight + 1f)) / 2f;
         TranslateDraw.DrawText(g, "翻译", _titleFont, TranslateUi.InkColor, new RectangleF(42f, top, Width - 90f, titleHeight + 2f), StringAlignment.Near);
-        TranslateDraw.DrawText(g, "豆包翻译", _smallFont, TranslateUi.HintColor, new RectangleF(42f, top + titleHeight + 1f, Width - 90f, smallHeight + 2f), StringAlignment.Near);
+        TranslateDraw.DrawText(g, "多引擎翻译", _smallFont, TranslateUi.HintColor, new RectangleF(42f, top + titleHeight + 1f, Width - 90f, smallHeight + 2f), StringAlignment.Near);
 
         var close = CloseRect();
         if (_closeHover)

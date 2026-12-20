@@ -69,6 +69,7 @@ internal sealed class TranslateOverlayForm : Form
     private TranslateWaitPhase _waitPhase = TranslateWaitPhase.None;
     private long _waitPhaseSeenMs;
     private int _waitReceivedChars;
+    private string? _waitService;
     private TranslateWaitPhase _shownWaitPhase = TranslateWaitPhase.None;
     private int _shownWaitChars;
     private long _shownWaitCountMs;
@@ -249,6 +250,11 @@ internal sealed class TranslateOverlayForm : Form
             _waitReceivedChars = Math.Max(_waitReceivedChars, progress.ReceivedChars);
         }
 
+        if (progress.Service is not null)
+        {
+            _waitService = progress.Service;
+        }
+
         if (progress.Phase > _waitPhase)
         {
             _waitPhase = progress.Phase;
@@ -256,11 +262,12 @@ internal sealed class TranslateOverlayForm : Form
         }
     }
 
-    internal static string? WaitingStatusText(TranslateWaitPhase phase, int receivedChars) => phase switch
+    internal static string? WaitingStatusText(TranslateWaitPhase phase, int receivedChars, string service = "豆包") => phase switch
     {
-        TranslateWaitPhase.WaitingResponse => "已发送，等待豆包响应…",
-        TranslateWaitPhase.Receiving when receivedChars > 0 => $"豆包已响应，正在接收译文（已收到 {receivedChars} 字）…",
-        TranslateWaitPhase.Receiving => "豆包已响应，正在接收译文…",
+        TranslateWaitPhase.Recognizing => "正在本机识别文字…",
+        TranslateWaitPhase.WaitingResponse => $"已发送，等待{service}响应…",
+        TranslateWaitPhase.Receiving when receivedChars > 0 => $"{service}已响应，正在接收译文（已收到 {receivedChars} 字）…",
+        TranslateWaitPhase.Receiving => $"{service}已响应，正在接收译文…",
         _ => null,
     };
 
@@ -279,7 +286,7 @@ internal sealed class TranslateOverlayForm : Form
             _shownWaitPhase = _waitPhase;
             _shownWaitChars = _shownWaitPhase == TranslateWaitPhase.Receiving ? _waitReceivedChars : 0;
             _shownWaitCountMs = now;
-            _waitingStatusText = WaitingStatusText(_shownWaitPhase, _shownWaitChars);
+            _waitingStatusText = WaitingStatusText(_shownWaitPhase, _shownWaitChars, _waitService ?? "豆包");
             return true;
         }
 
@@ -290,7 +297,7 @@ internal sealed class TranslateOverlayForm : Form
         {
             _shownWaitChars = _waitReceivedChars;
             _shownWaitCountMs = now;
-            _waitingStatusText = WaitingStatusText(_shownWaitPhase, _shownWaitChars);
+            _waitingStatusText = WaitingStatusText(_shownWaitPhase, _shownWaitChars, _waitService ?? "豆包");
             return true;
         }
 
