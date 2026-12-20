@@ -143,24 +143,24 @@ public class VoiceTests
         var dir = TempLogDir();
         try
         {
-            var basePath = Path.Combine(dir, "translate.log");
+            var basePath = Path.Combine(dir, "input.log");
             string InDir(string name) => Path.Combine(dir, name);
-            File.WriteAllText(InDir("translate-2026-12-15.log"), "old");
-            File.WriteAllText(InDir("translate-2026-12-16.log"), "old");
-            File.WriteAllText(InDir("translate-2026-12-16.old.log"), "old");
-            File.WriteAllText(InDir("translate-2026-12-17.log"), "keep");
+            File.WriteAllText(InDir("input-2026-12-15.log"), "old");
+            File.WriteAllText(InDir("input-2026-12-16.log"), "old");
+            File.WriteAllText(InDir("input-2026-12-16.old.log"), "old");
+            File.WriteAllText(InDir("input-2026-12-17.log"), "keep");
             File.WriteAllText(InDir("voice-2026-12-16.log"), "other log");
-            File.WriteAllText(InDir("translate-key.txt"), "key");
+            File.WriteAllText(InDir("input-key.txt"), "key");
 
             FileLog.AppendDated(basePath, 1000, keepDays: 3, "新的", new DateTime(2026, 12, 19, 9, 0, 0));
 
-            Assert.False(File.Exists(InDir("translate-2026-12-15.log")));
-            Assert.False(File.Exists(InDir("translate-2026-12-16.log")));
-            Assert.False(File.Exists(InDir("translate-2026-12-16.old.log")));
-            Assert.True(File.Exists(InDir("translate-2026-12-17.log")));
-            Assert.True(File.Exists(InDir("translate-2026-12-19.log")));
+            Assert.False(File.Exists(InDir("input-2026-12-15.log")));
+            Assert.False(File.Exists(InDir("input-2026-12-16.log")));
+            Assert.False(File.Exists(InDir("input-2026-12-16.old.log")));
+            Assert.True(File.Exists(InDir("input-2026-12-17.log")));
+            Assert.True(File.Exists(InDir("input-2026-12-19.log")));
             Assert.True(File.Exists(InDir("voice-2026-12-16.log")));
-            Assert.True(File.Exists(InDir("translate-key.txt")));
+            Assert.True(File.Exists(InDir("input-key.txt")));
         }
         finally
         {

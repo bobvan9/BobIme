@@ -2,7 +2,6 @@ using System.Drawing.Imaging;
 using BobIme.Core;
 using BobIme.Shell.Interop;
 using BobIme.Shell.Speech;
-using BobIme.Shell.Translate;
 
 namespace BobIme.Shell;
 
@@ -35,18 +34,11 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem[] _modeItems;
     private readonly ToolStripMenuItem _enabledItem;
     private readonly ToolStripMenuItem _voiceItem;
-    private readonly ToolStripMenuItem _screenshotTranslateItem;
-    private readonly ToolStripMenuItem _translateItem;
     private readonly UpdateNotice _updateNotice;
     private readonly ImeController _controller;
     private readonly VoiceInputManager _voice;
-    private readonly TranslationManager _translate;
-    private readonly TranslateApiHost _translateApi;
     private AppSettings _settings;
     private string _voiceKey = "";
-    private string _translateKey = "";
-    private MicrosoftTranslateCredential _microsoftTranslate = MicrosoftTranslateCredential.Empty;
-    private XfyunTranslateCredential _xfyunTranslate = XfyunTranslateCredential.Empty;
 
     /// <summary>
     /// 进表时记下的那一档（离开时还回去）、我们顶上来的那一档、以及顶那一档的是哪个窗口。
@@ -63,7 +55,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         /// <summary>正常组码；语义闸门开着且判定允许或问不出来时也是这一档。</summary>
         Compose,
 
-        /// <summary>规则表勾了「整窗放行」：键一个不碰，连语音、翻译快捷键也不判。</summary>
+        /// <summary>规则表勾了「整窗放行」：键一个不碰，连语音输入快捷键也不判。</summary>
         PassThrough,
 
         /// <summary>前台窗口看不见（最小化、屏幕外、过小、不可激活）：键放走，不组码，快捷键照常。</summary>
@@ -146,10 +138,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _voiceItem.Click += (_, _) => ToggleVoice();
         _menu.Items.Add(_enabledItem);
         _menu.Items.Add(_voiceItem);
-        _screenshotTranslateItem = new ToolStripMenuItem("截图翻译", null, (_, _) => StartScreenshotTranslate());
-        _translateItem = new ToolStripMenuItem("翻译…", null, (_, _) => OpenTranslateWindow());
-        _menu.Items.Add(_screenshotTranslateItem);
-        _menu.Items.Add(_translateItem);
         _menu.Items.Add(new ToolStripSeparator());
         _punctItems = [PunctItem("英文标点", false), PunctItem("中文标点", true)];
         _modeItems = [ModeItem("英文输入", InputMode.English), ModeItem("五笔输入", InputMode.Wubi),
@@ -197,18 +185,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _hook = new LowLevelKeyboardHook { OnKeyDown = OnKeyDown, OnKeyUp = OnKeyUp, OnTap = OnTapKey };
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
-        // 翻译：豆包翻译的 API Key、微软翻译和讯飞机器翻译的凭据也分别单独存文件；截图框选层、译文覆盖层和提示条要从钩子那里临时放行。
-        _translateKey = TranslateCredential.Load();
-        _microsoftTranslate = MicrosoftTranslateCredential.Load();
-        _xfyunTranslate = XfyunTranslateCredential.Load();
-        _translate = new TranslationManager(Post, _hook, PrepareForTranslate);
-        _translate.Configure(_settings, _translateKey, _microsoftTranslate, _xfyunTranslate);
-        // 本机翻译接口（供 BkCAD 等本机软件调用）：跟「启用翻译」总开关走，只监听 127.0.0.1，端口和开关见设置「翻译」页。
-        _translateApi = new TranslateApiHost(
-            () => _translate.DefaultChoice,
-            choice => _translate.MissingCredentialNoticeFor(choice),
-            (choice, text, target, ct) => _translate.TranslateForApiAsync(choice, text, target, ct));
-        _translateApi.Configure(_settings.TranslateEnabled && _settings.TranslateApiEnabled, _settings.TranslateApiPort);
         _hook.DeferAlt = ShouldDeferAlt;
         _hook.DeferAltWithShift = ShouldDeferAltWithShift;
         _hook.Install();
@@ -632,13 +608,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _voiceItem.Checked = _settings.VoiceEnabled;
     }
 
-    /// <summary>设置里没勾「启用翻译」时，托盘菜单不显示「截图翻译」「翻译…」。</summary>
-    private void RefreshTranslateMenu()
-    {
-        _screenshotTranslateItem.Visible = _settings.TranslateEnabled;
-        _translateItem.Visible = _settings.TranslateEnabled;
-    }
-
     private InputMode CurrentMode => !_controller.ChineseMode ? InputMode.English : ChineseMode;
 
     private static Bitmap Bullet(bool on)
@@ -755,7 +724,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
             return true;
         }
 
-        return _translate.UsesPlainAltShortcut || _controller.HasActivePlainAltCombo;
+        return _controller.HasActivePlainAltCombo;
     }
 
     /// <summary>
@@ -774,7 +743,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
             return true;
         }
 
-        return _translate.UsesShiftedPlainAltShortcut || _controller.HasActiveShiftedPlainAltCombo;
+        return _controller.HasActiveShiftedPlainAltCombo;
     }
 
     private bool OnKeyDown(KeyEvent key)
@@ -787,12 +756,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         // 语音触发键排在最前面：语音启用时这个键归语音用，不再落到输入法那边。
         if (_controller.Enabled && _voice.OnKeyDown(key))
-        {
-            return true;
-        }
-
-        // 翻译快捷键不看输入法开关：输入法停用了也照常弹截图/翻译窗口。
-        if (_translate.OnKeyDown(key))
         {
             return true;
         }
@@ -834,26 +797,11 @@ internal sealed class ImeApplicationContext : ApplicationContext
         return decision.Consume;
     }
 
-    /// <summary>语音输入「按住说话」的 keyup 和翻译快捷键的连发记号都在钩子里靠它收尾。</summary>
+    /// <summary>语音输入「按住说话」的 keyup 在钩子里靠它收尾。</summary>
     private void OnKeyUp(KeyEvent key)
     {
         _voice.OnKeyUp(key);
-        _translate.OnKeyUp(key);
     }
-
-    /// <summary>截图翻译、翻译窗口弹出前收尾：手上的组合丢掉、候选窗收起、语音取消，免得跟弹窗抢。</summary>
-    private void PrepareForTranslate(string reason)
-    {
-        _candidates.HideComposition();
-        _controller.Reset();
-        _voice.Cancel(reason);
-    }
-
-    /// <summary>托盘菜单「截图翻译」：和快捷键走同一条路。</summary>
-    private void StartScreenshotTranslate() => _translate.BeginScreenshot();
-
-    /// <summary>托盘菜单「翻译…」：和快捷键走同一条路。</summary>
-    private void OpenTranslateWindow() => _translate.ShowWindow();
 
     private void Apply(KeyDecision decision)
     {
@@ -923,8 +871,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         try
         {
             using var dialog = new SettingsForm(
-                _settings, _hasPinyin, WindowInfo.ExeName(_lastUserForeground), _controller.Peek, _voiceKey, _translateKey,
-                _microsoftTranslate, _xfyunTranslate);
+                _settings, _hasPinyin, WindowInfo.ExeName(_lastUserForeground), _controller.Peek, _voiceKey);
             _settingsForm = dialog;
             _hook.CaptureOwner = dialog.Handle;
             if (dialog.ShowDialog() != DialogResult.OK)
@@ -962,62 +909,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
                 }
             }
 
-            var translateKey = dialog.TranslateApiKey;
-            if (translateKey != _translateKey)
-            {
-                _translateKey = translateKey;
-                try
-                {
-                    TranslateCredential.Save(translateKey);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    MessageBox.Show(
-                        dialog,
-                        $"翻译 API Key 没能写入 {TranslateCredential.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
-                        "Bob 五笔");
-                }
-            }
-
-            var microsoft = dialog.MicrosoftTranslate;
-            if (microsoft != _microsoftTranslate)
-            {
-                _microsoftTranslate = microsoft;
-                try
-                {
-                    MicrosoftTranslateCredential.Save(microsoft);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    MessageBox.Show(
-                        dialog,
-                        $"微软翻译凭据没能写入 {MicrosoftTranslateCredential.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
-                        "Bob 五笔");
-                }
-            }
-
-            var xfyun = dialog.XfyunTranslate;
-            if (xfyun != _xfyunTranslate)
-            {
-                _xfyunTranslate = xfyun;
-                try
-                {
-                    XfyunTranslateCredential.Save(xfyun);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    MessageBox.Show(
-                        dialog,
-                        $"讯飞机器翻译凭据没能写入 {XfyunTranslateCredential.FilePath}：{ex.Message}\n本次改动只在当前这次运行里有效。",
-                        "Bob 五笔");
-                }
-            }
-
             ApplySettings();
-            if (_translateApi.Notice is { Length: > 0 } apiNotice)
-            {
-                MessageBox.Show(dialog, apiNotice, "Bob 五笔", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
         }
         finally
         {
@@ -1036,8 +928,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _candidates.Placement = _settings.CandidatePlacement;
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
         _voice.Configure(_settings, _voiceKey);
-        _translate.Configure(_settings, _translateKey, _microsoftTranslate, _xfyunTranslate);
-        _translateApi.Configure(_settings.TranslateEnabled && _settings.TranslateApiEnabled, _settings.TranslateApiPort);
         // 规则表刚改完就得对得上：刚切回来的那个程序可能正是这轮加进表里或从表里删掉的那个。
         // 拿真正的前台窗口重算，别替已经切走的窗口扳闸门。
         OnForegroundChanged(Native.GetForegroundWindow());
@@ -1060,7 +950,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _enabledItem.Checked = _controller.Enabled;
         RefreshVoiceGate();
-        RefreshTranslateMenu();
 
         var trayText = !_controller.Enabled
             ? "Bob 五笔（已停用）"
@@ -1089,8 +978,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
             _updateNotice.Dispose();
             _hook.Dispose();
             _voice.Dispose();
-            _translateApi.Dispose();
-            _translate.Dispose();
             _focus.Dispose();
             _tray.Dispose();
             _menu.Dispose();
@@ -1120,10 +1007,9 @@ internal static class Program
             return 0;
         }
 
-        // 每次启动在三份排查日志里各记一行当前构建，换一台机器看日志时先知道跑的是哪个版本。
+        // 每次启动在两份排查日志里各记一行当前构建，换一台机器看日志时先知道跑的是哪个版本。
         var startup = $"启动：Bob 五笔 {UpdateChecker.CurrentBuild()}";
         VoiceLog.Write(startup);
-        TranslateLog.Write(startup);
         InputLog.Write(startup);
 
         var dictPath = ResolveDictPath(args);

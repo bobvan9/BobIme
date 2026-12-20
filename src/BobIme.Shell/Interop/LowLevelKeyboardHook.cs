@@ -94,19 +94,6 @@ internal sealed class LowLevelKeyboardHook : IDisposable
     /// </summary>
     public nint CaptureOwner { get; set; }
 
-    private readonly HashSet<nint> _passThrough = [];
-
-    /// <summary>临时放行的自家窗口（截图框选层、译文覆盖层、提示条）：它在最前面时钩子一律放行，按键全交给窗口自己。</summary>
-    public void AddPassThrough(nint hwnd)
-    {
-        if (hwnd != 0)
-        {
-            _passThrough.Add(hwnd);
-        }
-    }
-
-    public void RemovePassThrough(nint hwnd) => _passThrough.Remove(hwnd);
-
     public void Install()
     {
         _handle = Native.SetWindowsHookExW(
@@ -163,7 +150,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
             return Native.CallNextHookEx(_handle, nCode, wParam, lParam);
         }
 
-        // 修饰键按住状态在放行期间也照记：比如按 Ctrl+Alt+A 弹出截图层时前台已经是我们的窗口，
+        // 修饰键按住状态在放行期间也照记：比如按快捷键弹出设置窗口时前台已经是我们的窗口，
         // 松开 Ctrl、Alt 不记的话账本里会一直留着「还按着」，回到普通窗口后输入法以为 Ctrl 还按着，
         // 打字全被当成组合键放过去。
         // 也照记左右 Alt：Ctrl 按着时系统给 Alt 的 raw.flags 不带 LLKHF_ALTDOWN，只看标志位会漏判 Ctrl+Alt 组合。
@@ -180,8 +167,8 @@ internal sealed class LowLevelKeyboardHook : IDisposable
             raw.vkCode, raw.scanCode, CtrlDown, AltDown || (raw.flags & Native.LLKHF_ALTDOWN) != 0,
             ShiftDown, CapsLockOn);
 
-        // 放行窗口（设置录入框、截图框选层、译文覆盖层、提示条）在前台时按键全归窗口自己，不进输入法；
-        // 但 keyup 还是要通知语音/翻译一声：触发键在放行窗口里松开也得清掉「还按着」的记号，不然下次按要先空按一下。
+        // 放行窗口（按键录入框等）在前台时按键全归窗口自己，不进输入法；
+        // 但 keyup 还是要通知语音一声：触发键在放行窗口里松开也得清掉「还按着」的记号，不然下次按要先空按一下。
         if (Capturing())
         {
             if (isUp)
@@ -450,12 +437,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
     private bool Capturing()
     {
         var foreground = Native.GetForegroundWindow();
-        if (CaptureOwner != 0 && foreground == CaptureOwner)
-        {
-            return true;
-        }
-
-        return foreground != 0 && _passThrough.Contains(foreground);
+        return CaptureOwner != 0 && foreground == CaptureOwner;
     }
 
     private static readonly uint[] CtrlVks = [Native.VK_CONTROL, 0xA2, 0xA3];

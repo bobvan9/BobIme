@@ -3,8 +3,8 @@ using System.Text;
 namespace BobIme.Shell;
 
 /// <summary>
-/// 凭据文件（语音、豆包翻译、微软翻译、讯飞机器翻译各一份）：一家一个文件放在 <c>%APPDATA%\BobIme\</c> 下，
-/// 不写进 settings.json，不随导出配置带走，导入别人的配置也不会把 Key 盖掉。
+/// 凭据文件（语音 API Key）：文件放在 <c>%APPDATA%\BobIme\</c> 下，
+/// 不写进 settings.json，不随导出配置带走，导入别人的配置也不会把凭据盖掉。
 /// </summary>
 internal static class CredentialFile
 {
