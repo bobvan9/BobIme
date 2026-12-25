@@ -34,6 +34,10 @@ internal sealed class LowLevelKeyboardHook : IDisposable
     private AltDeferState _altState;
     private uint _deferredAltVk;
     private uint _deferredAltScan;
+    private long _lastEventTick;
+    private long _lastTapKeyTick;
+    private bool _lastTapKeyUp;
+    private long _eventCount;
 
     private enum AltDeferState
     {
@@ -85,8 +89,26 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         {
             _tapKey = value;
             _tapArmed = false;
+            _lastTapKeyTick = 0;
+            _lastTapKeyUp = false;
         }
     }
+
+    /// <summary>排查用：最近一次（非本程序注入的）按键事件时刻，0 表示钩子还没收到过。</summary>
+    internal long LastEventTick => _lastEventTick;
+
+    /// <summary>排查用：最近一次收到切档键（按下或抬起）的时刻，0 表示还没收到过；换了绑定会归零。</summary>
+    internal long LastTapKeyTick => _lastTapKeyTick;
+
+    /// <summary>排查用：最近一次收到的切档键事件是不是抬起（只收到按下就说明抬起丢了）。</summary>
+    internal bool LastTapKeyWasUp => _lastTapKeyUp;
+
+    internal bool IsKeyboardInstalled => _handle != 0;
+
+    internal bool IsMouseInstalled => _mouseHandle != 0;
+
+    /// <summary>测试用：替换查物理键态的方法，默认问 GetAsyncKeyState。</summary>
+    internal Func<uint, bool> PhysicalDown { get; set; } = InputDiagnostics.IsPhysicallyDown;
 
     /// <summary>
     /// 按键录入框那个窗口的句柄。前台窗口是它时一律放行，
@@ -148,6 +170,15 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         if (raw.dwExtraInfo == Native.SelfInjectedTag)
         {
             return Native.CallNextHookEx(_handle, nCode, wParam, lParam);
+        }
+
+        // 活性记号要在「放行窗口」分支之前记：放行期间钩子照样收到按键，一样能证明钩子活着。
+        _lastEventTick = now;
+        _eventCount++;
+        if (_tapKey != 0 && raw.vkCode == _tapKey)
+        {
+            _lastTapKeyTick = now;
+            _lastTapKeyUp = isUp;
         }
 
         // 修饰键按住状态在放行期间也照记：比如按快捷键弹出设置窗口时前台已经是我们的窗口，
@@ -432,6 +463,52 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         _tapArmed = false;
         OnTap?.Invoke();
     }
+
+    /// <summary>
+    /// 排查用：把钩子内部状态摊成几行日志。<paramref name="now"/> 是当前毫秒时钟（和 <see cref="Clock"/> 同一口径）。
+    /// 只列修饰键账本、被吞键、Alt 延迟状态和钩子活性，不涉及任何编码或上屏内容。
+    /// </summary>
+    internal IReadOnlyList<string> DescribeState(long now)
+    {
+        var keyboard = IsKeyboardInstalled ? "已装" : "没装";
+        var mouse = IsMouseInstalled ? "已装" : "没装";
+        var tapKey = TapKey == 0 ? "未监听" : InputDiagnostics.DescribeKey(TapKey);
+        var capture = CaptureOwner == 0 ? "未设" : Capturing() ? "正在放行" : "未命中";
+        var eventAge = LastEventTick == 0 ? "还没收到过" : $"{Math.Max(0, now - LastEventTick)} ms 前";
+        var tapAge = LastTapKeyTick == 0
+            ? "还没收到过"
+            : $"{Math.Max(0, now - LastTapKeyTick)} ms 前（{(LastTapKeyWasUp ? "抬起" : "按下")}）";
+        return
+        [
+            $"钩子：键盘={keyboard}，鼠标={mouse}，切档键={tapKey}，单敲已备好={InputDiagnostics.YesNo(_tapArmed)}，"
+                + $"重入={InputDiagnostics.YesNo(_reentrant)}，放行窗口={capture}",
+            $"钩子修饰键账本：{InputDiagnostics.DescribeModifierLedger(_downModifiers, PhysicalDown)}",
+            $"被吞键：{DescribeSwallowed(now)}",
+            $"Alt 延迟：{DescribeAltState()}",
+            $"钩子活性：最近按键事件 {eventAge}（累计 {_eventCount} 条）；最近收到切档键 {tapAge}",
+        ];
+    }
+
+    private string DescribeSwallowed(long now)
+    {
+        if (_swallowed.Count == 0)
+        {
+            return "无";
+        }
+
+        var parts = _swallowed
+            .OrderBy(vk => vk)
+            .Select(vk =>
+            {
+                var age = _swallowedAt.TryGetValue(vk, out var at) ? Math.Max(0, now - at) : 0;
+                return $"{InputDiagnostics.DescribeKey(vk)}（已吞 {age} ms）";
+            });
+        return string.Join("、", parts);
+    }
+
+    private string DescribeAltState() => _altState == AltDeferState.None
+        ? "无"
+        : $"{_altState}（{InputDiagnostics.DescribeKey(_deferredAltVk)}）";
 
     /// <summary>只看前台窗口：Alt+Tab 切到别的程序之后，钩子照常工作。</summary>
     private bool Capturing()

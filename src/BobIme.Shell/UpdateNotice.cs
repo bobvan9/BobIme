@@ -3,8 +3,9 @@ using BobIme.Core;
 namespace BobIme.Shell;
 
 /// <summary>
-/// 启动后自动查更新：先等一会儿，再每 12 小时查一次；查到比本机新、且没为它提示过的新版，
-/// 用托盘气泡告诉用户，点气泡打开下载页。查不到（断网、GitHub 报错）一律不吭声。
+/// 启动后自动更新入口：先等一会儿，然后请安装时登记的自动更新任务（每天凌晨 3 点跑同一任务）立刻跑一次。
+/// 任务可用就不再由托盘进程自己反复查；任务不存在或触发失败时退回旧办法：每 12 小时查一次，
+/// 查到比本机新、且没为它提示过的新版就用托盘气泡提醒用户，点气泡打开下载页。查不到一律不吭声。
 /// 提示过的版本记在 <c>%APPDATA%\BobIme\update-notified.txt</c>，同一版不反复弹。
 /// </summary>
 internal sealed class UpdateNotice : IDisposable
@@ -12,7 +13,7 @@ internal sealed class UpdateNotice : IDisposable
     /// <summary>第一次查放在启动一会儿之后：开机时加载码表、抢前台窗口，不差这半分钟。</summary>
     public const int FirstDelayMs = 30_000;
 
-    /// <summary>之后每 12 小时查一次：够及时，对 GitHub 匿名接口的额度也几乎没压力。</summary>
+    /// <summary>退回气泡提示时每 12 小时查一次：够及时，先走国内更新点，对 GitHub 匿名接口的额度也几乎没压力。</summary>
     public const int IntervalMs = 12 * 60 * 60 * 1000;
 
     private readonly NotifyIcon _tray;
@@ -21,6 +22,8 @@ internal sealed class UpdateNotice : IDisposable
 
     private string _notified;
     private UpdateChecker.Result? _found;
+    private bool _attemptedTask;
+    private bool _taskTriggered;
     private bool _checking;
     private bool _disposed;
 
@@ -51,6 +54,25 @@ internal sealed class UpdateNotice : IDisposable
         _timer.Stop();
         try
         {
+            if (!_attemptedTask)
+            {
+                _attemptedTask = true;
+                var triggered = await Task.Run(UpdateTask.TryRun);
+                if (_disposed)
+                {
+                    return;
+                }
+
+                if (triggered)
+                {
+                    _taskTriggered = true;
+                    UpdateLog.Write("启动触发自动更新任务成功，由计划任务负责检查与每晚 3 点更新。");
+                    return;
+                }
+
+                UpdateLog.Write("启动触发自动更新任务失败，退回托盘查更新和气泡提示。");
+            }
+
             var result = await UpdateChecker.CheckAsync();
             if (_disposed)
             {
@@ -69,7 +91,7 @@ internal sealed class UpdateNotice : IDisposable
         finally
         {
             _checking = false;
-            if (!_disposed)
+            if (!_disposed && !_taskTriggered)
             {
                 _timer.Interval = IntervalMs;
                 _timer.Start();

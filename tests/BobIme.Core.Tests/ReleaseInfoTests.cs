@@ -72,6 +72,218 @@ public class ReleaseInfoTests
         var info = ReleaseInfo.FromJson(json);
         Assert.Equal("v1.1.4", info!.Tag);
         Assert.Equal("https://github.com/bobvan9/BobIme/releases/tag/v1.1.4", info.Url);
+        // 老响应里的摘要不合规（不到 64 位），版本信息照读，但不能拿来自动安装。
+        Assert.Null(info.Installer);
+    }
+
+    [Theory]
+    [InlineData("v1.1.31", "BobIme-Setup-1.1.31.exe")]
+    [InlineData("1.2.3", "BobIme-Setup-1.2.3.exe")]
+    [InlineData("latest", "")]
+    [InlineData("", "")]
+    [InlineData(null, "")]
+    public void InstallerName_MatchesTheReleaseVersion(string? tag, string expected) =>
+        Assert.Equal(expected, ReleaseInfo.InstallerName(tag));
+
+    [Fact]
+    public void NormalizeSha256_AcceptsOnlyFullSha256DigestsAndLowercasesThem()
+    {
+        var hex = new string('A', 64);
+        Assert.Equal(new string('a', 64), ReleaseInfo.NormalizeSha256("SHA256:" + hex));
+        Assert.Equal(new string('a', 64), ReleaseInfo.NormalizeSha256("  sha256:" + new string('a', 64) + "  "));
+
+        Assert.Equal("", ReleaseInfo.NormalizeSha256("sha256:e69125d4"));
+        Assert.Equal("", ReleaseInfo.NormalizeSha256("sha256:" + new string('a', 63)));
+        Assert.Equal("", ReleaseInfo.NormalizeSha256("sha256:" + new string('a', 65)));
+        Assert.Equal("", ReleaseInfo.NormalizeSha256("md5:" + new string('a', 64)));
+        Assert.Equal("", ReleaseInfo.NormalizeSha256("sha256:" + new string('g', 64)));
+        Assert.Equal("", ReleaseInfo.NormalizeSha256(""));
+        Assert.Equal("", ReleaseInfo.NormalizeSha256(null));
+    }
+
+    [Fact]
+    public void FromJson_PicksTheInstallerAssetMatchingTheTag()
+    {
+        var hash = new string('a', 64);
+        var json = $$"""
+            {"token":"",
+             "html_url":"https://github.com/bobvan9/BobIme/releases/tag/v1.1.31",
+             "tag_name":"v1.1.31",
+             "assets":[
+               {"name":"BobIme-Setup-1.1.30.exe","size":123,"digest":"sha256:{{new string('b', 64)}}","browser_download_url":"https://github.com/bobvan9/BobIme/releases/download/v1.1.30/BobIme-Setup-1.1.30.exe"},
+               {"name":"BobIme-Setup-1.1.31.exe","size":45846852,"digest":"sha256:{{hash.ToUpperInvariant()}}","browser_download_url":"https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe"}
+             ]}
+            """;
+
+        var info = ReleaseInfo.FromJson(json);
+
+        Assert.NotNull(info);
+        Assert.Equal("v1.1.31", info!.Tag);
+        Assert.NotNull(info.Installer);
+        Assert.Equal("BobIme-Setup-1.1.31.exe", info.Installer!.Name);
+        Assert.Equal("https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe", info.Installer.Url);
+        Assert.Equal(hash, info.Installer.Sha256);
+        Assert.Equal(45846852, info.Installer.Size);
+    }
+
+    [Theory]
+    [InlineData("""{"name":"BobIme-Setup-1.1.30.exe","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_download_url":"https://github.com/bobvan9/BobIme/releases/download/v1.1.30/BobIme-Setup-1.1.30.exe"}""")]
+    [InlineData("""{"name":"BobIme-Setup-1.1.4.exe","digest":"sha256:short","browser_download_url":"https://github.com/bobvan9/BobIme/releases/download/v1.1.4/BobIme-Setup-1.1.4.exe"}""")]
+    [InlineData("""{"name":"BobIme-Setup-1.1.4.exe","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}""")]
+    [InlineData("""{"name":"BobIme-Setup-1.1.4.exe","browser_download_url":"https://github.com/bobvan9/BobIme/releases/download/v1.1.4/BobIme-Setup-1.1.4.exe"}""")]
+    [InlineData("""{"name":"BobIme-Setup-1.1.4.exe","digest":"md5:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_download_url":"https://github.com/bobvan9/BobIme/releases/download/v1.1.4/BobIme-Setup-1.1.4.exe"}""")]
+    [InlineData("""{"name":123,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_download_url":"https://github.com/bobvan9/BobIme/releases/download/v1.1.4/BobIme-Setup-1.1.4.exe"}""")]
+    public void FromJson_LeavesInstallerNullWhenTheMatchingAssetIsNotUsable(string assetJson)
+    {
+        var json = $$"""
+            {"html_url":"https://github.com/bobvan9/BobIme/releases/tag/v1.1.4",
+             "tag_name":"v1.1.4","assets":[{{assetJson}}]}
+            """;
+
+        var info = ReleaseInfo.FromJson(json);
+
+        Assert.NotNull(info);
+        Assert.Null(info!.Installer);
+    }
+
+    [Theory]
+    [InlineData("""{"html_url":"https://github.com/bobvan9/BobIme/releases/tag/v1.1.4","tag_name":"v1.1.4"}""")]
+    [InlineData("""{"html_url":"https://github.com/bobvan9/BobIme/releases/tag/v1.1.4","tag_name":"v1.1.4","assets":{}}""")]
+    [InlineData("""{"html_url":"https://github.com/bobvan9/BobIme/releases/tag/v1.1.4","tag_name":"v1.1.4","assets":[null,"nope",3]}""")]
+    [InlineData("""{"html_url":"https://github.com/bobvan9/BobIme/releases/tag/v1.1.4","tag_name":"v1.1.4","assets":[{"name":"BobIme-Setup-1.1.4.exe"}]}""")]
+    public void FromJson_ToleratesMissingOrMalformedAssets(string json)
+    {
+        var info = ReleaseInfo.FromJson(json);
+
+        Assert.NotNull(info);
+        Assert.Null(info!.Installer);
+    }
+
+    [Theory]
+    [InlineData("https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe", true)]
+    [InlineData("https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe?token=x", true)]
+    [InlineData("https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe", true)]
+    [InlineData("https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe?v=1", true)]
+    [InlineData("http://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe", false)]
+    [InlineData("https://github.com/other/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe", false)]
+    [InlineData("https://evil.example/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe", false)]
+    [InlineData("https://github.com/bobvan9/BobIme/releases/tag/v1.1.31", false)]
+    [InlineData("https://github.com/bobvan9/BobIme/releases/download/../../evil.exe", false)]
+    [InlineData("http://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe", false)]
+    [InlineData("https://app.bkerp.cn/bkcad/BobIme-Setup-1.1.31.exe", false)]
+    [InlineData("https://app.bkerp.cn/bobime/../evil.exe", false)]
+    [InlineData("https://evil.example/bobime/BobIme-Setup-1.1.31.exe", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void UpdateChecker_OnlyTrustsOfficialMirrorAndRepositoryReleaseDownloads(string? url, bool expected) =>
+        Assert.Equal(expected, UpdateChecker.IsTrustedDownloadUrl(url));
+
+    [Theory]
+    [InlineData("https://app.bkerp.cn/bobime/", true)]
+    [InlineData("https://github.com/bobvan9/BobIme/releases/tag/v1.1.31", true)]
+    [InlineData("https://github.com/bobvan9/BobIme/releases/latest", true)]
+    [InlineData("https://app.bkerp.cn/bobime", false)]
+    [InlineData("https://app.bkerp.cn/bobime/latest.json", false)]
+    [InlineData("https://app.bkerp.cn/bobime/?x=1", false)]
+    [InlineData("http://app.bkerp.cn/bobime/", false)]
+    [InlineData("https://evil.example/bobime/", false)]
+    [InlineData("https://github.com/other/BobIme/releases/tag/v1.1.31", false)]
+    [InlineData("https://github.com/bobvan9/BobIme", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void UpdateChecker_OnlyTrustsMirrorPageAndRepositoryReleasesPage(string? url, bool expected) =>
+        Assert.Equal(expected, UpdateChecker.IsTrustedReleaseUrl(url));
+
+    [Theory]
+    [InlineData("v1.1.31", "https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe", true)]
+    [InlineData("v1.1.31", "https://app.bkerp.cn/bobime/BobIme-Setup-1.1.30.exe", false)]
+    [InlineData("v1.1.31", "https://app.bkerp.cn/bobime/other.exe", false)]
+    [InlineData("v1.1.31", "https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe", true)]
+    [InlineData("not-a-version", "https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe", false)]
+    public void UpdateChecker_OnlyAcceptsExactMirrorInstallerPathForTheVersion(
+        string tag, string url, bool expected) =>
+        Assert.Equal(expected, UpdateChecker.IsTrustedInstallerUrl(url, tag));
+
+    [Fact]
+    public void DownloadSources_PrefersMirrorThenGitHubWhenFeedUsesTheMirror()
+    {
+        var asset = new ReleaseAsset(
+            "BobIme-Setup-1.1.31.exe",
+            "https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe",
+            new string('a', 64),
+            45846852);
+
+        var sources = UpdateChecker.DownloadSources(asset, "v1.1.31");
+
+        Assert.Equal(
+            [
+                "https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe",
+                "https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe",
+            ],
+            sources);
+    }
+
+    [Fact]
+    public void DownloadSources_PrefersGitHubThenMirrorWhenFeedFallsBackToGitHub()
+    {
+        var asset = new ReleaseAsset(
+            "BobIme-Setup-1.1.31.exe",
+            "https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe",
+            new string('a', 64),
+            45846852);
+
+        var sources = UpdateChecker.DownloadSources(asset, "v1.1.31");
+
+        Assert.Equal(
+            [
+                "https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe",
+                "https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe",
+            ],
+            sources);
+    }
+
+    [Fact]
+    public void DownloadSources_KeepsOnlyTrustedUrls()
+    {
+        var asset = new ReleaseAsset(
+            "BobIme-Setup-1.1.31.exe",
+            "https://evil.example/BobIme-Setup-1.1.31.exe",
+            new string('a', 64),
+            45846852);
+
+        var sources = UpdateChecker.DownloadSources(asset, "v1.1.31");
+
+        Assert.Equal(
+            [
+                "https://github.com/bobvan9/BobIme/releases/download/v1.1.31/BobIme-Setup-1.1.31.exe",
+                "https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe",
+            ],
+            sources);
+    }
+
+    [Fact]
+    public void FromJson_ReadsTheDomesticMirrorFeedWithDigest()
+    {
+        var hash = new string('c', 64);
+        var json = $$"""
+            {"html_url":"https://app.bkerp.cn/bobime/",
+             "tag_name":"v1.1.31",
+             "name":"Bob 五笔 1.1.31",
+             "body":"移除翻译功能，保留语音输入",
+             "assets":[{"name":"BobIme-Setup-1.1.31.exe","size":45846852,
+               "digest":"sha256:{{hash}}",
+               "browser_download_url":"https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe"}]}
+            """;
+
+        var info = ReleaseInfo.FromJson(json);
+
+        Assert.NotNull(info);
+        Assert.Equal("v1.1.31", info!.Tag);
+        Assert.Equal("https://app.bkerp.cn/bobime/", info.Url);
+        Assert.NotNull(info.Installer);
+        Assert.Equal("https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe", info.Installer!.Url);
+        Assert.Equal(hash, info.Installer.Sha256);
+        Assert.Equal(45846852, info.Installer.Size);
     }
 
     [Theory]

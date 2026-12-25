@@ -41,6 +41,32 @@ internal static class FileLog
         }
     }
 
+    /// <summary>
+    /// 一次追加多行，每行带自己的时间戳（头几行是此刻，后面可以附最近事件的原始时间），只开一次文件。
+    /// 分天、轮转、清理旧日志的口径和 <see cref="AppendDated"/> 一样，文件归属落到 <paramref name="now"/> 那一天。
+    /// </summary>
+    public static void AppendDatedLines(
+        string basePath, long maxBytes, int keepDays, DateTime now,
+        IReadOnlyList<(DateTime At, string Message)> lines)
+    {
+        if (lines.Count == 0)
+        {
+            return;
+        }
+
+        lock (Gate)
+        {
+            EnsureDirectory(basePath);
+            var path = DatedPath(basePath, now);
+            var isNewFile = !File.Exists(path);
+            AppendLinesTo(path, maxBytes, lines);
+            if (isNewFile)
+            {
+                DeleteOlderDays(basePath, now.Date, keepDays);
+            }
+        }
+    }
+
     /// <summary>当天日志路径：<c>voice.log</c> + 日期 → <c>voice-2026-12-19.log</c>。</summary>
     public static string DatedPath(string basePath, DateTime day)
     {
@@ -58,7 +84,10 @@ internal static class FileLog
         }
     }
 
-    private static void AppendTo(string path, long maxBytes, string message, DateTime timestamp)
+    private static void AppendTo(string path, long maxBytes, string message, DateTime timestamp) =>
+        AppendLinesTo(path, maxBytes, [(timestamp, message)]);
+
+    private static void AppendLinesTo(string path, long maxBytes, IReadOnlyList<(DateTime At, string Message)> lines)
     {
         var info = new FileInfo(path);
         if (info.Exists && info.Length > maxBytes)
@@ -66,7 +95,14 @@ internal static class FileLog
             File.Move(path, Path.ChangeExtension(path, ".old.log"), overwrite: true);
         }
 
-        File.AppendAllText(path, $"{timestamp:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}", FileEncoding);
+        var text = new StringBuilder();
+        foreach (var (at, message) in lines)
+        {
+            text.Append(at.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture))
+                .Append(' ').Append(message).Append(Environment.NewLine);
+        }
+
+        File.AppendAllText(path, text.ToString(), FileEncoding);
     }
 
     private static void DeleteOlderDays(string basePath, DateTime today, int keepDays)

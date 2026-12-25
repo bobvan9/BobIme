@@ -2,12 +2,36 @@ using System.Text.Json;
 
 namespace BobIme.Core;
 
+/// <summary>Release 附件里自动更新要用的那一个安装包：文件名、下载地址、SHA-256（小写十六进制）和大小（字节，0 = 响应没给）。</summary>
+public sealed record ReleaseAsset(string Name, string Url, string Sha256, long Size);
+
 /// <summary>
-/// GitHub Releases 那条「最新一版」记录里要用到的两项。解析和版本比法都是纯函数，
-/// 网络调用留在界外层，这样这一段不用真连 GitHub 也能单测。
+/// GitHub Releases 或国内更新点 <c>latest.json</c> 那条「最新一版」记录里要用到的几项。解析和版本比法都是纯函数，
+/// 网络调用留在界面层，这样这一段不用真连更新源也能单测。
 /// </summary>
 public sealed record ReleaseInfo(string Tag, string Url)
 {
+    /// <summary>与标签版本号精确对应的安装包；没挂、缺校验信息或摘要格式不对时为 null。</summary>
+    public ReleaseAsset? Installer { get; init; }
+
+    /// <summary>Release 里约定的安装包文件名：<c>BobIme-Setup-{版本}.exe</c>；标签不是成形版本号时返回空串。</summary>
+    public static string InstallerName(string? tag) =>
+        IsVersion(tag) ? $"BobIme-Setup-{NormalizeTag(tag)}.exe" : "";
+
+    /// <summary>更新源里的 <c>digest</c> 形如 <c>sha256:&lt;64 位十六进制&gt;</c>；合格就归一成小写十六进制，否则返回空串。</summary>
+    public static string NormalizeSha256(string? digest)
+    {
+        const string prefix = "sha256:";
+        var text = (digest ?? "").Trim();
+        if (!text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return "";
+        }
+
+        var hex = text[prefix.Length..];
+        return hex.Length == 64 && hex.All(char.IsAsciiHexDigit) ? hex.ToLowerInvariant() : "";
+    }
+
     /// <summary>去掉开头的 <c>v</c> 和两边空白；后面紧跟数字才算版本号前缀。</summary>
     public static string NormalizeTag(string? tag)
     {
@@ -60,7 +84,11 @@ public sealed record ReleaseInfo(string Tag, string Url)
         return x.Length != y.Length ? (x.Length < y.Length ? -1 : 1) : string.CompareOrdinal(x, y);
     }
 
-    /// <summary>读 <c>tag_name</c> 和 <c>html_url</c>；缺字段、类型不对、整份不是对象都算读不出来。</summary>
+    /// <summary>
+    /// 读 <c>tag_name</c> 和 <c>html_url</c>，并从 <c>assets</c> 里挑出与标签版本号对应的安装包
+    /// （名称必须正好是 <c>BobIme-Setup-{版本}.exe</c>，还要带合规的 sha256 摘要和下载地址）。
+    /// 缺字段、类型不对、整份不是对象都算读不出来；安装包缺失不影响读出版本和页面地址，只是自动更新会跳过。
+    /// </summary>
     public static ReleaseInfo? FromJson(string? json)
     {
         if (json is not { Length: > 0 })
@@ -78,12 +106,49 @@ public sealed record ReleaseInfo(string Tag, string Url)
 
             var tag = ReadString(document.RootElement, "tag_name");
             var url = ReadString(document.RootElement, "html_url");
-            return tag.Length > 0 && url.Length > 0 ? new ReleaseInfo(tag, url) : null;
+            return tag.Length > 0 && url.Length > 0
+                ? new ReleaseInfo(tag, url) { Installer = ReadInstaller(document.RootElement, tag) }
+                : null;
         }
         catch (JsonException)
         {
             return null;
         }
+    }
+
+    private static ReleaseAsset? ReadInstaller(JsonElement root, string tag)
+    {
+        if (!IsVersion(tag) || !root.TryGetProperty("assets", out var assets)
+            || assets.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var expected = InstallerName(tag);
+        foreach (var asset in assets.EnumerateArray())
+        {
+            if (asset.ValueKind != JsonValueKind.Object
+                || !string.Equals(ReadString(asset, "name"), expected, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var url = ReadString(asset, "browser_download_url");
+            var digest = NormalizeSha256(ReadString(asset, "digest"));
+            if (url.Length == 0 || digest.Length == 0)
+            {
+                return null;
+            }
+
+            var size = asset.TryGetProperty("size", out var sizeValue)
+                && sizeValue.ValueKind == JsonValueKind.Number
+                && sizeValue.TryGetInt64(out var parsed)
+                ? parsed
+                : 0;
+            return new ReleaseAsset(expected, url, digest, size > 0 ? size : 0);
+        }
+
+        return null;
     }
 
     private static string ReadString(JsonElement root, string name) =>

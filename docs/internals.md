@@ -6,7 +6,7 @@
 ## 目录
 
 - `src/BobIme.Core` 码表加载、前缀查询、组码状态机、词序规则（`WordOrder`）。不碰窗口也不碰键盘，可以单测。
-- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、检查更新（`UpdateChecker` 查、`UpdateFlow` 是设置「关于」页里那条链接的动作、`UpdateNotice` 是启动后的自动检查与气泡提示）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、浮层，见「语音输入」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、启用语音输入、标点档二选一、输入档四选一、设置…、退出）。
+- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、自动更新（`ReleaseInfo` / `UpdateChecker` 查并解析 GitHub Release 与安装包摘要，`AutoUpdater` 下载校验并静默启动安装程序，`UpdateTask` 登记和触发每天凌晨 3 点的计划任务，`UpdateNotice` 启动触发与兜底气泡提示，`UpdateFlow` 是设置「关于」页里那条链接的动作）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、浮层，见「语音输入」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、启用语音输入、标点档二选一、输入档四选一、设置…、退出）。
 - `tests/BobIme.Core.Tests` 单测。它同时引用 Core 和 Shell，两边都不走接口，所以被单测摸到的逻辑一律得是 `public`。
 - `tools/BobIme.Probe` 命令行敲码工具，调编码、看候选顺序用。
 - `tools/BobIme.Icons` 从源图生成 `assets\*.ico`，带水印裁剪和徽章包围盒测量。
@@ -406,6 +406,55 @@
   停用和英文是两回事：停用时显示 `app.ico` 去色后的灰色「五」（`Grayscale` 启动时按 `SM_CXSMICON` 现算一份，
   不另存图标文件），提示文字同时标「（已停用）」；「启用输入法」菜单项也不打勾。
 
+## 卡住诊断快照（连续按中英切换键）
+
+用户反馈「有时突然打不了中文、只能打英文，退出重开才好」，而且会反复按中英切换键想切回来
+（默认是左 Shift 单敲，客户可以在设置里换成任意单敲修饰键或任意组合键）。
+这里盯的是**设置里实际配的那个中英切换键**（`_settings.EnglishToggle`），不是写死的某个键；
+反复按它凑满一轮就采一份现场快照写进 `input-yyyy-MM-dd.log`，不用等用户复现后再翻整天的日志。
+
+- **单敲形态的钩子路径**（`ImeApplicationContext.OnTapKey`）：每收到一次单敲（抬起、且按住期间没碰别的键）就喂 `TapBurstDetector` 一下。
+  `OnTapKey` 在整窗放行 / 隐藏前台 / 非文本焦点被拦之前就进来了，所以闸卡住、输入法停用、切了没反应这些情况都算数。
+- **组合键形态的钩子路径**（`OnKeyDown` 开头的 `NoteToggleCombo`）：`EnglishToggle.IsCombo` 时按 `Matches` 对照客户配的修饰键和主键，
+  同样排在所有闸门之前，闸拦着、停用照记；按住不放的自动连发靠 `RepeatGapMs`（1500 ms，和钩子吞键同一条规矩）加 `OnKeyUp` 清记号滤掉，不算新的一下。
+- 两条钩子路径在 `NoteToggleBurst` 合流：凑满 `TapsToTrigger = 3` 下且相邻间隔都 ≤ `MaxGapMs = 1500` ms 算一轮，一轮报一次，
+  之后冷却 `CooldownMs = 15 s`（防止一直按把日志刷满）；间隔超了就从这一下重新数。触发文字写明配的键：
+  「中英切换键（左 Shift 单敲）连续 3 次（间隔 … ms）」或「中英切换键（Ctrl + 空格）连续 3 次（…）」。
+  快照交给消息循环（`Post`）去采去写，不在钩子回调里开文件。
+- **物理键轮询兜底**（`TapKeyPoller` + `PollTapKey`，`System.Windows.Forms.Timer` 每 `IntervalMs = 50` ms 一跳）：
+  低级钩子被系统静默摘掉或不再回调时钩子那两条路径都不会响，轮询直接读 `GetAsyncKeyState` 看物理键态补上。
+  单敲形态看切换键本身，钩子最近一次收到它（`LastTapKeyTick`）超过 `HookSilentMs = 500` ms 没更新、或最后收到的是按下不是抬起
+  （`LastTapKeyWasUp`，抬起丢了），算「钩子没接住」；组合键形态用 `TapKeyPoller.ForCombo`，看主键按下时要求的修饰键
+  （`InputDiagnostics.ModifiersMatchPhysical`，左右不分、多按不算）是否一起按着，钩子最近还收到过按键（`LastEventTick` 新鲜，
+  `HookSilentMs` 内）说明 `OnKeyDown` 那一路已经记过、不重复计数，钩子哑了才由轮询兜底。
+  按住超过 `MaxHoldMs = 800` ms 不算（长按 Shift 打大写之类）。单次按 `LogThrottleMs` 节流写一行
+  「按键轮询：中英切换键（…）按下 N ms 后抬起，钩子没接住（…）」，连续 3 次（同一套 `TapBurstDetector` 规则）直接采快照。
+  锁屏 / 登录 / UAC（`LockApp.exe`、`LogonUI.exe`、`consent.exe`）的安全桌面不送普通桌面钩子，看到这些前台就 `Reset()` 跳过。
+  切换键没绑定（`IsNone`）时轮询不动。
+- **快照内容**（`CollectStuckSnapshot`，每行一条、缩进）：
+  版本 / 系统 / PID / 已运行分钟；控制器（启用、中文模式、挂的码表、是否组码中、编码**长度**、候选**数**、页码）；
+  键位（四个绑定写 `KeyBinding.Token`、单敲切英文是否提交编码、语音开关与会话中、规则表条数）；
+  闸门（`GateName`、语义闸门装没装、`_foregroundSerial`、焦点询问悬了多久）；
+  上次焦点判定（`DescribeAnswer`、代数、多久以前——代数对不上当前 `_foregroundSerial` 说明已过时）；
+  档位记账（`_held` / `_forced` / 顶着的窗口）；此刻前台（`WindowInfo.Describe`、看不见的判据、命中的规则 `Token`、最近用户前台）；
+  候选窗可见否；最近一次按键（`NoteKey` 记的处置路径 + 吞键 / 上屏 / 组码中三个标志，见下）；
+  物理修饰键（`GetAsyncKeyState` 读左右 Shift/Ctrl/Alt/Win）和 CapsLock；`_hook.DescribeState` 五行：
+  钩子装没装、切档键、单敲已备好、重入、放行窗口；修饰键账本对照（`InputDiagnostics.DescribeModifierLedger`：
+  `账本=…；物理按下=…`，账本里有但物理没按着标「抬起多半丢了」，物理按着但账本没有也单列——账本卡着 Shift
+  就是「只能打英文」的另一条常见路子）；被吞键及已吞多少 ms；Alt 延迟状态；钩子活性（最近按键事件多久以前、累计条数、
+  最近收到切档键多久以前及按下/抬起）。
+- **最近事件附录**：`InputLog` 在内存留最近 `RecentCapacity = 50` 条（`RecentEvents` 环形缓冲）。快照的头部行进环形缓冲
+  （下一份快照能看到上一份），明细和附录不再回塞，否则快照自己会把旧事件挤掉；`InputLog.WriteSnapshot` 把头部 +
+  明细 + 最近事件（按各自原时间戳）整理好后一次交给 `FileLog.AppendDatedLines` 追加，分天 / 256 KB 轮转 / 留 7 天口径同 `AppendDated`。
+- **不记内容**：快照里只有状态、数量、键位记号（`tap:lshift` 这类）和窗口描述，不记编码内容、上屏文字、API Key。
+  最近按键（`NoteKey`）只记走了哪条路径（整窗放行 / 语音触发键 / 隐藏前台 / 非文本焦点 / 非文本询问超时放行→控制器… /
+  控制器上屏 / 控制器吞键 / 控制器放行）和标志，不记是哪个字符键。
+- 单测 `InputDiagnosticsTests` 29 条：爆发检测（3 连击带间隔、慢间隔重数且丢掉旧间隔、冷却、`Reset`）、`RecentEvents`（容量与顺序、
+  非法容量）、`TapKeyPoller`（钩子正常时安静、钩子从没见过键、只见按下没见抬起、最后一次太久远、长按忽略、第 3 次带爆发、
+  换键重置、`Reset`）、组合键形态（`ModifiersMatchPhysical` 精确匹配、`ForCombo` 钩子还在收键时跳过、钩子哑了算没接住、
+  从未收到过事件、第 3 次带爆发）、键名显示与 `YesNo`、账本对照三种（账本残留、物理漏记、通用 `VK_SHIFT` 对左右都算）、
+  钩子活性记号和 `DescribeState`、`FileLog.AppendDatedLines`（逐行时间戳、轮转、空列表不写文件）。
+
 ## 设置
 
 托盘菜单「设置…」开 `SettingsForm`，配置模型和读写都在 `AppSettings`，文件是 `%APPDATA%\BobIme\settings.json`。
@@ -455,7 +504,7 @@
   凭据框不归 `WriteControls` 管：构造末尾单独填一次，「恢复默认」「导入配置」都不动它；
   点「保存」后由 `Program` 比较新旧值，变了才写凭据文件（`VoiceCredential` `voice-key.txt`，在 `%APPDATA%\BobIme\`），
   写失败弹框说明本次改动只在当前运行里有效。这个字段不在 `AppSettings` 里，所以导出配置和安装包都带不走它。
-- 凭证文件的落盘和日志追加抽成了共用件 `CredentialFile` / `FileLog`，`VoiceCredential` / `VoiceLog` 只是各给各的文件名；输入闸门的 `InputLog`（`input-yyyy-MM-dd.log`）同样走 `FileLog.AppendDated`。
+- 凭证文件的落盘和日志追加抽成了共用件 `CredentialFile` / `FileLog`，`VoiceCredential` / `VoiceLog` 只是各给各的文件名；输入闸门的 `InputLog`（`input-yyyy-MM-dd.log`）同样走 `FileLog.AppendDated`（卡住诊断快照批量写入走 `FileLog.AppendDatedLines`，每行带自己的时间戳、只开一次文件）。
 - 「测试麦克风」（`Speech/MicrophoneTest.cs`）：语音页「麦克风」行的按钮，点一下开麦录 `DurationMilliseconds`（3 秒），
   期间按钮置灰、50 ms 的 `Timer` 拿 `MicrophoneTest.Level` 刷旁边的 `MicMeter` 电平条（0–1，空槽到满格，音量口径同 `VoiceLevel`），
   到点自动 `Finish()`。`Record` 在抓音线程里锁着累计块数、字节数、峰值和平均电平；`Judge` 只看三样：
@@ -722,37 +771,76 @@ src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe         
 - 现在是 `PrivilegesRequired=admin` 的全用户安装，默认目录 `C:\Program Files\BobIme`（要写系统目录，
   所以安装和升级都会弹一次 UAC）；开机自启写 HKLM 的 `Run` 项，对所有登录用户生效。
   安装时会顺手删掉早先按用户安装留下的 HKCU `Run` 项，免得登录后拉起两份进程挂两个钩子。
+- 自动更新的计划任务（`BobImeAutoUpdate`，详见「检查更新」）由安装程序提权登记：
+  `[Run]` 里先把 `BobIme.Shell.exe --register-update-task` 以 `runhidden waituntilterminated` 跑一遍，
+  不论图形安装还是静默更新都会执行；卸载时 `[UninstallRun]` 在 `taskkill` 之后用
+  `schtasks /Delete /TN BobImeAutoUpdate /F` 删掉它。更新进程带的 `/RELAUNCH=1` 会让
+  `[Code]` 的 `RelaunchAfterAutoUpdate` 返回真，`[Run]` 再用 `explorer.exe` 以普通权限重新拉起主程序——
+  自动更新从最高权限计划任务起来，直接启动新程序会继承管理员令牌，绕一趟 explorer 才能回到登录用户的普通权限。
+  原来的 `postinstall skipifsilent` 启动项在静默安装时跳过，不会重复拉起。
 
 ## 检查更新
 
-打字过程一个网络调用都没有。常驻程序自己发起的固定联网只有查更新（见下），另一处是默认关闭的可选语音输入（见「语音输入」一节）。
-查更新：启动 30 秒后自动查一次、之后每 12 小时一次（`UpdateNotice`），设置「关于」页里版本号后面的「检查更新」随时可手动查（`UpdateFlow`）。两处都只读 GitHub 上最新一版的标签，跟本机版本号比一下。
+打字过程一个网络调用都没有。常驻程序相关的固定联网只有自动更新（见下），另一处是默认关闭的可选语音输入（见「语音输入」一节）。
+自动更新：安装程序登记每天凌晨 3 点的计划任务（`UpdateTask`），托盘程序启动 30 秒后也会请它立刻跑一次；
+任务不存在或触发失败时退回每 12 小时一次的气泡提示（`UpdateNotice`）。设置「关于」页里版本号后面的「检查更新」随时可手动查（`UpdateFlow`）。
 
-- 解析和比法在 `BobIme.Core.ReleaseInfo`：`FromJson` 只取 `tag_name` 和 `html_url`，缺字段、类型不对、整份不是 JSON 对象
-  一律返回 null；`NormalizeTag` 去掉标签开头的 `v`（后面紧跟数字才算前缀，`version-2` 那种不动）；
+- 解析和比法在 `BobIme.Core.ReleaseInfo`：`FromJson` 取 `tag_name`、`html_url`，并从 `assets` 数组里挑出与标签版本号对应的安装包
+  （名称必须正好是 `BobIme-Setup-{NormalizeTag(tag)}.exe`，还要带合规的 `digest`——`sha256:` 加 64 位十六进制，归一成小写十六进制——
+  以及 `browser_download_url`，`size` 读不到就记 0）。缺字段、类型不对、整份不是 JSON 对象一律返回 null；
+  安装包缺失或字段不合格不影响读出版本和页面地址，只是 `Installer` 为 null，自动更新会跳过。
+  国内更新点 `https://app.bkerp.cn/bobime/latest.json` 用同一份 JSON 结构，附件同样要带 `digest` 才能自动更新。
+  `NormalizeTag` 去掉标签开头的 `v`（后面紧跟数字才算前缀，`version-2` 那种不动）；
   `IsVersion` 要求点分段、每段纯数字；`Compare` 逐段比数值，段数不足当 0，比法是「去掉前导零 → 先比长度 → 再按字典比」，
   不解析成整数所以几位数都不会溢出。任何一边不成形就退回整串字符串比，所以**调用方先用 `IsVersion` 挡掉认不出来的标签**，
   别让一个看不懂的标签变成「有新版本可以装」。放 Core 是因为这一段不该真连 GitHub 也能测。
-- 网络那层在 `BobIme.Shell.UpdateChecker`：一个静态 `HttpClient`、超时 8 秒、请求头只带 `User-Agent` 和 `Accept`
+- 网络查询层在 `BobIme.Shell.UpdateChecker`：一个静态 `HttpClient`、超时 8 秒、请求头只带 `User-Agent` 和 `Accept`
   （GitHub API 没 UA 直接拒），返回 `UpToDate` / `Newer` / `Failed` 三态，异常一律折成 `Failed` 里那句 `Detail`，
   不把堆栈甩给用户。当前版本号取 `AssemblyInformationalVersion` 的 '+' 之前那段，跟设置「关于」页显示的是同一个来源。
-- 自动提示在 `BobIme.Shell.UpdateNotice`：`ImeApplicationContext` 建好托盘后 new 出来，内部一个 WinForms `Timer`，
-  先等 `FirstDelayMs`（30 秒）再查第一次，之后每 `IntervalMs`（12 小时）一次。查到 `Newer` 且比上次提示过的版本新
-  （`ShouldNotify`），先记下标签再 `NotifyIcon.ShowBalloonTip` 弹气泡；点气泡（`BalloonTipClicked`）用
-  `UpdateFlow.OpenInBrowser` 开下载页。提示过的标签存在 `%APPDATA%\BobIme\update-notified.txt`（纯文本一行，
-  跟 `settings.json` 分开，不进导出/导入），同一版只弹一次；`Failed` / `UpToDate` 不吭声，自动检查里任何异常都吞掉，
-  不能带崩常驻进程。系统把通知关了或开着勿扰时气泡不弹，只能靠设置「关于」页里的手动检查；设置「说明」页的联网范围里写明了这一点。
-- **查到的地址只认 `https://github.com/` 前缀**：那个字符串最后要交给 `Process.Start(UseShellExecute = true)` 开浏览器，
-  不能是响应里塞进来的别的协议或别的域名；前缀不对就当读不出来。
-- 不下载、不校验、不自动装——查到新版只给出下载页（手动检查先问一句，自动提示点气泡才开），覆盖安装仍旧是人自己点的。这条是刻意的：
-  自动装要提权，还会把「装上就不用管」变成「装上了它自己会动」。
-- 入口是设置「关于」页里版本号后面那条链接，动作收在 `UpdateFlow`：构造「关于」页时把 `SettingsForm.OnAboutLink` 指给
-  `InfoPages.Fill` 的 `onLink`，链接文字就是分发依据（`UpdateFlow.CheckLabel`）。同一个 `OnAboutLink` 现在还要认第二条链接「打开主页」：不是 `CheckLabel`
-  就直接走 `UpdateFlow.OpenInBrowser` 开项目主页，那条不发消息、也不挂沙漏，本进程一个请求都不发（浏览器开页不算）。
-  开浏览器这一步两边共用同一个方法，失败时只把地址原样留在框里给人复制。一个 `_running` 布尔挡重入，检查期间整张设置窗口 `UseWaitCursor` 挂沙漏；
-  结果拿到手先收沙漏再弹 `MessageBox`——它阻塞，压着沙漏等人点确定没道理。`MessageBox` 都拿设置窗口当 owner，
-  免得模态窗口把提示框压到后面。自家窗口在前台时不参与「按程序定档」的切档判定（`OnForegroundChanged` 里那句
+  `CheckAsync` 先查国内更新点 `https://app.bkerp.cn/bobime/latest.json`，网络失败、非 2xx、JSON 读不出、标签/页面地址/附件校验不过都算这一次不可用，
+  自动回退到 GitHub Releases API（`https://api.github.com/repos/bobvan9/BobIme/releases/latest`）；两边都失败才把两边的原因拼进 `Detail`。
+  `Result.Installer` 再验一遍：文件名与标签匹配、`NormalizeSha256` 是 64 位十六进制、下载地址是
+  `https://github.com/bobvan9/BobIme/releases/download/` 或国内更新点 `https://app.bkerp.cn/bobime/`（后者还要求路径正好是该版本的 `BobIme-Setup-{版本}.exe`），
+  且解析后的路径没有 `..`、空段；页面地址（给浏览器用）只认本仓库 GitHub Releases 页或 `https://app.bkerp.cn/bobime/`。不合格的安装包不报错，只是 `Installer` 为 null。
+  `DownloadSources` 把当前 feed 给的安装包地址放第一位，再补上同一版本在 GitHub Releases 和国内更新点的地址（去重、只留可信地址），供 `AutoUpdater` 顺序回退；
+  `SourceLabel` 只用于日志里标注来源，不写完整 URL。
+- 手动「检查更新」在 `UpdateFlow`：查到 `Newer` 先问一句要不要打开下载页，链接用 `Process.Start(UseShellExecute = true)` 开系统浏览器；
+  失败时把地址留在提示框里。这条路径不下载也不静默安装，`_running` 布尔挡重入，检查期间挂沙漏、结果回来先收沙漏再弹框。
+  「关于」页构造时把 `SettingsForm.OnAboutLink` 指给 `InfoPages.Fill` 的 `onLink`，按链接文字分发——`UpdateFlow.CheckLabel`
+  走手动检查，「打开主页」直接走 `UpdateFlow.OpenInBrowser`，不发消息也不挂沙漏。`MessageBox` 都拿设置窗口当 owner，
+  免得模态窗口把提示框压到后面；自家窗口在前台时不参与「按程序定档」的切档判定（`OnForegroundChanged` 里那句
   `WindowInfo.IsOwnProcess`），弹出来的对话框不搅用户正在打的字。
+- 自动更新执行体在 `AutoUpdater`（`BobIme.Shell.exe --auto-update`）：用 `Local\BobIme.AutoUpdate` 互斥量保证同一时刻只跑一个，
+  日志写到 `%APPDATA%\BobIme\update-yyyy-MM-dd.log`（`UpdateLog` 走 `FileLog.AppendDated`，单日 128 KB、留 14 天，不记任何密钥）。
+  查 `UpdateChecker`：`Failed` / `UpToDate` 记一行日志退出；`Newer` 必须有 `Result.Installer`，安装包大小超过 200 MB 直接跳过。
+  下载到 `%LOCALAPPDATA%\BobIme\update\BobIme-Setup-{版本}.exe`（先写 `.download` 临时文件，10 分钟超时，边读边卡 200 MB 上限），
+  按 `DownloadSources` 顺序逐个来源试，单个来源网络/HTTP/大小/摘要失败就记一行日志（只记“国内更新点”或“GitHub”）并换下一个，全部失败才退出；
+  算 SHA-256 与更新源公布的摘要比对，不符就删掉临时文件报错退出；本地已有同名且摘要一致的安装包就复用。
+  校验通过后先看除自己外是否还有 `BobIme.Shell` 进程在跑，拼参数
+  `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-`（有常驻进程时再加 `/RELAUNCH=1`），用 `UseShellExecute = true` 启动安装程序，
+  写一行日志后立刻退出——更新进程自己也是 `BobIme.Shell.exe`，安装程序的 `PrepareToInstall` 会 `taskkill /im` 连它一起收掉，
+  早退出才不会自己锁住待替换的 exe/dll。启动安装程序后顺手删掉目录里以前的旧安装包。
+- 计划任务在 `UpdateTask`：任务名 `BobImeAutoUpdate`，XML 用 `Task version="1.2"`，主体是当前用户的 SID
+  （`WindowsIdentity.GetCurrent().User`）、`LogonType=InteractiveToken`、`RunLevel=HighestAvailable`，所以每天 3 点运行时由任务计划程序
+  直接以管理员令牌启动，不弹 UAC。触发器有两条：`CalendarTrigger` 每天本地时间 03:00（`StartBoundary` 取登记当天 03:00，`DaysInterval=1`），
+  以及延迟 30 秒的 `LogonTrigger` 兜底登录启动；设置里 `MultipleInstancesPolicy=IgnoreNew`、允许电池供电运行、`StartWhenAvailable=true`、
+  执行时限 30 分钟。动作是 `BobIme.Shell.exe --auto-update`。XML 写成 UTF-16LE 临时文件，用隐藏的
+  `schtasks.exe /Create /TN BobImeAutoUpdate /XML <临时文件> /F` 登记（登记需要管理员权限，只在安装程序里跑），随后删掉临时文件；
+  `TryRun` 用 `schtasks.exe /Run /TN BobImeAutoUpdate` 请它立刻执行一次，结果都记进 `update-*.log`。
+- 启动入口 `UpdateNotice` 仍由 `ImeApplicationContext` 建好托盘后 new 出来，WinForms `Timer` 先等 `FirstDelayMs`（30 秒）。
+  第一次 tick 在后台线程调 `UpdateTask.TryRun()`：成功就停掉定时器，之后由计划任务负责启动检查和每晚 3 点更新；
+  失败（任务未登记、无权限等）才退回原来的逻辑——每 `IntervalMs`（12 小时）调一次 `UpdateChecker.CheckAsync()`，
+  查到 `Newer` 且比 `update-notified.txt` 里提示过的版本新（`ShouldNotify`）时先记账再 `NotifyIcon.ShowBalloonTip`，
+  点气泡（`BalloonTipClicked`）用 `UpdateFlow.OpenInBrowser` 开下载页。提示过的标签存在 `%APPDATA%\BobIme\update-notified.txt`
+  （纯文本一行，跟 `settings.json` 分开，不进导出/导入），同一版只弹一次；自动路径里的异常一律吞掉，不能带崩常驻进程。
+  系统把通知关了或开着勿扰时气泡不弹，只能靠手动检查或等计划任务；设置「说明」页的联网范围里写明了这一点。
+- 国内更新点在 `https://app.bkerp.cn/bobime/`，页面源码放在仓库 `site/index.html`，用相对路径拉 `latest.json` 显示版本、安装包、大小和更新说明（Markdown 子集只在 DOM 里拼，不注入 HTML），
+  与 BkCad 的 `/bkcad/` 下载页同一套视觉。镜像 `latest.json` 与 GitHub Releases 响应同形，`html_url` 指向镜像下载页，附件带 `size`、`digest: "sha256:<64 位十六进制>"` 和 `browser_download_url`；
+  `site/publish.py` 在服务器上按版本号核对安装包名、算 SHA-256、清理旧安装包并原子替换 `latest.json`。
+  客户端国内更新点下载和 GitHub 回退共用同一份 SHA-256，任一来源校验一致才会安装。
+- 自动更新是后来按用户要求加的，早先「只提示、不下载、不自动装」的刻意策略到此为止。安全边界没有放宽：
+  **只认本仓库 Release 或国内更新点里与标签同名、带公布 SHA-256 的安装包**，不完整或校验不过就绝不启动安装程序；
+  任务只由安装程序提权登记、卸载时删掉，不开放任何远程触发；手动检查仍只打开下载页，不会自己装。
 - 说明和关于原来是托盘里两个独立的 `TextDialog` 窗口（`TrayDialogs.cs`，已删），现在挪成设置的最后几页（现为「说明」「关于」两页），排版和链接代码搬进了 `InfoPages`（`NewBox` / `Fill`）：
   .NET 的 `RichTextBox` 只有 `LinkClicked` 事件和 `DetectUrls`，托管的
   `Links` / `LinkColor` 没有、改字符属性的 `SetCharFormat` 是私有的（2026-11-22 反射核过成员表），所以下划线只能把那一小段

@@ -3,6 +3,7 @@
 #define MyAppVersion "1.1.31"
 #define MyAppPublisher "bob"
 #define MyAppExeName "BobIme.Shell.exe"
+#define UpdateTaskName "BobImeAutoUpdate"
 #define PublishDir "..\artifacts\publish"
 
 [Setup]
@@ -79,11 +80,16 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
   ValueName: "BobIme"; Flags: deletevalue
 
 [Run]
+; 每次安装（含静默自动更新）都以管理员身份登记每天凌晨 3 点的自动更新计划任务。
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-update-task"; Flags: runhidden waituntilterminated
+; 自动更新时由更新进程带 /RELAUNCH=1 静默启动安装程序：装完通过 explorer 以普通权限重新拉起常驻程序。
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Flags: nowait runhidden; Check: RelaunchAfterAutoUpdate
 Filename: "{app}\{#MyAppExeName}"; Description: "立即运行 {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; 卸载器删文件前得先把常驻进程收掉，否则 exe 被占用删不干净。
 Filename: "taskkill.exe"; Parameters: "/f /im {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillIme"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""{#UpdateTaskName}"" /F"; Flags: runhidden; RunOnceId: "DeleteUpdateTask"
 
 [Code]
 // 兜底：常驻进程以前没有会答 WM_CLOSE 的窗口，重启管理器请它退出请不到，Setup 只能一直等在
@@ -125,6 +131,12 @@ begin
       Break;
     end;
   end;
+end;
+
+function RelaunchAfterAutoUpdate: Boolean;
+begin
+  // 自动更新静默安装时带 /RELAUNCH=1，装完要把常驻程序重新拉起来；普通安装和卸载不跑这一条。
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

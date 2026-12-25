@@ -89,6 +89,32 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private long _lastVerdictLogTick;
     private long _lastIgnoredLogTick;
 
+    /// <summary>进程启动时刻，卡住快照里报一下已经运行多久。</summary>
+    private readonly DateTime _startedAt = DateTime.Now;
+
+    /// <summary>连续按中英切换键疑似卡住检测（钩子那条路，单敲和组合键共用）；物理键轮询那条路见 <see cref="TapKeyPoller"/>。</summary>
+    private readonly TapBurstDetector _tapBurst = new();
+    private readonly TapKeyPoller _tapPoller;
+    private readonly TapKeyPoller _comboPoller;
+    private readonly System.Windows.Forms.Timer _tapPollTimer;
+    private long _lastSilentTapLogTick;
+
+    /// <summary>组合键形态的中英切换键当前按着的主键（0 = 没按着）和最近一次收到它的时刻，用来滤掉按住不放的自动连发。</summary>
+    private uint _toggleComboVk;
+    private long _toggleComboAt;
+
+    /// <summary>排查用：最近一次被采纳的焦点判定、代数、时刻，快照里对着当前闸门看它是不是过时了。</summary>
+    private string _lastFocusAnswer = "还没问过";
+    private int _lastFocusAnswerSerial;
+    private long _lastFocusAnswerTick;
+
+    /// <summary>排查用：最近一次按键走了哪条处置路径和判定标志（不记键名、编码和上屏文字）。</summary>
+    private string _lastKeyPath = "";
+    private long _lastKeyTick;
+    private bool _lastKeyConsume;
+    private bool _lastKeyCommit;
+    private bool _lastKeyComposing;
+
     private readonly FocusProbe _focusProbe = new();
 
     private nint _lastUserForeground;
@@ -172,7 +198,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 安装程序和注销关机都会请我们退出，得有人答这一声；不走托盘菜单那条路，退不干净。
         _quit = new QuitWatcher(() => Post(ExitThread));
 
-        // 自动查更新：启动一会儿后查第一次，之后定时查；查到没提示过的新版才弹气泡。
+        // 自动更新：启动一会儿后请计划任务立刻跑一次；任务不可用时退回旧的气泡提示。
         _updateNotice = new UpdateNotice(_tray, _candidates);
 
         // 语音输入：API Key 单独存一个文件，不跟配置一起导出；没麦克风或没填 Key 时不能启用（见 RefreshVoiceGate）。
@@ -188,6 +214,14 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _hook.DeferAlt = ShouldDeferAlt;
         _hook.DeferAltWithShift = ShouldDeferAltWithShift;
         _hook.Install();
+
+        // 钩子活性兜底：钩子被系统静默摘掉或不再回调时，钩子里的单敲判定永远不会响，
+        // 由这个定时器读物理键态补上连续按切换键检测（见 PollTapKey）。
+        _tapPoller = new TapKeyPoller(() => _hook.LastTapKeyTick, () => _hook.LastTapKeyWasUp);
+        _comboPoller = TapKeyPoller.ForCombo(() => _hook.LastEventTick);
+        _tapPollTimer = new System.Windows.Forms.Timer { Interval = TapKeyPoller.IntervalMs };
+        _tapPollTimer.Tick += (_, _) => PollTapKey();
+        _tapPollTimer.Start();
 
         // 窗口事件钩子只管前台换人和窗口里换焦点控件：开机时已经在前台的那个窗口自己补一次，不等事件。
         _focusProbe.Trace = InputLog.Write;
@@ -477,6 +511,9 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         // 回执到了（不管说什么）就算这次询问有了下文，超时计时归零。
         _unansweredProbeSince = 0;
+        _lastFocusAnswer = DescribeAnswer(answer);
+        _lastFocusAnswerSerial = serial;
+        _lastFocusAnswerTick = Environment.TickCount64;
         var before = _foregroundGate;
         if (answer.Verdict == FocusVerdict.Block)
         {
@@ -681,6 +718,10 @@ internal sealed class ImeApplicationContext : ApplicationContext
             TryRecoverHiddenGate();
         }
 
+        // 一直按切档键多半是切了没反应：钩子这里每一下都记着，凑满一轮就把现场快照交给消息循环去写，
+        // 别在钩子回调里开文件。
+        NoteToggleBurst(Environment.TickCount64);
+
         if (_foregroundGate != ForegroundGate.Compose)
         {
             InputLog.Write($"单敲切档被拦：闸={GateName(_foregroundGate)}");
@@ -748,15 +789,24 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
     private bool OnKeyDown(KeyEvent key)
     {
+        // 中英切换键被反复按下多半是卡住了：组合键形态在这里记，不管闸门放不放行；
+        // 单敲形态由钩子在抬起时回调 OnTapKey 记（见 NoteToggleBurst）。
+        if (_settings.EnglishToggle.IsCombo)
+        {
+            NoteToggleCombo(key);
+        }
+
         // 整窗放行时回到这儿：不判快捷键、不吃键，Ctrl+Space 那一条本来要吞键，所以闸门得排在它前面。
         if (_foregroundGate == ForegroundGate.PassThrough)
         {
+            NoteKey("整窗放行", consume: false, composing: _controller.IsComposing);
             return false;
         }
 
         // 语音触发键排在最前面：语音启用时这个键归语音用，不再落到输入法那边。
         if (_controller.Enabled && _voice.OnKeyDown(key))
         {
+            NoteKey("语音触发键，归语音", consume: true, composing: _controller.IsComposing);
             return true;
         }
 
@@ -764,10 +814,12 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 那个判定是换前台那一瞬间的：恢复中的窗口当时可能还没显出来，敲键时再看一眼，看得见就重判（见 TryRecoverHiddenGate）。
         if (_foregroundGate == ForegroundGate.Hidden && !TryRecoverHiddenGate())
         {
+            NoteKey("隐藏前台，放行", consume: false, composing: _controller.IsComposing);
             return false;
         }
 
         // 焦点明确落在按钮、列表项这类不收文本的控件上：键照常落进程序，不组码不出候选。
+        var gateNote = "";
         if (_foregroundGate == ForegroundGate.NonText)
         {
             // 焦点询问一直没回执（卡在目标进程的 UIA 调用上、或答案在半路丢了）时不能把人锁在这儿：
@@ -777,10 +829,12 @@ internal sealed class ImeApplicationContext : ApplicationContext
                 InputLog.Write($"焦点询问 {FocusGate.UnansweredMs} ms 没回执，闸=非文本焦点 → 组码（按放行处理）");
                 _foregroundGate = ForegroundGate.Compose;
                 _unansweredProbeSince = 0;
+                gateNote = "非文本询问超时放行→";
             }
             else
             {
                 ReprobeFocusOnKey();
+                NoteKey("非文本焦点，放行", consume: false, composing: _controller.IsComposing);
                 return false;
             }
         }
@@ -793,14 +847,219 @@ internal sealed class ImeApplicationContext : ApplicationContext
         }
 
         var decision = _controller.OnKeyDown(key);
+        var committed = decision.CommitText is { Length: > 0 };
+        NoteKey(
+            gateNote + (committed ? "控制器上屏" : decision.Consume ? "控制器吞键" : "控制器放行"),
+            decision.Consume, decision.Composing, committed);
         Post(() => Apply(decision));
         return decision.Consume;
     }
 
-    /// <summary>语音输入「按住说话」的 keyup 在钩子里靠它收尾。</summary>
+    /// <summary>排查用：记下最近一次按键的处置，只记路径和标志，不记键名和内容。</summary>
+    private void NoteKey(string path, bool consume, bool composing, bool commit = false)
+    {
+        _lastKeyTick = Environment.TickCount64;
+        _lastKeyPath = path;
+        _lastKeyConsume = consume;
+        _lastKeyCommit = commit;
+        _lastKeyComposing = composing;
+    }
+
+    /// <summary>
+    /// 钩子活性兜底：每隔 <see cref="TapKeyPoller.IntervalMs"/> 读一次中英切换键的物理键态——
+    /// 单敲形态看切档键本身，组合键形态看主键和要求的修饰键是否一起按着——看到它按下又抬起、
+    /// 钩子却没收到这次事件（或只收到按下没收到抬起），就怀疑低级键盘钩子哑了。
+    /// 单次按节流记一行，连续几次凑满一轮就采一份现场快照。
+    /// </summary>
+    private void PollTapKey()
+    {
+        var binding = _settings.EnglishToggle;
+        if (binding.IsNone)
+        {
+            _tapPoller.Reset();
+            _comboPoller.Reset();
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        SilentTap? observed;
+        if (binding.IsTap)
+        {
+            _comboPoller.Reset();
+            observed = _tapPoller.Observe(now, binding.Vk, InputDiagnostics.IsPhysicallyDown(binding.Vk));
+        }
+        else
+        {
+            _tapPoller.Reset();
+            var down = InputDiagnostics.IsPhysicallyDown(binding.Vk)
+                && InputDiagnostics.ModifiersMatchPhysical(binding);
+            observed = _comboPoller.Observe(now, binding.Vk, down);
+        }
+
+        if (observed is not { } tap)
+        {
+            return;
+        }
+
+        // 锁屏、登录、UAC 的安全桌面本来就不给普通桌面的钩子送按键，别当成钩子哑了。
+        // 只在真的看到「钩子没接住」时才查前台进程名，平时 50 ms 一跳不碰跨进程调用。
+        if (IsSecureDesktop(WindowInfo.ExeName(Native.GetForegroundWindow())))
+        {
+            _tapPoller.Reset();
+            _comboPoller.Reset();
+            return;
+        }
+
+        var hookState = DescribeHookState(tap, binding.IsTap);
+        var toggleName = binding.Display;
+        if (tap.Burst is { } burst)
+        {
+            CollectStuckSnapshot(
+                $"按键轮询：中英切换键（{toggleName}）连续 {burst.Taps} 次按下又抬起、钩子却没接住"
+                + $"（间隔 {string.Join("/", burst.GapsMs)} ms，最后一下按住 {tap.HeldMs} ms，{hookState}）");
+            return;
+        }
+
+        if (now - _lastSilentTapLogTick < LogThrottleMs)
+        {
+            return;
+        }
+
+        _lastSilentTapLogTick = now;
+        InputLog.Write($"按键轮询：中英切换键（{toggleName}）按下 {tap.HeldMs} ms 后抬起，钩子没接住（{hookState}）");
+    }
+
+    /// <summary>单敲形态对照钩子有没有收到这个键的按下/抬起；组合键形态只对照钩子最近有没有收到过按键。</summary>
+    private static string DescribeHookState(SilentTap tap, bool isTapBinding)
+    {
+        if (!isTapBinding)
+        {
+            return tap.HookSawTapKeyAgeMs is not { } eventAge
+                ? "钩子一直没收到过按键"
+                : $"钩子最后一次收到按键是 {eventAge} ms 前";
+        }
+
+        return tap.HookSawTapKeyAgeMs is not { } age
+            ? "钩子还没收到过这个键"
+            : $"钩子最后一次收到这个键是 {age} ms 前（{(tap.HookLastWasUp ? "抬起" : "按下")}）";
+    }
+
+    private static bool IsSecureDesktop(string? exeName) => exeName is not null
+        && (exeName.Equals("LockApp.exe", StringComparison.OrdinalIgnoreCase)
+            || exeName.Equals("LogonUI.exe", StringComparison.OrdinalIgnoreCase)
+            || exeName.Equals("consent.exe", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 中英切换键被连续按下（或轮询发现钩子没接住）疑似卡住时采集现场：控制器、键位、闸门、上次焦点判定、
+    /// 档位记账、此刻前台与规则、最近一次按键、候选窗、钩子内部状态、物理修饰键对照，连同内存里
+    /// 最近几十条输入日志一起写进 input-YYYY-MM-DD.log。只记状态和计数，不记编码内容、上屏文字和语音 Key。
+    /// </summary>
+    private void CollectStuckSnapshot(string trigger)
+    {
+        var now = DateTime.Now;
+        var tick = Environment.TickCount64;
+        var foreground = Native.GetForegroundWindow();
+        var unseen = WindowInfo.IsUnseen(foreground, out var unseenWhy);
+        var rule = WindowRule.Find(_settings.WindowRules, WindowInfo.ExeName(foreground));
+        var details = new List<string>
+        {
+            $"快照：{UpdateChecker.CurrentBuild()}，系统 {Environment.OSVersion.VersionString}，进程 {Environment.ProcessId}，"
+                + $"已运行 {(now - _startedAt).TotalMinutes:F1} min",
+            $"控制器：启用={InputDiagnostics.YesNo(_controller.Enabled)}，中文模式={InputDiagnostics.YesNo(_controller.ChineseMode)}，"
+                + $"码表={DescribeSource(_controller.ActiveSource)}，组码中={InputDiagnostics.YesNo(_controller.IsComposing)}，"
+                + $"编码长度={_controller.Buffer.Length}，候选数={_controller.Candidates.Count}，页={_controller.Page}/{_controller.Pages}",
+            $"键位：中英={BindingText(_settings.EnglishToggle)}，标点={BindingText(_settings.PunctuationToggle)}，"
+                + $"启用={BindingText(_settings.EnabledToggle)}，语音={BindingText(_settings.VoiceTrigger)}；"
+                + $"单敲切英文提交编码={InputDiagnostics.YesNo(_settings.EnglishToggleCommitsCode)}，"
+                + $"语音启用={InputDiagnostics.YesNo(_settings.VoiceEnabled)}，语音会话中={InputDiagnostics.YesNo(_voice.HasSession)}；"
+                + $"规则 {_settings.WindowRules.Count} 条",
+            $"闸门：{GateName(_foregroundGate)}，语义闸门装={InputDiagnostics.YesNo(_gateArmed)}，代数={_foregroundSerial}，"
+                + $"焦点询问={(_unansweredProbeSince == 0 ? "无" : $"悬着 {Math.Max(0, tick - _unansweredProbeSince)} ms")}",
+            _lastFocusAnswerTick == 0
+                ? "上次焦点判定：还没问过"
+                : $"上次焦点判定：{_lastFocusAnswer}，代数 {_lastFocusAnswerSerial}，{Math.Max(0, tick - _lastFocusAnswerTick)} ms 前",
+            $"档位记账：进表={DescribeMode(_held)}，顶上={DescribeMode(_forced)}，"
+                + $"顶着窗口={(_forcedWindow == 0 ? "无" : WindowInfo.Describe(_forcedWindow))}",
+            $"此刻前台：{WindowInfo.Describe(foreground)}，看不见={(unseen ? unseenWhy : "否")}，"
+                + $"规则={(rule is null ? "无" : rule.Token)}，最近用户前台={WindowInfo.Describe(_lastUserForeground)}",
+            $"候选窗：可见={InputDiagnostics.YesNo(_candidates.Visible)}",
+            $"最近一次按键：{DescribeLastKey(tick)}",
+            $"物理修饰键：{InputDiagnostics.DescribePhysicalModifiers(InputDiagnostics.IsPhysicallyDown)}；"
+                + $"CapsLock={((Native.GetKeyState((int)Native.VK_CAPITAL) & 1) != 0 ? "开" : "关")}",
+        };
+        details.AddRange(_hook.DescribeState(tick));
+        InputLog.WriteSnapshot(now, $"卡住诊断：{trigger}，采集现场快照", details, InputLog.RecentSnapshot());
+    }
+
+    private string DescribeLastKey(long tick) => _lastKeyTick == 0
+        ? "还没有按键"
+        : $"{Math.Max(0, tick - _lastKeyTick)} ms 前，{_lastKeyPath}；吞键={InputDiagnostics.YesNo(_lastKeyConsume)}，"
+            + $"上屏={InputDiagnostics.YesNo(_lastKeyCommit)}，组码中={InputDiagnostics.YesNo(_lastKeyComposing)}";
+
+    private static string DescribeSource(CandidateSource? source) => source switch
+    {
+        CandidateSource.Wubi => "五笔",
+        CandidateSource.Pinyin => "拼音",
+        _ => "混合",
+    };
+
+    private static string BindingText(KeyBinding binding) => binding.IsNone ? "未绑定" : binding.Token;
+
+    private static string DescribeMode(InputMode? mode) => mode switch
+    {
+        InputMode.English => "英文",
+        InputMode.Wubi => "五笔",
+        InputMode.Pinyin => "拼音",
+        InputMode.Mixed => "混合",
+        _ => "无",
+    };
+
+    /// <summary>语音输入「按住说话」的 keyup 在钩子里靠它收尾；顺带清掉组合键切换键的「还按着」记号。</summary>
     private void OnKeyUp(KeyEvent key)
     {
+        if (key.Vk == _toggleComboVk)
+        {
+            _toggleComboVk = 0;
+        }
+
         _voice.OnKeyUp(key);
+    }
+
+    /// <summary>排查用：组合键形态的中英切换键被按下，按住不放的自动连发不算新的一下。</summary>
+    private void NoteToggleCombo(KeyEvent key)
+    {
+        var binding = _settings.EnglishToggle;
+        if (!binding.Matches(key.Vk, key.Ctrl, key.Alt, key.Shift))
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (_toggleComboVk == key.Vk && now - _toggleComboAt < LowLevelKeyboardHook.RepeatGapMs)
+        {
+            // 自动连发每次都刷新时刻：长按超过间隔也不会被当成新的一下。
+            _toggleComboAt = now;
+            return;
+        }
+
+        _toggleComboVk = key.Vk;
+        _toggleComboAt = now;
+        NoteToggleBurst(now);
+    }
+
+    /// <summary>
+    /// 中英切换键（按客户实际配置的绑定：单敲任意修饰键或任意组合键）又按了一下：
+    /// 连续几下凑满一轮就安排采集现场快照。触发文字写明配置的是哪个键。
+    /// </summary>
+    private void NoteToggleBurst(long now)
+    {
+        if (_tapBurst.AddTap(now) is not { } burst)
+        {
+            return;
+        }
+
+        var trigger = $"中英切换键（{_settings.EnglishToggle.Display}）连续 {burst.Taps} 次（间隔 {string.Join("/", burst.GapsMs)} ms）";
+        Post(() => CollectStuckSnapshot(trigger));
     }
 
     private void Apply(KeyDecision decision)
@@ -927,6 +1186,10 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _controller.PinyinWordOrders = _settings.PinyinWordOrders;
         _candidates.Placement = _settings.CandidatePlacement;
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
+        _tapBurst.Reset();
+        _tapPoller.Reset();
+        _comboPoller.Reset();
+        _toggleComboVk = 0;
         _voice.Configure(_settings, _voiceKey);
         // 规则表刚改完就得对得上：刚切回来的那个程序可能正是这轮加进表里或从表里删掉的那个。
         // 拿真正的前台窗口重算，别替已经切走的窗口扳闸门。
@@ -976,6 +1239,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         if (disposing)
         {
             _updateNotice.Dispose();
+            _tapPollTimer.Stop();
+            _tapPollTimer.Dispose();
             _hook.Dispose();
             _voice.Dispose();
             _focus.Dispose();
@@ -998,6 +1263,17 @@ internal static class Program
         if (args.Contains("--check"))
         {
             return SelfCheck.Run(args);
+        }
+
+        // 自动更新由计划任务或启动触发调用，跑完就退，不占单实例互斥，也不弹任何窗口。
+        if (args.Contains(UpdateTask.AutoUpdateArgument))
+        {
+            return AutoUpdater.Run();
+        }
+
+        if (args.Contains(UpdateTask.RegisterArgument))
+        {
+            return UpdateTask.RegisterCli();
         }
 
         using var mutex = new Mutex(true, @"Local\BobIme.Shell", out var isFirstInstance);
