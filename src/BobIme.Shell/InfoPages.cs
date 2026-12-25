@@ -15,6 +15,8 @@ internal static class InfoPages
 
     public const string HomeLabel = "打开主页";
 
+    public const string OpenLogsLabel = "打开日志目录";
+
     // 跟候选窗同一套浅底深字，两个窗口挨着看不刺眼。
     private static readonly Color PanelColor = Color.FromArgb(0xF9, 0xF9, 0xF9);
     private static readonly Color InkColor = Color.FromArgb(0x1F, 0x1F, 0x1F);
@@ -147,6 +149,7 @@ internal static class InfoPages
         }
 
         rows.Add(new InfoRow("程序目录", AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)));
+        rows.Add(new InfoRow("日志目录", Path.GetDirectoryName(AppSettings.FilePath) ?? "", OpenLogsLabel));
         rows.Add(new InfoRow("主页", HomeUrl, HomeLabel));
 
         return [new InfoSection("版本信息", [.. rows])];
@@ -178,7 +181,7 @@ internal static class InfoPages
             new InfoRow("词序", "五笔、拼音各一块：填一个编码，下面列出它当前的候选，选中一项用上移、下移定次序，调好的次序就是该编码的一条规则（最多 32 条、每条 30 个词）。规则只调整同一编码内候选的先后，简码先出与拼音词频不受影响；没排进去的词照词库原本的次序排在后面。保存后当场生效。"),
             new InfoRow("语音", "「语音输入」管开关、触发键、触发方式、出字方式、语义顺滑和测试麦克风；「豆包语音识别」填 API Key 和资源 ID。API Key 单独存在本机文件里，不进配置、不随导出配置带走，「恢复默认」「导入配置」也不动它。详见下面「语音输入」一节。"),
             new InfoRow("说明", "就是这一页：使用说明全文，含词条规则、快捷键、各设置项、语音输入的用法，以及标点、符号面板、候选规则、词库和使用限制。"),
-            new InfoRow("关于", "版本号、作者、版权、程序目录和项目主页。版本号后面的「检查更新」当场查一次最新版本（先读国内更新点，访问不到时回退 GitHub；有新版本时询问是否打开下载页）；后台每天凌晨 3 点和每次启动也会自动更新；「打开主页」叫系统浏览器打开项目主页。"),
+            new InfoRow("关于", "版本号、作者、版权、程序目录、日志目录和项目主页。版本号后面的「检查更新」当场查一次最新版本（先读国内更新点，访问不到时回退 GitHub；有新版本时询问是否打开下载页）；后台每天凌晨 3 点和每次启动也会自动更新；「打开日志目录」用资源管理器打开日志文件所在目录；「打开主页」叫系统浏览器打开项目主页。"),
             new InfoRow("按程序定档", "一张规则表，三列：程序名、档位（英文档 / 中文档）、整窗放行。程序名只认文件名，不区分大小写，wow、Wow.exe、完整路径视为同一个，最多 32 条。表内程序获得焦点时切至该行档位，失去焦点时还原；中文档只开启中文模式，码表档沿用当前档位。勾选「整窗放行」的行不参与切档，该程序在前台时 Bob 五笔整个撒手，一个键都不拦：不组码、不弹候选框，也不响应语音这些快捷键，单敲 Shift 也不切档，按键原样交给程序。例如给 rustdesk.exe 勾上，用它远程控制别的电脑时，按键原样进 RustDesk 转给被控端，由那边的输入法组码、弹候选，这边不再截键，候选框也不会弹到屏幕左上角。增行用「添加一行」或「填成一条规则」（取打开设置之前位于前台的程序），删行用「删除一行」，选中一行按 Del 也一样。同一程序重复登记时保存会提示。本程序自身的窗口，以及任务栏、开始菜单、桌面等系统窗口不参与判断。远程控制软件的查看窗口（RustDesk、ToDesk、AnyDesk、向日葵、TeamViewer、VNC、Moonlight、Parsec）不用登记就自动整窗放行：键要原样交给远程会话，由被控端的输入法组码；表里给该程序单独写了规则时以表为准。远程桌面（mstsc）不在此列，它自己转发本地输入法的组码上屏。"),
             new InfoRow("配置文件", $@"{AppSettings.FilePath}。文件缺失或内容损坏时整份回默认值，不会启动失败。"),
             new InfoRow("导出配置", "「导出配置…」把界面上这一份另存成一个 json（未保存的改动也一起带走），换机器时用它。"),

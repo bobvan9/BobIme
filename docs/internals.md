@@ -807,7 +807,8 @@ src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe         
 - 手动「检查更新」在 `UpdateFlow`：查到 `Newer` 先问一句要不要打开下载页，链接用 `Process.Start(UseShellExecute = true)` 开系统浏览器；
   失败时把地址留在提示框里。这条路径不下载也不静默安装，`_running` 布尔挡重入，检查期间挂沙漏、结果回来先收沙漏再弹框。
   「关于」页构造时把 `SettingsForm.OnAboutLink` 指给 `InfoPages.Fill` 的 `onLink`，按链接文字分发——`UpdateFlow.CheckLabel`
-  走手动检查，「打开主页」直接走 `UpdateFlow.OpenInBrowser`，不发消息也不挂沙漏。`MessageBox` 都拿设置窗口当 owner，
+  走手动检查，「打开主页」直接走 `UpdateFlow.OpenInBrowser`，「打开日志目录」由 `SettingsForm.OpenLogsDirectory` 用资源管理器打开
+  `%APPDATA%\BobIme`（不存在先创建，打不开弹框留路径），都不发消息也不挂沙漏。`MessageBox` 都拿设置窗口当 owner，
   免得模态窗口把提示框压到后面；自家窗口在前台时不参与「按程序定档」的切档判定（`OnForegroundChanged` 里那句
   `WindowInfo.IsOwnProcess`），弹出来的对话框不搅用户正在打的字。
 - 自动更新执行体在 `AutoUpdater`（`BobIme.Shell.exe --auto-update`）：用 `Local\BobIme.AutoUpdate` 互斥量保证同一时刻只跑一个，
@@ -846,7 +847,7 @@ src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe         
   `Links` / `LinkColor` 没有、改字符属性的 `SetCharFormat` 是私有的（2026-11-22 反射核过成员表），所以下划线只能把那一小段
   挑出来用 `SelectedRtf` 重刷一遍——RTF 里显式给颜色，字号不写：半磅值是绝对的，写死会把 DPI 缩放带跑，控件默认字号跟正文同一档。
   链接区间自己记在 `List<(Start, Length, Text)>`，`MouseMove` 和 `MouseClick` 都拿 `GetCharIndexFromPosition` 判同一个区间，
-  前者决定手型光标、后者决定给 `OnLink` 递哪个词。`InfoRow` 因此多了第三个参数 `Link`，「版本」挂「检查更新」、「主页」挂「打开主页」。
+  前者决定手型光标、后者决定给 `OnLink` 递哪个词。`InfoRow` 因此多了第三个参数 `Link`，「版本」挂「检查更新」、「日志目录」挂「打开日志目录」、「主页」挂「打开主页」。
 
 ## 为什么不走系统输入法（TSF）
 

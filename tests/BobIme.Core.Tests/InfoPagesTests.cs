@@ -32,7 +32,20 @@ public class InfoPagesTests
             var about = Assert.IsType<RichTextBox>(Assert.Single(aboutPage.Controls));
             Assert.True(about.ReadOnly);
             Assert.Contains("版本信息", about.Text);
+            Assert.Contains("日志目录", about.Text);
+            Assert.Contains(InfoPages.OpenLogsLabel, about.Text);
         });
+    }
+
+    [Fact]
+    public void About_HasOpenLogsDirectoryLink()
+    {
+        var row = InfoPages.About()
+            .SelectMany(section => section.Rows)
+            .Single(candidate => candidate.Key == "日志目录");
+
+        Assert.Equal(Path.GetDirectoryName(AppSettings.FilePath), row.Text);
+        Assert.Equal(InfoPages.OpenLogsLabel, row.Link);
     }
 
     private static void RunSta(Action action)

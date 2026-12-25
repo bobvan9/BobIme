@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using BobIme.Core;
 using BobIme.Shell.Speech;
@@ -698,16 +699,35 @@ internal sealed class SettingsForm : Form
         return page;
     }
 
-    /// <summary>「关于」页里的两条链接：版本号后面那条查更新，另一条开项目主页。</summary>
+    /// <summary>「关于」页里的三条链接：版本号后面查更新，日志目录开资源管理器，主页开浏览器。</summary>
     private void OnAboutLink(string label)
     {
-        if (label == UpdateFlow.CheckLabel)
+        switch (label)
         {
-            _ = UpdateFlow.RunAsync(this, label);
+            case UpdateFlow.CheckLabel:
+                _ = UpdateFlow.RunAsync(this, label);
+                break;
+            case InfoPages.OpenLogsLabel:
+                OpenLogsDirectory();
+                break;
+            case InfoPages.HomeLabel:
+                UpdateFlow.OpenInBrowser(this, InfoPages.HomeUrl, InfoPages.HomeLabel);
+                break;
         }
-        else
+    }
+
+    /// <summary>用资源管理器打开日志所在目录；目录还没建就先建出来，打不开只说一句并留下路径。</summary>
+    private void OpenLogsDirectory()
+    {
+        var directory = Path.GetDirectoryName(AppSettings.FilePath)!;
+        try
         {
-            UpdateFlow.OpenInBrowser(this, InfoPages.HomeUrl, InfoPages.HomeLabel);
+            Directory.CreateDirectory(directory);
+            Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"没能打开日志目录：{ex.Message}\n目录：{directory}", InfoPages.OpenLogsLabel);
         }
     }
 
