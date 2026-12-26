@@ -213,12 +213,7 @@ internal static class UpdateChecker
             }
 
             // 安装包附件再验一遍：文件名要和标签对得上，下载地址必须是国内更新点目录或本仓库的 Release 附件，摘要得是 64 位十六进制。
-            var installer = info.Installer is { } asset
-                && string.Equals(asset.Name, ReleaseInfo.InstallerName(info.Tag), StringComparison.OrdinalIgnoreCase)
-                && ReleaseInfo.NormalizeSha256(asset.Sha256).Length == 64
-                && IsTrustedInstallerUrl(asset.Url, info.Tag)
-                ? asset
-                : null;
+            var installer = VerifiedInstaller(info.Installer, info.Tag);
 
             return (new Result(
                 ReleaseInfo.Compare(info.Tag, current) > 0 ? UpdateState.Newer : UpdateState.UpToDate,
@@ -235,6 +230,15 @@ internal static class UpdateChecker
             return (null, $"{name}请求失败：{ex.Message}");
         }
     }
+
+    /// <summary>解析出来的附件还要过一遍白名单：名称对应标签、摘要已是 64 位十六进制、下载地址可信。</summary>
+    internal static ReleaseAsset? VerifiedInstaller(ReleaseAsset? installer, string? tag) =>
+        installer is { } asset
+        && string.Equals(asset.Name, ReleaseInfo.InstallerName(tag), StringComparison.OrdinalIgnoreCase)
+        && ReleaseInfo.IsSha256(asset.Sha256)
+        && IsTrustedInstallerUrl(asset.Url, tag)
+            ? asset
+            : null;
 
     private static Result Fail(string current, string detail) => new(UpdateState.Failed, current, "", "", detail);
 }

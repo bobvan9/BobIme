@@ -102,6 +102,20 @@ public class ReleaseInfoTests
     }
 
     [Fact]
+    public void IsSha256_AcceptsOnlyBareSixtyFourHexDigits()
+    {
+        Assert.True(ReleaseInfo.IsSha256(new string('a', 64)));
+        Assert.True(ReleaseInfo.IsSha256(new string('A', 64)));
+
+        Assert.False(ReleaseInfo.IsSha256("sha256:" + new string('a', 64)));
+        Assert.False(ReleaseInfo.IsSha256(new string('a', 63)));
+        Assert.False(ReleaseInfo.IsSha256(new string('a', 65)));
+        Assert.False(ReleaseInfo.IsSha256(new string('g', 64)));
+        Assert.False(ReleaseInfo.IsSha256(""));
+        Assert.False(ReleaseInfo.IsSha256(null));
+    }
+
+    [Fact]
     public void FromJson_PicksTheInstallerAssetMatchingTheTag()
     {
         var hash = new string('a', 64);
@@ -284,6 +298,44 @@ public class ReleaseInfoTests
         Assert.Equal("https://app.bkerp.cn/bobime/BobIme-Setup-1.1.31.exe", info.Installer!.Url);
         Assert.Equal(hash, info.Installer.Sha256);
         Assert.Equal(45846852, info.Installer.Size);
+    }
+
+    [Fact]
+    public void VerifiedInstaller_AcceptsTheMirrorFeedInstallerAfterDigestNormalization()
+    {
+        var hash = new string('c', 64);
+        var json = $$"""
+            {"html_url":"https://app.bkerp.cn/bobime/",
+             "tag_name":"v1.1.34",
+             "assets":[{"name":"BobIme-Setup-1.1.34.exe","size":45876072,
+               "digest":"sha256:{{hash}}",
+               "browser_download_url":"https://app.bkerp.cn/bobime/BobIme-Setup-1.1.34.exe"}]}
+            """;
+
+        var info = ReleaseInfo.FromJson(json)!;
+
+        // 解析时摘要已经从 sha256:<hex> 归一成裸十六进制，二次校验不能再要求 sha256: 前缀。
+        Assert.NotNull(info.Installer);
+        Assert.Equal(hash, info.Installer!.Sha256);
+        var verified = UpdateChecker.VerifiedInstaller(info.Installer, info.Tag);
+        Assert.NotNull(verified);
+        Assert.Equal(info.Installer.Url, verified!.Url);
+        Assert.Equal(hash, verified.Sha256);
+    }
+
+    [Theory]
+    [InlineData("not-a-hash")]
+    [InlineData("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    public void VerifiedInstaller_RejectsUnnormalizedOrMalformedDigest(string digest)
+    {
+        var asset = new ReleaseAsset(
+            "BobIme-Setup-1.1.34.exe",
+            "https://app.bkerp.cn/bobime/BobIme-Setup-1.1.34.exe",
+            digest,
+            45876072);
+
+        Assert.Null(UpdateChecker.VerifiedInstaller(asset, "v1.1.34"));
     }
 
     [Theory]

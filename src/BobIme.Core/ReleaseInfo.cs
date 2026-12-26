@@ -29,7 +29,14 @@ public sealed record ReleaseInfo(string Tag, string Url)
         }
 
         var hex = text[prefix.Length..];
-        return hex.Length == 64 && hex.All(char.IsAsciiHexDigit) ? hex.ToLowerInvariant() : "";
+        return IsSha256(hex) ? hex.ToLowerInvariant() : "";
+    }
+
+    /// <summary>去掉前缀后的裸 64 位十六进制摘要；<see cref="ReleaseAsset.Sha256"/> 在解析时已归一成这种形式。</summary>
+    public static bool IsSha256(string? hex)
+    {
+        var text = (hex ?? "").Trim();
+        return text.Length == 64 && text.All(char.IsAsciiHexDigit);
     }
 
     /// <summary>去掉开头的 <c>v</c> 和两边空白；后面紧跟数字才算版本号前缀。</summary>
