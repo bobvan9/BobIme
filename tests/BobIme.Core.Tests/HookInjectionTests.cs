@@ -51,6 +51,24 @@ public class HookInjectionTests
     }
 
     [Fact]
+    public void Own_clipboard_paste_events_are_tagged_ctrl_v_down_and_up()
+    {
+        var inputs = TextInserter.PasteInputs();
+
+        Assert.Equal(4, inputs.Length);
+        Assert.Equal([0xA2u, 0x56u, 0x56u, 0xA2u], inputs.Select(input => (uint)input.U.ki.wVk));
+        Assert.Equal(
+            [0u, 0u, Native.KEYEVENTF_KEYUP, Native.KEYEVENTF_KEYUP],
+            inputs.Select(input => input.U.ki.dwFlags));
+        Assert.All(inputs, input =>
+        {
+            Assert.Equal(1u, input.type);
+            Assert.Equal(Native.SelfInjectedTag, input.U.ki.dwExtraInfo);
+            Assert.NotEqual((ushort)0, input.U.ki.wScan);
+        });
+    }
+
+    [Fact]
     public void Tagged_injected_event_passes_through_without_touching_the_ime()
     {
         var seen = new List<uint>();

@@ -37,6 +37,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly UpdateNotice _updateNotice;
     private readonly ImeController _controller;
     private readonly VoiceInputManager _voice;
+    private readonly ClipboardPaster _clipboardPaster;
     private AppSettings _settings;
     private string _voiceKey = "";
 
@@ -55,7 +56,10 @@ internal sealed class ImeApplicationContext : ApplicationContext
         /// <summary>正常组码；语义闸门开着且判定允许或问不出来时也是这一档。</summary>
         Compose,
 
-        /// <summary>放行名单（或远程控制窗口自动放行）里的程序：键一个不碰，连语音输入快捷键也不判。</summary>
+        /// <summary>
+        /// 放行名单里的程序：键一个不碰，连语音输入快捷键也不判。
+        /// 远程控制窗口自动放行时仍判语音触发键，识别结果改用剪贴板粘贴上屏。
+        /// </summary>
         PassThrough,
 
         /// <summary>前台窗口看不见（最小化、屏幕外、过小、不可激活）：键放走，不组码，快捷键照常。</summary>
@@ -67,6 +71,9 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
     /// <summary>当前前台窗口对按键的处置；钩子回调线程只读，在消息循环整值改写。</summary>
     private ForegroundGate _foregroundGate;
+
+    /// <summary>当前整窗放行的是不是远程控制查看窗口：这类窗口仍响应语音触发键，文字走剪贴板粘贴。</summary>
+    private bool _remotePassThrough;
 
     /// <summary>当前前台窗口归语义闸门管（看得见、不是自家或 shell 窗口、规则表里没有它）；换窗口就整值改写。</summary>
     private bool _gateArmed;
@@ -203,7 +210,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         // 语音输入：API Key 单独存一个文件，不跟配置一起导出；没麦克风或没填 Key 时不能启用（见 RefreshVoiceGate）。
         _voiceKey = VoiceCredential.Load();
-        _voice = new VoiceInputManager(Post, text => TextInserter.SendText(text));
+        _clipboardPaster = new ClipboardPaster();
+        _voice = new VoiceInputManager(Post, CommitVoiceText);
         _voice.Configure(_settings, _voiceKey);
 
         // 启动档要在菜单和托盘都建好之后再挑，SyncStatus 才有东西可以点亮。
@@ -319,6 +327,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
             // 档位的事不参与，但整窗放行和语义闸门都要松开：在游戏里打开设置界面，
             // 那格的程序名还得照常打字。
             _foregroundGate = ForegroundGate.Compose;
+            _remotePassThrough = false;
             _gateArmed = false;
             InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：自家或 shell 窗口不参与，闸={GateName(_foregroundGate)}");
             return;
@@ -342,7 +351,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 免得切出去之后某个键把它顶上屏。
         if (WindowPassThrough.Matches(_settings.PassThroughWindows, exeName))
         {
-            EnterBlocked(ForegroundGate.PassThrough);
+            EnterBlocked(ForegroundGate.PassThrough, remotePassThrough: RemoteViewer.IsViewer(exeName));
             _gateArmed = false;
             InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：放行名单整窗放行，闸={GateName(_foregroundGate)}");
             return;
@@ -356,13 +365,14 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 这个程序的规则时以规则表为准：那是用户点名要在这儿打字的窗口。
         if (rule is null && RemoteViewer.IsViewer(exeName))
         {
-            EnterBlocked(ForegroundGate.PassThrough);
+            EnterBlocked(ForegroundGate.PassThrough, remotePassThrough: true);
             _gateArmed = false;
             InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：远程控制窗口自动放行，闸={GateName(_foregroundGate)}");
             return;
         }
 
         _foregroundGate = ForegroundGate.Compose;
+        _remotePassThrough = false;
         // 语义闸门默认放行，只问规则表不管的窗口：表里勾了档位的程序就是用户点名的输入对象，
         // 不再用 UIA 猜它收不收文本。答案在后台回来，对不上这轮代数就丢掉。
         _gateArmed = rule is null;
@@ -423,8 +433,9 @@ internal sealed class ImeApplicationContext : ApplicationContext
     /// 进入不组码的状态（看不见、整窗放行、非文本焦点）：手上那半截编码丢掉、候选窗收起。
     /// 同一状态重复报（同一窗口重复事件、闸门重复判 Block）就不必再收一次。
     /// </summary>
-    private void EnterBlocked(ForegroundGate gate)
+    private void EnterBlocked(ForegroundGate gate, bool remotePassThrough = false)
     {
+        _remotePassThrough = remotePassThrough;
         if (_foregroundGate != gate)
         {
             _controller.Reset();
@@ -758,7 +769,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     {
         if (_foregroundGate == ForegroundGate.PassThrough)
         {
-            return false;
+            return _remotePassThrough && _controller.Enabled && _voice.UsesPlainAltTrigger;
         }
 
         if (_controller.Enabled && _voice.UsesPlainAltTrigger)
@@ -777,7 +788,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     {
         if (_foregroundGate == ForegroundGate.PassThrough)
         {
-            return false;
+            return _remotePassThrough && _controller.Enabled && _voice.UsesShiftedPlainAltTrigger;
         }
 
         if (_controller.Enabled && _voice.UsesShiftedPlainAltTrigger)
@@ -798,8 +809,15 @@ internal sealed class ImeApplicationContext : ApplicationContext
         }
 
         // 整窗放行时回到这儿：不判快捷键、不吃键，Ctrl+Space 那一条本来要吞键，所以闸门得排在它前面。
+        // 远程控制查看窗例外：仍判语音触发键，识别结果走剪贴板粘贴，其余键照旧原样交给远程会话。
         if (_foregroundGate == ForegroundGate.PassThrough)
         {
+            if (_remotePassThrough && _controller.Enabled && _voice.OnKeyDown(key))
+            {
+                NoteKey("远程控制窗口语音触发键，归语音", consume: true, composing: _controller.IsComposing);
+                return true;
+            }
+
             NoteKey("整窗放行", consume: false, composing: _controller.IsComposing);
             return false;
         }
@@ -1066,6 +1084,18 @@ internal sealed class ImeApplicationContext : ApplicationContext
         Post(() => CollectStuckSnapshot(trigger));
     }
 
+    private void CommitVoiceText(string text)
+    {
+        if (_foregroundGate == ForegroundGate.PassThrough && _remotePassThrough)
+        {
+            VoiceLog.Write("远程控制窗口：改用剪贴板粘贴上屏。");
+            _clipboardPaster.Paste(text);
+            return;
+        }
+
+        TextInserter.SendText(text);
+    }
+
     private void Apply(KeyDecision decision)
     {
         if (decision.CommitText is { Length: > 0 } text)
@@ -1247,6 +1277,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
             _tapPollTimer.Dispose();
             _hook.Dispose();
             _voice.Dispose();
+            _clipboardPaster.Dispose();
             _focus.Dispose();
             _tray.Dispose();
             _menu.Dispose();

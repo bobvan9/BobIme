@@ -2,6 +2,9 @@ namespace BobIme.Shell.Interop;
 
 internal static class TextInserter
 {
+    private const ushort VkLControl = 0xA2;
+    private const ushort VkV = 0x56;
+
     /// <summary>用 SendInput 的 Unicode 事件送字，绕开键盘布局，中英文标点都能原样进目标程序。返回系统实际接收的事件数。</summary>
     public static uint SendText(string text)
     {
@@ -31,6 +34,21 @@ internal static class TextInserter
         return Native.SendInput((uint)inputs.Count, [.. inputs], Native.INPUT.Size);
     }
 
+    /// <summary>发一组带自发标记的 Ctrl+V，让远程控制查看窗把剪贴板里的文字粘到被控端。</summary>
+    public static uint SendPaste()
+    {
+        var inputs = PasteInputs();
+        return Native.SendInput((uint)inputs.Length, inputs, Native.INPUT.Size);
+    }
+
+    internal static Native.INPUT[] PasteInputs() =>
+    [
+        VirtualKey(VkLControl, down: true),
+        VirtualKey(VkV, down: true),
+        VirtualKey(VkV, down: false),
+        VirtualKey(VkLControl, down: false),
+    ];
+
     internal static Native.INPUT Key(char unit, bool down) => new()
     {
         type = 1,
@@ -40,6 +58,21 @@ internal static class TextInserter
             {
                 wScan = unit,
                 dwFlags = Native.KEYEVENTF_UNICODE | (down ? 0 : Native.KEYEVENTF_KEYUP),
+                dwExtraInfo = Native.SelfInjectedTag,
+            },
+        },
+    };
+
+    internal static Native.INPUT VirtualKey(ushort vk, bool down) => new()
+    {
+        type = 1,
+        U = new Native.INPUTUNION
+        {
+            ki = new Native.KEYBDINPUT
+            {
+                wVk = vk,
+                wScan = (ushort)Native.MapVirtualKeyW(vk, 0),
+                dwFlags = down ? 0 : Native.KEYEVENTF_KEYUP,
                 dwExtraInfo = Native.SelfInjectedTag,
             },
         },

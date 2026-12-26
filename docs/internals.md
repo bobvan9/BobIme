@@ -6,7 +6,7 @@
 ## 目录
 
 - `src/BobIme.Core` 码表加载、前缀查询、组码状态机、词序规则（`WordOrder`）。不碰窗口也不碰键盘，可以单测。
-- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、自动更新（`ReleaseInfo` / `UpdateChecker` 查并解析 GitHub Release 与安装包摘要，`AutoUpdater` 下载校验并静默启动安装程序，`UpdateTask` 登记和触发每天凌晨 3 点的计划任务，`UpdateNotice` 启动触发与兜底气泡提示，`UpdateFlow` 是设置「关于」页里那条链接的动作）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、浮层，见「语音输入」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、启用语音输入、标点档二选一、输入档四选一、设置…、退出）。
+- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、自动更新（`ReleaseInfo` / `UpdateChecker` 查并解析 GitHub Release 与安装包摘要，`AutoUpdater` 下载校验并静默启动安装程序，`UpdateTask` 登记和触发每天凌晨 3 点的计划任务，`UpdateNotice` 启动触发与兜底气泡提示，`UpdateFlow` 是设置「关于」页里那条链接的动作）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、远程窗口剪贴板粘贴 `ClipboardPaster`、浮层，见「语音输入」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、启用语音输入、标点档二选一、输入档四选一、设置…、退出）。
 - `tests/BobIme.Core.Tests` 单测。它同时引用 Core 和 Shell，两边都不走接口，所以被单测摸到的逻辑一律得是 `public`。
 - `tools/BobIme.Probe` 命令行敲码工具，调编码、看候选顺序用。
 - `tools/BobIme.Icons` 从源图生成 `assets\*.ico`，带水印裁剪和徽章包围盒测量。
@@ -178,6 +178,8 @@
   `ApplyForeground` 先查放行名单（`WindowPassThrough.Matches`），再查定档规则表（`WindowRule.Find`），最后才是远程控制查看窗口的自动放行。
   闸门位于 `OnKeyDown` / `OnTapKey` 最前面，早于三条切换键的比对——放在后面等于仍把切换键吞掉再交还，
   程序照样收不到；单敲切档（`OnTap`）在整窗放行、看不见的前台、非文本焦点下同样不响。
+  普通放行窗口一个键都不判；远程控制查看窗口（`_remotePassThrough`，自动放行或命中放行名单时按 `RemoteViewer.IsViewer` 认定）
+  例外，`OnKeyDown` 的放行分支里仍问 `_voice.OnKeyDown(key)`，语音触发键可吞，识别文字改走剪贴板粘贴（见「语音输入」的「上屏」）。
   前台对按键的处置统一成一个四态枚举 `ForegroundGate`（`Compose` / `PassThrough` / `Hidden` / `NonText`），
   只跟随真正的前台窗口整值改写，不会留下旧布尔标志：自家窗口和 shell 窗口不参与换档，但要回到 `Compose`
   并把语义闸门松开，否则在游戏里打开设置界面就填不进程序名。它在钩子回调线程只读、在消息循环整值改写，
@@ -187,8 +189,8 @@
   这项针对自行占用 `Ctrl+Space`、单敲 Shift 的程序；与「英文档」的区别是英文档仍旧会吞掉这两个键。
   保存设置后用 `GetForegroundWindow()` 重算一次（`ApplySettings`），改表不必等下一次切窗口。
 - **远程控制查看窗口自动整窗放行**（`RemoteViewer.IsViewer`，2026-12-20）：`ApplyForeground` 在放行名单整窗放行之后、
-  语义闸门之前多问一句——`rule is null && RemoteViewer.IsViewer(exeName)` 就 `EnterBlocked(PassThrough)`、
-  `_gateArmed = false`，日志「远程控制窗口自动放行，闸=整窗放行」。名单（`WindowRule.Key` 折算过的程序名）：
+  语义闸门之前多问一句——`rule is null && RemoteViewer.IsViewer(exeName)` 就 `EnterBlocked(PassThrough, remotePassThrough: true)`、
+  `_gateArmed = false`，日志「远程控制窗口自动放行，闸=整窗放行」。放行名单命中时若程序名也是 RemoteViewer，同样置 `_remotePassThrough = true`。名单（`WindowRule.Key` 折算过的程序名）：
   rustdesk、bkremote、todesk、anydesk、sunloginclient（向日葵）、teamviewer、vncviewer、tvnviewer、moonlight、parsecd。
   `bkremote` 是 BkCad 内置的远程协助客户端：BkCad 用的是改名后的 RustDesk 1.5.5（`BkRemote.exe`），
   由 `BkCad.App/Remote/RemoteSessionHost` 拉起独立顶层会话窗（主窗类 `FLUTTER_RUNNER_WIN32_WINDOW`、标题带 `BkRemote`，会话窗类 `RustdeskMultiWindow`），
@@ -204,6 +206,12 @@
   （1.1.17 起照收 `LLKHF_INJECTED`），B 机的 BobIme 正常组码、候选贴在 B 机光标旁（远程画面里看得见）。
   整窗放行后控制端连单敲切档也不响（闸≠组码被拦），只有被控端的输入法跟着切，两边不再一起跳档。
   在「按程序定档」表里给该程序单独写了规则时以定档规则为准（`rule is not null` 不走自动放行；想在远程控制窗口里打字就把它加进定档表，想显式放行就加进「整窗放行」名单）。
+  语音输入例外：远程控制查看窗整窗放行时（`_remotePassThrough = true`）`OnKeyDown` 的 PassThrough 分支仍把按键喂给
+  `_voice.OnKeyDown(key)`（要求 `_controller.Enabled`），触发键吞掉、其他键原样放行；`ShouldDeferAlt` / `ShouldDeferAltWithShift`
+  也按远程语音的 Alt 触发键决定要不要扣 Alt。识别结果不直接 `SendInput` Unicode 字符（远程查看窗不会把注入的 Unicode 字符转给被控端），
+  而是由 `Speech/ClipboardPaster.cs` 分步上屏：界面线程备份原剪贴板 → 写入 `UnicodeText` → 等 250 ms 让查看端同步剪贴板 →
+  用带 `SelfInjectedTag` 的 `Ctrl+V` 虚拟键 `SendInput`（`TextInserter.SendPaste`，发前确认前台仍是原窗口且修饰键已松开）→
+  等 400 ms 后恢复原剪贴板；连续定稿排队依次粘贴，前台变了或写剪贴板失败就放弃这次粘贴并记日志。
   `mstsc.exe` / `msrdc.exe` 故意不在名单：RDP 客户端自己转发本地输入法的组码上屏，放行反而在没装中文输入法的机器上打不了中文。
   相关单测见 `SettingsTests` 的 `RemoteControlViewers_AreRecognised` / `OtherPrograms_AreNotRemoteViewers`。
 - 目标档在 `ModeOnTarget`：查表拿到那一条的档位，英文档给 `InputMode.English`，中文档给「中文模式开着、
@@ -609,8 +617,8 @@
 `VoiceSmooth`（请求里的 `enable_ddc`）、`VoiceResourceId`（默认 `volc.seedasr.sauc.duration`）。
 
 - **钩子**：`LowLevelKeyboardHook` 多了 `OnKeyUp`（先清 `_downModifiers`、再回调、再查 `_swallowed` 决定吞不吞），
-  抬起要通知到「按住说话」，所以 keyup 在吞掉的分支之前回调。`Program.OnKeyDown` 在整窗放行判断之后、给 `ImeController` 之前问
-  `_voice.OnKeyDown(key)`，返回 true 这个 keydown 就到此为止；`OnKeyUp` 无条件转给 `_voice.OnKeyUp`。
+  抬起要通知到「按住说话」，所以 keyup 在吞掉的分支之前回调。普通整窗放行仍不判语音；远程控制查看窗的放行分支（`_remotePassThrough`）
+  里问 `_voice.OnKeyDown(key)`，其余窗口在给 `ImeController` 之前问，返回 true 这个 keydown 就到此为止；`OnKeyUp` 无条件转给 `_voice.OnKeyUp`。
 - **状态机** `Speech/VoiceHotkey.cs`（纯逻辑；钩子线程喂事件，界面线程 `Cancel`/`Configure` 复位，内部一把 `_gate` 锁）：
   - 单敲修饰键（`IsTap`）Hold 档：keydown 放行 Ctrl/Shift（`IsHarmlessModifier`）、吞掉 Alt（会去激活菜单栏），开始录音；
     期间敲别的键 → `Cancel` 且那个键放行（修饰键照常拼成 Ctrl+C）；触发键自动连发不算新的一下，
@@ -668,7 +676,11 @@
   Toggle 档定稿即送，浮层只留 `Draft`。收尾时浮层改「正在识别…」、关麦，等发送最多 5 s（卡住就掐接收），等 `pump` 最多 10 s，
   超时取消接收、已定稿的照样上屏；`FinishLive` 把 `Draft`（或没有 utterances 时的 `Fallback`）一起送掉。出错时 `FlushBeforeError` 只送已定稿的。
 - **上屏** `Commit` / `FlushCommit`：修饰键（VK 0x10/0x11/0x12/0x5B/0x5C，`GetAsyncKeyState`）还物理按着就用 30 ms 的 WinForms `Timer` 等，
-  最多 80 次（约 2.4 s）后硬送；否则 `TextInserter.SendText(text)`。按住说话松开后送字不会跟还没抬起的 Ctrl 拼成快捷键。
+  最多 80 次（约 2.4 s）后硬送；否则 `Program.CommitVoiceText` 按当前前台分流：普通窗口 `TextInserter.SendText(text)`（Unicode `SendInput` 事件带 `SelfInjectedTag`），
+  远程控制查看窗（`_foregroundGate == PassThrough && _remotePassThrough`）走 `Speech/ClipboardPaster.cs`：
+  备份原剪贴板 → 写入 `UnicodeText` → 250 ms 后注入带 `SelfInjectedTag` 的 `Ctrl+V`（`TextInserter.SendPaste`，发送前重新确认前台窗口未变、修饰键已松开）→
+  400 ms 后恢复原剪贴板；用 WinForms `Timer` 异步分步，不阻塞界面线程，多段定稿排队依次粘贴，剪贴板读写出错只记 `voice-*.log` 并放弃这次粘贴。
+  按住说话松开后送字不会跟还没抬起的 Ctrl 拼成快捷键。
 - **浮层** `Speech/VoiceOverlayForm.cs`：`Screen.FromHandle(GetForegroundWindow()).WorkingArea` 水平居中，纵向锚在工作区 0.64 高度处（`VerticalAnchor`）；
   窗口以「状态行 + 竖条」这一块的高度 `_headHeight` 居中，正文往下长不挪竖条；`SetWindowPos(HWND_TOPMOST, SWP_NOSIZE|SWP_NOACTIVATE)`。
   `ShowListening`（红点「正在听…」+ 提示 + 红色竖条）、`ShowWorking`（蓝点「正在识别…」+ 蓝色竖条慢波）、`ShowNotice`（红字原因，无竖条，4.5 s 自动收）、
@@ -697,6 +709,7 @@
   - 通用：`Commit` 记上屏字数与文本片段（`VoiceLog.Clip` 截 80 字、换行压成空格）；`DoubaoAsrSession.ReceiveAsync` 解析失败时记整帧长度和前 64 字节十六进制。
   - 设置页测试麦克风：`麦克风测试：开始`、结论与统计（录音毫秒、块数、字节、峰值与平均 dBFS）、打不开的原因。
 - 单测在 `tests/BobIme.Core.Tests/VoiceTests.cs`（协议帧拼装/解析、错误码映射、状态机各档、触发键抬起丢失判定 `MissedKeyUpProbe`、凭证文件读写、日志追加/截断/轮转、麦克风测试判定 `MicrophoneTest.Record`/`Finish`、启用门槛 `VoiceAvailability.CanEnable`/`BlockReason`）；
+  远程窗口剪贴板粘贴的 `Ctrl+V` 事件序列（VK、按下/抬起标志、`SelfInjectedTag`、扫描码）在 `HookInjectionTests.Own_clipboard_paste_events_are_tagged_ctrl_v_down_and_up`。
   麦克风、WebSocket 实连和浮层外观没有真机冒烟。
 - **托盘的「启用语音输入」勾选项**：原叫「语音输入」，2026-12-19 晚改名；和设置里的「启用语音输入」是同一个 `_settings.VoiceEnabled`，`ImeApplicationContext.ToggleVoice`
   翻转后写 `settings.json`（`SaveSettings`，写失败弹框说明只在本次运行有效），再 `_voice.Configure(_settings, _voiceKey)` 接上新状态并 `SyncStatus()` 刷勾；

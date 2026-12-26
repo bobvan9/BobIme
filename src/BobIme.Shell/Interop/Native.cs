@@ -199,6 +199,9 @@ internal static class Native
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
     [DllImport("user32.dll")]
+    public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll")]
     public static extern nint GetForegroundWindow();
 
     // 进程在后台时 Windows 不让随便抢前台；临时挂到当前前台窗口的线程输入上再设就能设过去。
