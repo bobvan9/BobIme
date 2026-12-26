@@ -131,8 +131,10 @@ internal sealed class SettingsForm : Form
     private readonly ComboBox _candidatePlacement = Picker();
     private readonly ComboBox _placement = Picker();
     private readonly CheckBox _trayDouble = new() { Text = "托盘图标双击打开符号面板", AutoSize = true };
-    private readonly DataGridView _rules = RuleGrid();
-    private readonly Button _ruleDelete = new() { Text = "删除一行", AutoSize = true };
+    private readonly DataGridView _modeRules = ModeRuleGrid();
+    private readonly Button _modeRuleDelete = new() { Text = "删除一行", AutoSize = true };
+    private readonly DataGridView _passRules = PassThroughRuleGrid();
+    private readonly Button _passRuleDelete = new() { Text = "删除一行", AutoSize = true };
     /// <summary>导出导入的回话带整条路径，区域宽度已经定死了，给它封顶让长路径折行而不是顶出界。</summary>
     private readonly Label _fileHint = new()
     {
@@ -145,22 +147,14 @@ internal sealed class SettingsForm : Form
     private readonly Func<string, CandidateSource, IReadOnlyList<Candidate>> _candidateLookup;
 
     /// <summary>
-    /// 规则表：一行一个程序，左边填程序名、中间选档位、右边勾「整窗放行」。
+    /// 「按程序定档」规则表：一行一个程序，左边填程序名、右边选默认档位。
     /// 增行靠按钮、删行用 Del，所以不给表格自带的那条空白新行（它会把「当前行」始终占住）。
     /// </summary>
-    private static DataGridView RuleGrid()
+    private static DataGridView ModeRuleGrid()
     {
-        var name = new DataGridViewTextBoxColumn
-        {
-            HeaderText = "程序名",
-            Name = "name",
-            ToolTipText = "只认文件名，wow、Wow.exe、整条路径都算同一个",
-            Width = 320,
-            SortMode = DataGridViewColumnSortMode.NotSortable,
-        };
         var mode = new DataGridViewComboBoxColumn
         {
-            HeaderText = "档位",
+            HeaderText = "默认档位",
             Name = "mode",
             DataSource = WindowModeInfo.DisplayNames,
             Width = 88,
@@ -168,18 +162,27 @@ internal sealed class SettingsForm : Form
             SortMode = DataGridViewColumnSortMode.NotSortable,
             Resizable = DataGridViewTriState.False,
         };
-        var pass = new DataGridViewCheckBoxColumn
-        {
-            HeaderText = "整窗放行",
-            Name = "pass",
-            ToolTipText = "该程序在前台时 Bob 五笔整个撒手：不组码、不弹候选框、不响应自己的快捷键，单敲 Shift 也不切档，按键原样交给程序",
-            Width = 88,
-            SortMode = DataGridViewColumnSortMode.NotSortable,
-            Resizable = DataGridViewTriState.False,
-        };
+        return RuleGrid([NameColumn(320), mode]);
+    }
+
+    /// <summary>
+    /// 「整窗放行」名单：一行一个程序，只填程序名，没有档位可选。
+    /// </summary>
+    private static DataGridView PassThroughRuleGrid() => RuleGrid([NameColumn(408)]);
+
+    private static DataGridViewTextBoxColumn NameColumn(int width) => new()
+    {
+        HeaderText = "程序名",
+        Name = "name",
+        ToolTipText = "只认文件名，wow、Wow.exe、整条路径都算同一个",
+        Width = width,
+        SortMode = DataGridViewColumnSortMode.NotSortable,
+    };
+
+    private static DataGridView RuleGrid(DataGridViewColumn[] columns)
+    {
         var grid = new DataGridView
         {
-            Columns = { name, mode, pass },
             AllowUserToAddRows = false,
             AllowUserToDeleteRows = true,
             RowHeadersVisible = false,
@@ -190,33 +193,11 @@ internal sealed class SettingsForm : Form
             BackgroundColor = PanelColor,
             BorderStyle = BorderStyle.FixedSingle,
             GridColor = Color.FromArgb(0xDD, 0xDD, 0xDD),
-            Width = 504,
+            Width = 416,
             Height = 122,
         };
-        // 勾选框那格要当场提交，不然等失去焦点才落到档位那一格上，界面看着像慢半拍。
-        grid.CurrentCellDirtyStateChanged += (_, _) =>
-        {
-            if (grid.IsCurrentCellDirty)
-            {
-                grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
-            }
-        };
-        grid.CellValueChanged += (_, e) =>
-        {
-            if (e.RowIndex >= 0)
-            {
-                LockModeCell(grid.Rows[e.RowIndex]);
-            }
-        };
+        grid.Columns.AddRange(columns);
         return grid;
-    }
-
-    /// <summary>勾了整窗放行的那一行，档位那一列不管用，就把格子灰掉，免得填出一个自相矛盾的组合。</summary>
-    private static void LockModeCell(DataGridViewRow row)
-    {
-        var pass = row.Cells[2].Value is true;
-        row.Cells[1].ReadOnly = pass;
-        row.Cells[1].Style.ForeColor = pass ? HintColor : SystemColors.WindowText;
     }
 
     /// <param name="lastForegroundExe">打开设置之前那个在前台程序的文件名，给「填成一条规则」按钮用；读不到就是 null。</param>
@@ -240,7 +221,8 @@ internal sealed class SettingsForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
-        // 设置项多了，一页铺不下，分成五页：常规、候选、词序、按程序定档、语音（末尾再加只读的说明、关于两页）。
+        // 设置项多了，一页铺不下，分成六个设置页：常规、候选、词序、按程序定档、整窗放行、语音（末尾再加只读的说明、关于两页）。
+        // 「中英文默认窗口」和「整窗放行窗口」是两件不同的事，各占一页单独设置，别混在同一张表里。
         // 每页里还是原来那套排法：BeginBlock/Flush 把两块并排成一行，只攒一块就跨两列。
         BeginPage("常规");
         BeginBlock(BlockNoteWrap, "启动档位");
@@ -305,15 +287,47 @@ internal sealed class SettingsForm : Form
         Flush();
 
         BeginPage("按程序定档");
-        BeginBlock(BlockNoteWrap, "按程序定档");
-        AddRow("规则表", _rules);
-        AddRow("", ForegroundRow(lastForegroundExe));
+        BeginBlock(BlockNoteWrap, "按程序定档（中英文默认窗口）");
         AddRow("", Note(
-            "表内的程序获得焦点时先切到它那一档，离开时还回原来那档；在其中手动切过档位则以手动那次为准。"
-            + "中文档只把中文模式打开，码表档仍旧用当前那一档。"
-            + "勾选「整窗放行」的行不参与切档，该程序在前台时 Bob 五笔整个撒手，一个键都不拦：不组码、不弹候选框，也不响应语音输入的快捷键，单敲 Shift 也不切档，按键原样交给程序。"
-            + "例如给 rustdesk.exe 勾上，用它远程控制别的电脑时，按键原样进 RustDesk 转给被控端，由那边的输入法组码、弹候选，这边不再截键，候选框也不会弹到屏幕左上角。"
-            + $"程序名只认文件名，最多 {WindowRule.Max} 条；选中一行点「删除一行」，按 Del 也一样。"));
+            "本页用来管理「中英文默认窗口」：指定某个程序在前台时 Bob 五笔默认用中文档还是英文档。"
+            + "它只管自动切换中英文档位，输入法仍旧照常工作——能组码、能弹候选，也能手动切档。"));
+        AddRow("默认窗口", _modeRules);
+        AddRow("", ForegroundRow(lastForegroundExe, _modeRules, _modeRuleDelete, "填成一条规则",
+            exe => AppendModeRule(new WindowRule(exe, WindowMode.English)),
+            () => AppendModeRule(new WindowRule("", WindowMode.English))));
+        AddRow("", Note(
+            "表内的程序获得焦点时先切到它那一档，离开这个窗口时还回进入前的档位；在窗口里手动切过档位，则以手动那次为准。"
+            + "中文档只把中文模式打开，五笔、拼音等码表档仍旧用当前那一档；英文档直接切到英文输入。"));
+        AddRow("", Note(
+            "程序名只认文件名，不区分大小写，wow、Wow.exe 和整条路径算同一个；同一个程序只能登记一次，"
+            + $"最多 {WindowRule.Max} 条。点「添加一行」手动新增，「填成一条规则」把打开设置之前位于前台的程序填进来；"
+            + "选中一行点「删除一行」，按 Del 键也一样。"
+            + "如果你想让某个程序完全不用输入法（不组码、不弹候选、也不响应快捷键），请到「整窗放行」页登记，不要填在本页。"));
+        Flush();
+
+        BeginPage("整窗放行");
+        BeginBlock(BlockNoteWrap, "整窗放行（不处理键盘的窗口）");
+        AddRow("", Note(
+            "本页用来管理「整窗放行窗口」：登记后，当这个程序的窗口位于前台时，Bob 五笔整个撒手，一个键都不碰——"
+            + "不组码、不弹候选框、不响应中英/标点/启用/语音这些快捷键，单敲中英文切换键也不切档，按键原样交给程序。"
+            + "适合游戏、远程控制软件这类需要独占键盘的程序。"));
+        AddRow("放行窗口", _passRules);
+        AddRow("", ForegroundRow(lastForegroundExe, _passRules, _passRuleDelete, "填入放行名单",
+            AppendPassRule,
+            () => AppendPassRule("")));
+        AddRow("", Note(
+            "和「按程序定档」页的区别：那一页只自动切中英文档位，输入法仍照常处理按键；本页是完全停止输入法的键盘处理，"
+            + "所以同一个程序不能同时登记在两页，保存时会提示，请只留一处。"
+            + "进入放行窗口时手上没打完的编码会丢弃、候选窗收起；离开后自动恢复原来的档位和输入法行为。"));
+        AddRow("", Note(
+            "程序名只认文件名，不区分大小写，wow、Wow.exe 和整条路径算同一个；同一个程序只能登记一次，"
+            + $"最多 {WindowPassThrough.Max} 条。增删操作和「按程序定档」页一样。"
+            + "例如给 rustdesk.exe 登记后，用它远程控制别的电脑时，按键原样进 RustDesk 转给被控端，由那边的输入法组码、弹候选，"
+            + "这边不再截键，候选框也不会弹到屏幕左上角。"));
+        AddRow("", Note(
+            "远程控制软件的查看窗口（RustDesk 及 BkCad 内置的 BkRemote、ToDesk、AnyDesk、向日葵、TeamViewer、VNC、Moonlight、Parsec）"
+            + "不用登记就自动整窗放行；若在「按程序定档」页给某个远程控制软件单独写了规则，则不再自动放行，以你的规则为准。"
+            + "远程桌面（mstsc）不在此列，它自己转发本地输入法的组码上屏。"));
         Flush();
 
         _micButton.Click += (_, _) => StartMicTest();
@@ -455,7 +469,13 @@ internal sealed class SettingsForm : Form
     }
 
     /// <summary>取打开设置之前的前台程序名：读不到就不给填，免得往表里塞一条空项。</summary>
-    private Panel ForegroundRow(string? exe)
+    private Panel ForegroundRow(
+        string? exe,
+        DataGridView grid,
+        Button delete,
+        string fillLabel,
+        Action<string> fillName,
+        Action appendBlank)
     {
         var hint = new Label
         {
@@ -464,16 +484,16 @@ internal sealed class SettingsForm : Form
             ForeColor = HintColor,
             Margin = new Padding(0, 4, 8, 0),
         };
-        var fill = new Button { Text = "填成一条规则", AutoSize = true, Enabled = exe is { Length: > 0 } };
-        fill.Click += (_, _) => AppendRule(new WindowRule(exe!, WindowMode.English));
+        var fill = new Button { Text = fillLabel, AutoSize = true, Enabled = exe is { Length: > 0 } };
+        fill.Click += (_, _) => fillName(exe!);
         var blank = new Button { Text = "添加一行", AutoSize = true };
-        blank.Click += (_, _) => AppendRule(new WindowRule("", WindowMode.English));
-        _ruleDelete.Click += (_, _) => RemoveCurrentRule();
+        blank.Click += (_, _) => appendBlank();
+        delete.Click += (_, _) => RemoveCurrentRule(grid, delete);
         // 空表或光标不在任何一行上时删除无从下手，按钮就别亮着。
-        _rules.CurrentCellChanged += (_, _) => SyncRuleDelete();
-        _rules.RowsRemoved += (_, _) => SyncRuleDelete();
-        SyncRuleDelete();
-        return Flow(hint, fill, blank, _ruleDelete);
+        grid.CurrentCellChanged += (_, _) => SyncDelete(grid, delete);
+        grid.RowsRemoved += (_, _) => SyncDelete(grid, delete);
+        SyncDelete(grid, delete);
+        return Flow(hint, fill, blank, delete);
     }
 
     /// <summary>点「测试麦克风」：开麦录三秒，电平条跟着音量走，到点自动收尾并给出结论。</summary>
@@ -550,80 +570,116 @@ internal sealed class SettingsForm : Form
         _micResult.Text = text;
     }
 
-    private void SyncRuleDelete() => _ruleDelete.Enabled = _rules.CurrentRow is not null;
+    private static void SyncDelete(DataGridView grid, Button delete) => delete.Enabled = grid.CurrentRow is not null;
 
     /// <summary>删掉光标所在的那一行，光标跟着落到隔壁那一行；表格空了才没有光标。</summary>
-    private void RemoveCurrentRule()
+    private static void RemoveCurrentRule(DataGridView grid, Button delete)
     {
-        var index = _rules.CurrentRow?.Index ?? -1;
+        var index = grid.CurrentRow?.Index ?? -1;
         if (index < 0)
         {
             return;
         }
 
-        CommitEdit();
-        _rules.Rows.RemoveAt(index);
-        if (_rules.Rows.Count > 0)
+        CommitEdit(grid);
+        grid.Rows.RemoveAt(index);
+        if (grid.Rows.Count > 0)
         {
             // RemoveAt 会把光标一起抹掉，不补回去的话剩一行也显示成「无可删除」。
-            var at = Math.Min(index, _rules.Rows.Count - 1);
-            _rules.CurrentCell = _rules.Rows[at].Cells[0];
+            var at = Math.Min(index, grid.Rows.Count - 1);
+            grid.CurrentCell = grid.Rows[at].Cells[0];
         }
 
-        SyncRuleDelete();
+        SyncDelete(grid, delete);
     }
 
     /// <summary>新行加在表尾并把光标停在程序名上，接着就能敲。</summary>
-    private void AppendRule(WindowRule rule)
+    private void AppendModeRule(WindowRule rule)
     {
-        CommitEdit();
-        var index = _rules.Rows.Add(rule.Name, rule.Mode.Display(), rule.PassThrough);
-        // 程序化填表不会触发 CellValueChanged，勾了放行的行要自己补刷一次灰度。
-        LockModeCell(_rules.Rows[index]);
-        _rules.CurrentCell = _rules.Rows[index].Cells[0];
-        _rules.BeginEdit(true);
+        CommitEdit(_modeRules);
+        var index = _modeRules.Rows.Add(rule.Name, rule.Mode.Display());
+        _modeRules.CurrentCell = _modeRules.Rows[index].Cells[0];
+        _modeRules.BeginEdit(true);
+    }
+
+    private void AppendPassRule(string name)
+    {
+        CommitEdit(_passRules);
+        var index = _passRules.Rows.Add(name);
+        _passRules.CurrentCell = _passRules.Rows[index].Cells[0];
+        _passRules.BeginEdit(true);
     }
 
     /// <summary>正在录入的那一格要先落定，否则读表读到的是改之前的值。</summary>
-    private void CommitEdit()
+    private static void CommitEdit(DataGridView grid)
     {
-        if (_rules.IsCurrentCellInEditMode)
+        if (grid.IsCurrentCellInEditMode)
         {
-            _rules.EndEdit();
+            grid.EndEdit();
         }
     }
 
-    /// <summary>把表里的行收成规则，空名的行丢掉。</summary>
-    private List<WindowRule> ReadRules()
+    /// <summary>把定档规则表里的行收成规则，空名的行丢掉。</summary>
+    private List<WindowRule> ReadModeRules()
     {
-        CommitEdit();
+        CommitEdit(_modeRules);
         var rules = new List<WindowRule>();
-        foreach (DataGridViewRow row in _rules.Rows)
+        foreach (DataGridViewRow row in _modeRules.Rows)
         {
             var name = row.Cells[0].Value?.ToString()?.Trim();
             if (name is { Length: > 0 })
             {
-                rules.Add(new WindowRule(name, WindowModeInfo.FromDisplay(row.Cells[1].Value?.ToString()), row.Cells[2].Value is true));
+                rules.Add(new WindowRule(name, WindowModeInfo.FromDisplay(row.Cells[1].Value?.ToString())));
             }
         }
 
         return rules;
     }
 
-    private void WriteRules(IEnumerable<WindowRule> rules)
+    /// <summary>把整窗放行名单里的行收成程序名，空名的行丢掉。</summary>
+    private List<string> ReadPassThroughWindows()
     {
-        CommitEdit();
-        _rules.Rows.Clear();
-        foreach (var rule in rules)
+        CommitEdit(_passRules);
+        var names = new List<string>();
+        foreach (DataGridViewRow row in _passRules.Rows)
         {
-            _rules.Rows.Add(rule.Name, rule.Mode.Display(), rule.PassThrough);
+            var name = row.Cells[0].Value?.ToString()?.Trim();
+            if (name is { Length: > 0 })
+            {
+                names.Add(name);
+            }
         }
 
-        // 灰不灰不能指望程序化填表时那一下 CellValueChanged，自己对着勾过的行再刷一遍。
-        foreach (DataGridViewRow row in _rules.Rows)
+        return names;
+    }
+
+    private void WriteRules(IEnumerable<WindowRule> rules, IEnumerable<string> passThrough)
+    {
+        CommitEdit(_modeRules);
+        _modeRules.Rows.Clear();
+        var passNames = new List<string>();
+        foreach (var rule in rules)
         {
-            LockModeCell(row);
+            if (rule.PassThrough)
+            {
+                // 旧配置没走 Normalized 时也认：带 +pass 的条目归到放行页，不留在定档表里。
+                passNames.Add(rule.Name);
+            }
+            else
+            {
+                _modeRules.Rows.Add(rule.Name, rule.Mode.Display());
+            }
         }
+
+        CommitEdit(_passRules);
+        _passRules.Rows.Clear();
+        foreach (var name in passThrough.Concat(passNames))
+        {
+            _passRules.Rows.Add(name);
+        }
+
+        SyncDelete(_modeRules, _modeRuleDelete);
+        SyncDelete(_passRules, _passRuleDelete);
     }
 
     private static Panel Flow(params Control[] controls)
@@ -839,7 +895,7 @@ internal sealed class SettingsForm : Form
         Select(_candidatePlacement, settings.CandidatePlacement);
         Select(_placement, settings.SymbolPanelPlacement);
         _trayDouble.Checked = settings.TrayDoubleClickOpensSymbols;
-        WriteRules(settings.WindowRules);
+        WriteRules(settings.WindowRules, settings.PassThroughWindows);
         _wubiOrders.Load(settings.WordOrders);
         _pinyinOrders.Load(settings.PinyinWordOrders);
         RefreshVoiceGate();
@@ -937,6 +993,9 @@ internal sealed class SettingsForm : Form
 
     private void Save()
     {
+        // 先读未归一化的两张表，重复项和跨页撞车要在 Normalize 悄悄丢掉之前拦下来。
+        var modeRules = ReadModeRules();
+        var passThrough = ReadPassThroughWindows();
         var draft = ReadDraft();
         var conflict = draft.FindToggleConflict();
         if (conflict is not null)
@@ -947,11 +1006,30 @@ internal sealed class SettingsForm : Form
             return;
         }
 
-        var duplicated = WindowRule.Duplicates(ReadRules());
+        var duplicated = WindowRule.Duplicates(modeRules);
         if (duplicated.Count > 0)
         {
             MessageBox.Show(
-                $"「{string.Join("」「", duplicated.Select(r => r.Name))}」在规则表里登记了两次，请去掉一条再保存。",
+                $"「{string.Join("」「", duplicated.Select(r => r.Name))}」在「按程序定档」页登记了两次，请去掉一条再保存。",
+                Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var duplicatedPass = WindowPassThrough.Duplicates(passThrough);
+        if (duplicatedPass.Count > 0)
+        {
+            MessageBox.Show(
+                $"「{string.Join("」「", duplicatedPass)}」在「整窗放行」页登记了两次，请去掉一条再保存。",
+                Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var overlap = WindowPassThrough.Overlap(modeRules, passThrough);
+        if (overlap.Count > 0)
+        {
+            MessageBox.Show(
+                $"「{string.Join("」「", overlap)}」同时填在「按程序定档」和「整窗放行」两页。"
+                + "整窗放行时输入法完全不处理按键，同一个程序只能留一处，请去掉其中一条再保存。",
                 Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
@@ -981,7 +1059,8 @@ internal sealed class SettingsForm : Form
         draft.CandidatePlacement = (CandidatePlacement)((Option)_candidatePlacement.SelectedItem!).Value;
         draft.SymbolPanelPlacement = (PanelPlacement)((Option)_placement.SelectedItem!).Value;
         draft.TrayDoubleClickOpensSymbols = _trayDouble.Checked;
-        draft.WindowRules = ReadRules();
+        draft.WindowRules = ReadModeRules();
+        draft.PassThroughWindows = ReadPassThroughWindows();
         draft.WordOrders = [.. _wubiOrders.Rules];
         draft.PinyinWordOrders = [.. _pinyinOrders.Rules];
         return draft.Normalized();

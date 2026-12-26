@@ -55,7 +55,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
         /// <summary>正常组码；语义闸门开着且判定允许或问不出来时也是这一档。</summary>
         Compose,
 
-        /// <summary>规则表勾了「整窗放行」：键一个不碰，连语音输入快捷键也不判。</summary>
+        /// <summary>放行名单（或远程控制窗口自动放行）里的程序：键一个不碰，连语音输入快捷键也不判。</summary>
         PassThrough,
 
         /// <summary>前台窗口看不见（最小化、屏幕外、过小、不可激活）：键放走，不组码，快捷键照常。</summary>
@@ -337,21 +337,22 @@ internal sealed class ImeApplicationContext : ApplicationContext
         _lastUserForeground = hwnd;
         _candidates.RequestRelocate();
         var exeName = WindowInfo.ExeName(hwnd);
-        var rule = WindowRule.Find(_settings.WindowRules, exeName);
 
-        // 勾了整窗放行的窗口：键一个不碰，档位也不替他顶，手上那半截编码先丢掉，
+        // 放行名单里的窗口：键一个不碰，档位也不替他顶，手上那半截编码先丢掉，
         // 免得切出去之后某个键把它顶上屏。
-        if (rule?.PassThrough ?? false)
+        if (WindowPassThrough.Matches(_settings.PassThroughWindows, exeName))
         {
             EnterBlocked(ForegroundGate.PassThrough);
             _gateArmed = false;
-            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：规则表整窗放行，闸={GateName(_foregroundGate)}");
+            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：放行名单整窗放行，闸={GateName(_foregroundGate)}");
             return;
         }
 
+        var rule = WindowRule.Find(_settings.WindowRules, exeName);
+
         // 远程控制软件的查看窗口自动整窗放行：键原样交给远程会话，由被控端的输入法组码。
         // 不挡的话，RustDesk 的 Flutter 查看窗在 UIA 里只报一个 Pane、语义闸门会放行，
-        // 控制端就在这儿组码吞键，字母根本到不了远程页面（2026-12-20）。规则表里单独写过
+        // 控制端就在这儿组码吞键，字母根本到不了远程页面（2026-12-20）。定档规则表里单独写过
         // 这个程序的规则时以规则表为准：那是用户点名要在这儿打字的窗口。
         if (rule is null && RemoteViewer.IsViewer(exeName))
         {
@@ -960,7 +961,9 @@ internal sealed class ImeApplicationContext : ApplicationContext
         var tick = Environment.TickCount64;
         var foreground = Native.GetForegroundWindow();
         var unseen = WindowInfo.IsUnseen(foreground, out var unseenWhy);
-        var rule = WindowRule.Find(_settings.WindowRules, WindowInfo.ExeName(foreground));
+        var exeName = WindowInfo.ExeName(foreground);
+        var rule = WindowRule.Find(_settings.WindowRules, exeName);
+        var passThrough = WindowPassThrough.Matches(_settings.PassThroughWindows, exeName);
         var details = new List<string>
         {
             $"快照：{UpdateChecker.CurrentBuild()}，系统 {Environment.OSVersion.VersionString}，进程 {Environment.ProcessId}，"
@@ -972,7 +975,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
                 + $"启用={BindingText(_settings.EnabledToggle)}，语音={BindingText(_settings.VoiceTrigger)}；"
                 + $"单敲切英文提交编码={InputDiagnostics.YesNo(_settings.EnglishToggleCommitsCode)}，"
                 + $"语音启用={InputDiagnostics.YesNo(_settings.VoiceEnabled)}，语音会话中={InputDiagnostics.YesNo(_voice.HasSession)}；"
-                + $"规则 {_settings.WindowRules.Count} 条",
+                + $"规则 {_settings.WindowRules.Count} 条，放行名单 {_settings.PassThroughWindows.Count} 条",
             $"闸门：{GateName(_foregroundGate)}，语义闸门装={InputDiagnostics.YesNo(_gateArmed)}，代数={_foregroundSerial}，"
                 + $"焦点询问={(_unansweredProbeSince == 0 ? "无" : $"悬着 {Math.Max(0, tick - _unansweredProbeSince)} ms")}",
             _lastFocusAnswerTick == 0
@@ -981,7 +984,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
             $"档位记账：进表={DescribeMode(_held)}，顶上={DescribeMode(_forced)}，"
                 + $"顶着窗口={(_forcedWindow == 0 ? "无" : WindowInfo.Describe(_forcedWindow))}",
             $"此刻前台：{WindowInfo.Describe(foreground)}，看不见={(unseen ? unseenWhy : "否")}，"
-                + $"规则={(rule is null ? "无" : rule.Token)}，最近用户前台={WindowInfo.Describe(_lastUserForeground)}",
+                + $"规则={(rule is null ? "无" : rule.Token)}，放行名单={(passThrough ? "命中" : "未命中")}，"
+                + $"最近用户前台={WindowInfo.Describe(_lastUserForeground)}",
             $"候选窗：可见={InputDiagnostics.YesNo(_candidates.Visible)}",
             $"最近一次按键：{DescribeLastKey(tick)}",
             $"物理修饰键：{InputDiagnostics.DescribePhysicalModifiers(InputDiagnostics.IsPhysicallyDown)}；"

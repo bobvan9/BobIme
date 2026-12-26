@@ -227,8 +227,8 @@ public class SettingsTests
                 CandidatePlacement = CandidatePlacement.BottomRight,
                 SymbolPanelPlacement = PanelPlacement.Caret,
                 TrayDoubleClickOpensSymbols = true,
-                WindowRules = [new("Wow.exe", WindowMode.English, PassThrough: true),
-                    new("chrome.exe", WindowMode.English), new("QQ.exe", WindowMode.Chinese)],
+                WindowRules = [new("chrome.exe", WindowMode.English), new("QQ.exe", WindowMode.Chinese)],
+                PassThroughWindows = ["Wow.exe"],
                 WordOrders = [new WordOrder("QQQQ", ["金", "狗狗"]), new WordOrder("kan", ["呓", "看"])],
                 PinyinWordOrders = [new WordOrder("gui", ["贵", "鬼"])],
             };
@@ -247,8 +247,9 @@ public class SettingsTests
             Assert.Equal(CandidatePlacement.BottomRight, loaded.CandidatePlacement);
             Assert.Equal(PanelPlacement.Caret, loaded.SymbolPanelPlacement);
             Assert.True(loaded.TrayDoubleClickOpensSymbols);
-            Assert.Equal(["Wow.exe:english+pass", "chrome.exe:english", "QQ.exe:chinese"],
+            Assert.Equal(["chrome.exe:english", "QQ.exe:chinese"],
                 loaded.WindowRules.Select(rule => rule.Token));
+            Assert.Equal(["Wow.exe"], loaded.PassThroughWindows);
             Assert.Equal(["qqqq:金,狗狗", "kan:呓,看"], loaded.WordOrders.Select(rule => rule.Token));
             Assert.Equal(["gui:贵,鬼"], loaded.PinyinWordOrders.Select(rule => rule.Token));
         }
@@ -306,9 +307,38 @@ public class SettingsTests
                 """);
             var loaded = AppSettings.Load(path);
 
-            // 档位漏写按英文档，认不出档位的丢掉，同一个程序只留先出现的那条，+pass 缀在哪一头都认。
-            Assert.Equal(["wow.exe:chinese", "QQ:english", "game.exe:english+pass"],
+            // 档位漏写按英文档，认不出档位的丢掉，同一个程序只留先出现的那条；
+            // 旧版混在规则表里的 +pass 条目迁到独立的整窗放行名单。
+            Assert.Equal(["wow.exe:chinese", "QQ:english"],
                 loaded.WindowRules.Select(rule => rule.Token));
+            Assert.Equal(["game.exe"], loaded.PassThroughWindows);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void LegacyPassThroughRules_MoveToTheirOwnList()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bobime-pass-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(path, """
+                {"windowRules": ["wow.exe:english+pass", "chrome.exe:english", "game.exe+pass"], "passThroughWindows": ["Chrome", "  ", "rustdesk.exe"]}
+                """);
+            var loaded = AppSettings.Load(path);
+
+            Assert.Equal(["chrome.exe:english"], loaded.WindowRules.Select(rule => rule.Token));
+            Assert.Equal(["Chrome", "rustdesk.exe", "wow.exe", "game.exe"], loaded.PassThroughWindows);
+
+            loaded.Save(path);
+            var saved = File.ReadAllText(path);
+            var reloaded = AppSettings.Load(path);
+            Assert.DoesNotContain("+pass", saved);
+            Assert.Equal(["chrome.exe:english"], reloaded.WindowRules.Select(rule => rule.Token));
+            Assert.Equal(["Chrome", "rustdesk.exe", "wow.exe", "game.exe"], reloaded.PassThroughWindows);
         }
         finally
         {
@@ -396,8 +426,8 @@ public class SettingsTests
             WindowRules =
             [
                 new WindowRule("wow.exe", WindowMode.Chinese),
-                new WindowRule("game", WindowMode.English, true),
             ],
+            PassThroughWindows = ["game"],
             WordOrders = [new WordOrder("qqqq", ["金", "狗"])],
             PinyinWordOrders = [new WordOrder("gui", ["贵", "鬼"])],
         };
@@ -416,12 +446,32 @@ public class SettingsTests
             Assert.Equal(
                 source.WindowRules.Select(rule => rule.Token),
                 loaded.WindowRules.Select(rule => rule.Token));
+            Assert.Equal(source.PassThroughWindows, loaded.PassThroughWindows);
             Assert.Equal(
                 source.WordOrders.Select(rule => rule.Token),
                 loaded.WordOrders.Select(rule => rule.Token));
             Assert.Equal(
                 source.PinyinWordOrders.Select(rule => rule.Token),
                 loaded.PinyinWordOrders.Select(rule => rule.Token));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Import_HandMinifiedFileWithOnlyPassThroughList_StillCountsAsOurConfig()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bobime-hand-pass-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(path, """
+                {"passThroughWindows": ["rustdesk.exe"]}
+                """);
+            Assert.True(AppSettings.TryLoadFrom(path, out var loaded));
+
+            Assert.Equal(["rustdesk.exe"], loaded.PassThroughWindows);
         }
         finally
         {
@@ -741,6 +791,9 @@ public class SettingsTests
     [InlineData("rustdesk.exe")]
     [InlineData("RustDesk")]
     [InlineData(@"C:\Program Files\RustDesk\RustDesk.exe")]
+    [InlineData("BkRemote.exe")]
+    [InlineData("bkremote")]
+    [InlineData(@"C:\Program Files\BkCad\Remote\runtime\abc123\BkRemote.exe")]
     [InlineData("ToDesk.exe")]
     [InlineData("AnyDesk.exe")]
     [InlineData("SunloginClient.exe")]
@@ -756,6 +809,8 @@ public class SettingsTests
     [InlineData("msrdc.exe")]
     [InlineData("notepad.exe")]
     [InlineData("rustdesk-helper.exe")]
+    [InlineData("bkremote-helper.exe")]
+    [InlineData("BkCad.exe")]
     [InlineData("")]
     [InlineData(null)]
     public void OtherPrograms_AreNotRemoteViewers(string? name) => Assert.False(RemoteViewer.IsViewer(name));
@@ -809,12 +864,55 @@ public class SettingsTests
     [Fact]
     public void DraftGetsItsOwnCopyOfTheRuleTable()
     {
-        var live = new AppSettings { WindowRules = [new WindowRule("Wow.exe", WindowMode.English)] };
+        var live = new AppSettings
+        {
+            WindowRules = [new WindowRule("Wow.exe", WindowMode.English)],
+            PassThroughWindows = ["rustdesk"],
+        };
         var draft = live.Clone();
         draft.WindowRules.Add(new WindowRule("chrome.exe", WindowMode.English));
+        draft.PassThroughWindows.Add("game");
 
         // 设置界面里删一条不能当场改掉正在生效的那份。
         Assert.Equal(["Wow.exe:english"], live.WindowRules.Select(rule => rule.Token));
+        Assert.Equal(["rustdesk"], live.PassThroughWindows);
+    }
+
+    [Theory]
+    [InlineData("rustdesk.exe", true)]
+    [InlineData("RustDesk", true)]
+    [InlineData(@"C:\Program Files\RustDesk\RustDesk.exe", true)]
+    [InlineData("BkRemote.exe", true)]
+    [InlineData("bkremote-helper.exe", false)]
+    [InlineData("notepad.exe", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void PassThroughList_MatchesByProgramName(string? name, bool expected) =>
+        Assert.Equal(expected, WindowPassThrough.Matches(["rustdesk", "BkRemote.exe"], name));
+
+    [Fact]
+    public void PassThroughList_NormalizesDuplicatesBlanksAndLimit()
+    {
+        var kept = WindowPassThrough.Normalize(["  rustdesk.exe  ", "", "RustDesk", "game", null, "GAME.exe"]);
+
+        Assert.Equal(["rustdesk.exe", "game"], kept);
+        Assert.Equal(WindowPassThrough.Max,
+            WindowPassThrough.Normalize(Enumerable.Range(1, WindowPassThrough.Max * 3).Select(i => $"p{i}.exe")).Count);
+    }
+
+    [Fact]
+    public void PassThroughList_ReportsDuplicatesAndOverlapWithModeRules()
+    {
+        var rules = new[]
+        {
+            new WindowRule("wow.exe", WindowMode.English),
+            new WindowRule("chrome.exe", WindowMode.English),
+            new WindowRule("notepad.exe", WindowMode.Chinese),
+        };
+        var pass = new[] { "Wow", "rustdesk.exe", "RUSTDESK" };
+
+        Assert.Equal(["RUSTDESK"], WindowPassThrough.Duplicates(pass));
+        Assert.Equal(["wow.exe"], WindowPassThrough.Overlap(rules, pass));
     }
 
     [Theory]

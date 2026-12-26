@@ -35,9 +35,10 @@ public static class WindowModeInfo
 }
 
 /// <summary>
-/// 「按程序定档」规则表的一行：程序名 + 它获得焦点时要用的档位，外加一个「整窗放行」开关。
+/// 「按程序定档」规则表的一行：程序名 + 它获得焦点时要用的档位。
 /// 程序名只认文件名，写成 <c>qq</c>、<c>QQ.exe</c> 或者整条路径都算同一个，大小写无所谓。
-/// 勾了整窗放行，档位那一列就不起作用：那个窗口里钩子一个键都不碰。
+/// <see cref="PassThrough"/> 是旧版混在规则表里的「整窗放行」开关，只为读旧文件、认旧记号保留；
+/// 新配置里整窗放行单独存在 <see cref="WindowPassThrough"/> 的名单里，不再占规则表的一行。
 /// </summary>
 public sealed record WindowRule(string Name, WindowMode Mode, bool PassThrough = false)
 {

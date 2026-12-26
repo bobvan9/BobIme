@@ -156,9 +156,10 @@
 
 ## 按程序定档
 
-设置里一张规则表 `WindowRules`，一行一个程序，三列：程序名、档位（英文档 / 中文档）、整窗放行。
+设置里分两张互不相干的名单：「按程序定档」的规则表 `WindowRules`，一行一个程序，两列：程序名、默认档位（英文档 / 中文档）；
+以及「整窗放行」的程序名单 `PassThroughWindows`，只存程序名，界面单独占一页。
 中文档只把中文模式打开，码表档仍旧用当前那一档——`ActiveSource` 在英文档期间没被动过，
-所以顶回中文就是回到用户自己那套五笔/拼音/混合。表里没有的窗口不插手。
+所以顶回中文就是回到用户自己那套五笔/拼音/混合。两张名单里都没有的窗口不插手。
 
 - 换前台窗口用 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 听，不轮询：切窗口不多，但每次都得当场办完，
   晚了的话用户敲下的第一个字母已经进了候选窗。回调跑在自家消息循环上（`WINEVENT_OUTOFCONTEXT`），
@@ -166,12 +167,15 @@
 - 进程名取 `GetWindowThreadProcessId` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` →
   `QueryFullProcessImageNameW`（`WindowInfo.ExeName`）。以管理员权限运行的程序读不到路径，
   那种窗口本来也收不到钩子的按键（UIPI），规则表对它们同样无从生效。
-- 比对和整理都在 `WindowRule`：程序名只认文件名、忽略扩展名与大小写、两边都去空白，所以填 `wow`、
-  `Wow.exe`、贴进来的完整路径算同一个；`Normalize` 顺手去重并截到 `Max`（32）条，
-  `Duplicates` 单独给设置界面用——保存时撞车要提示，不能悄悄丢掉后一条。
-  存文件的短记号是 `程序名:档位`，放行再缀 `+pass`（省略档位的 `wow+pass` 同样认）。
-  旧文件没有这个后缀，`Parse` 按未放行处理，不需要迁移。
-- 勾选整窗放行的行走另一条路：不参与档位判断，只把前台闸门置成 `ForegroundGate.PassThrough`。
+- 比对和整理都在 `WindowRule`（放行名单在 `WindowPassThrough`，共用 `WindowRule.Key`）：程序名只认文件名、
+  忽略扩展名与大小写、两边都去空白，所以填 `wow`、`Wow.exe`、贴进来的完整路径算同一个；
+  两张名单各自的 `Normalize` 顺手去重并截到 `Max`（32）条，`Duplicates` 单独给设置界面用——保存时撞车要提示，
+  不能悄悄丢掉后一条；`WindowPassThrough.Overlap` 还拦同一个程序同时出现在定档表和放行名单里。
+  规则表存文件的短记号是 `程序名:档位`，放行名单是纯程序名数组（JSON 键 `passThroughWindows`）。
+  旧版把整窗放行混在规则表里（`程序名:档位+pass` / `wow+pass`），`WindowRule.Parse` 仍认这些旧记号，
+  `AppSettings.Normalized` 把带 `+pass` 的条目迁到 `PassThroughWindows` 并从 `WindowRules` 里去掉，所以读旧配置不用手工改。
+- 放行名单里的程序走另一条路：不参与档位判断，只把前台闸门置成 `ForegroundGate.PassThrough`。
+  `ApplyForeground` 先查放行名单（`WindowPassThrough.Matches`），再查定档规则表（`WindowRule.Find`），最后才是远程控制查看窗口的自动放行。
   闸门位于 `OnKeyDown` / `OnTapKey` 最前面，早于三条切换键的比对——放在后面等于仍把切换键吞掉再交还，
   程序照样收不到；单敲切档（`OnTap`）在整窗放行、看不见的前台、非文本焦点下同样不响。
   前台对按键的处置统一成一个四态枚举 `ForegroundGate`（`Compose` / `PassThrough` / `Hidden` / `NonText`），
@@ -182,10 +186,14 @@
   档位不做替换：用户进入之前是什么档，出来还是什么档。
   这项针对自行占用 `Ctrl+Space`、单敲 Shift 的程序；与「英文档」的区别是英文档仍旧会吞掉这两个键。
   保存设置后用 `GetForegroundWindow()` 重算一次（`ApplySettings`），改表不必等下一次切窗口。
-- **远程控制查看窗口自动整窗放行**（`RemoteViewer.IsViewer`，2026-12-20）：`ApplyForeground` 在规则表整窗放行之后、
+- **远程控制查看窗口自动整窗放行**（`RemoteViewer.IsViewer`，2026-12-20）：`ApplyForeground` 在放行名单整窗放行之后、
   语义闸门之前多问一句——`rule is null && RemoteViewer.IsViewer(exeName)` 就 `EnterBlocked(PassThrough)`、
   `_gateArmed = false`，日志「远程控制窗口自动放行，闸=整窗放行」。名单（`WindowRule.Key` 折算过的程序名）：
-  rustdesk、todesk、anydesk、sunloginclient（向日葵）、teamviewer、vncviewer、tvnviewer、moonlight、parsecd。
+  rustdesk、bkremote、todesk、anydesk、sunloginclient（向日葵）、teamviewer、vncviewer、tvnviewer、moonlight、parsecd。
+  `bkremote` 是 BkCad 内置的远程协助客户端：BkCad 用的是改名后的 RustDesk 1.5.5（`BkRemote.exe`），
+  由 `BkCad.App/Remote/RemoteSessionHost` 拉起独立顶层会话窗（主窗类 `FLUTTER_RUNNER_WIN32_WINDOW`、标题带 `BkRemote`，会话窗类 `RustdeskMultiWindow`），
+  并不嵌进 `BkCad.exe`；所以 BobIme 看到的前台进程是 `BkRemote.exe` 而不是 `rustdesk.exe`／`BkCad.exe`。
+  它在 UIA 里和 RustDesk 一样只报 Flutter Pane，不自动放行就仍会在控制端组码吞键。
   为什么要有这条：坐在 A 机用 RustDesk 看/控 B 机时，A 机的前台是 RustDesk 的查看窗（`rustdesk.exe`，
   Flutter 的 `FLUTTER_RUNNER_WIN32_WINDOW`）；它在 UIA 里焦点元素只报 Pane（50033）、没有 TextPattern，
   `FocusGate` 把 Pane 归在放行里，A 机的 BobIme 于是进组码——敲的字母被 A 机截走组码，根本发不到 B 机，
@@ -195,11 +203,12 @@
   22:00:31 与 22:02:03 紧跟 `焦点判定 放行（控件类型 50033，0 ms）→ 闸=组码`。往 B 机发的键照旧走注入钩子
   （1.1.17 起照收 `LLKHF_INJECTED`），B 机的 BobIme 正常组码、候选贴在 B 机光标旁（远程画面里看得见）。
   整窗放行后控制端连单敲切档也不响（闸≠组码被拦），只有被控端的输入法跟着切，两边不再一起跳档。
-  规则表里给该程序单独写了规则时以表为准（`rule is not null` 不走自动放行；想覆盖成 `rustdesk.exe:chinese+pass` 或去掉放行都行）。
+  在「按程序定档」表里给该程序单独写了规则时以定档规则为准（`rule is not null` 不走自动放行；想在远程控制窗口里打字就把它加进定档表，想显式放行就加进「整窗放行」名单）。
   `mstsc.exe` / `msrdc.exe` 故意不在名单：RDP 客户端自己转发本地输入法的组码上屏，放行反而在没装中文输入法的机器上打不了中文。
-  单测 `SettingsTests` 新增 17 条（`RemoteControlViewers_AreRecognised` / `OtherPrograms_AreNotRemoteViewers`），**708 测试通过**。
+  相关单测见 `SettingsTests` 的 `RemoteControlViewers_AreRecognised` / `OtherPrograms_AreNotRemoteViewers`。
 - 目标档在 `ModeOnTarget`：查表拿到那一条的档位，英文档给 `InputMode.English`，中文档给「中文模式开着、
-  码表档原样」，表里没有就返回 `null` 不插手。一个程序在表里只有一条，所以不存在两张名单那种谁说了算的问题。
+  码表档原样」，表里没有就返回 `null` 不插手。一个程序在定档表里只有一条；运行时先看放行名单再看定档表，
+  同一个程序同时出现在两张名单里时放行优先，设置界面保存时会直接拦下不让并存。
 - 表里的程序获得焦点：`ModeOnFocus.ShouldApply` 决定要不要切——不在目标档、而且这个窗口不是刚才顶过档的那一个才切。
   切之前用 `_held ??= CurrentMode` 记下用户自己那一档（只在第一次顶档时记，表里两个程序来回切不能被上一个窗口顶的档盖掉）、
   把顶上来的那档记进 `_forced`、把窗口句柄记进 `_forcedWindow`。
@@ -433,10 +442,10 @@
   切换键没绑定（`IsNone`）时轮询不动。
 - **快照内容**（`CollectStuckSnapshot`，每行一条、缩进）：
   版本 / 系统 / PID / 已运行分钟；控制器（启用、中文模式、挂的码表、是否组码中、编码**长度**、候选**数**、页码）；
-  键位（四个绑定写 `KeyBinding.Token`、单敲切英文是否提交编码、语音开关与会话中、规则表条数）；
+  键位（四个绑定写 `KeyBinding.Token`、单敲切英文是否提交编码、语音开关与会话中、定档规则条数、放行名单条数）；
   闸门（`GateName`、语义闸门装没装、`_foregroundSerial`、焦点询问悬了多久）；
   上次焦点判定（`DescribeAnswer`、代数、多久以前——代数对不上当前 `_foregroundSerial` 说明已过时）；
-  档位记账（`_held` / `_forced` / 顶着的窗口）；此刻前台（`WindowInfo.Describe`、看不见的判据、命中的规则 `Token`、最近用户前台）；
+  档位记账（`_held` / `_forced` / 顶着的窗口）；此刻前台（`WindowInfo.Describe`、看不见的判据、命中的定档规则 `Token`、是否命中放行名单、最近用户前台）；
   候选窗可见否；最近一次按键（`NoteKey` 记的处置路径 + 吞键 / 上屏 / 组码中三个标志，见下）；
   物理修饰键（`GetAsyncKeyState` 读左右 Shift/Ctrl/Alt/Win）和 CapsLock；`_hook.DescribeState` 五行：
   钩子装没装、切档键、单敲已备好、重入、放行窗口；修饰键账本对照（`InputDiagnostics.DescribeModifierLedger`：
@@ -461,23 +470,23 @@
 
 - 界面拿到的是 `Clone()` 出来的副本：「保存」才回写并落盘，「取消」或直接关窗口就丢掉；
   「恢复默认」只是把控件填成 `new AppSettings()`，还得再点一次保存。
-- 界面分七页（`TabControl`：常规 / 候选 / 词序 / 按程序定档 / 语音 / 说明 / 关于）。`BeginPage(标题)` 开一页、挂一个
+- 界面分八页（`TabControl`：常规 / 候选 / 词序 / 按程序定档 / 整窗放行 / 语音 / 说明 / 关于）。`BeginPage(标题)` 开一页、挂一个
   `TabPage` 并换上一张新的两列表 `_outer`；`BeginBlock(折行宽度, 标题)` 开一块（块内仍旧是左标签、右控件两列），
   `Flush()` 把攒下的块并排摆成一行，只攒了一块就跨两列。各页并排的是常规页的「启动档位 | 快捷键」「符号面板 | 配置文件」、
-  语音页的「语音输入 | 豆包语音识别」；候选、词序、按程序定档三页的块各占一整行。
+  语音页的「语音输入 | 豆包语音识别」；候选、词序、按程序定档、整窗放行四页的块各占一整行。
   「保存 / 取消 / 恢复默认」排在页签外面下方的 `root` 里，不跟着页面滚。说明文字按所在那一档折行宽度封顶
   （`BlockNoteWrap` 560 / `WideNoteWrap` 1160），窗口宽度由宽的那几块管着，不会跟着最长的一句往宽里撑。
   构造末尾对每页各量一次 `PreferredSize`，宽高取最大那页再加 `PageSlack`（12 像素：实际排版比量出来的会多几像素，
   贴着边会冒出一条没用的滚动条）；`TabControl` 边框和页签条吃掉多少宽高靠一次临时尺寸量差值，所有页同一个尺寸，
   切页时窗口不跳。装不进工作区就夹住页签区高度、让 `TabPage.AutoScroll` 自己滚。
   最后两页「说明」「关于」不走 `BeginPage`：`InfoTab(标题, 控件)` 把 `InfoPages.NewBox(_bodyFont)`（铺满页签的只读 `RichTextBox`）
-  挂进 `TabPage`，`InfoPages.Fill(...)` 排版；它们不进 `_pageGrids`，窗口大小仍由前五页定。
+  挂进 `TabPage`，`InfoPages.Fill(...)` 排版；它们不进 `_pageGrids`，窗口大小仍由前六个设置页定。
   「关于」页的链接回调是 `OnAboutLink`。说明和关于原来是托盘菜单里的「说明」「关于」两个独立窗口（`TextDialog`），现在托盘只剩「设置…」「退出」。
 - 导出走 `Save(path)`，写的是 `ReadDraft()`，也就是界面上这一份，没点保存的改动一起带走；
   导入走 `TryLoadFrom(path)`，值先 `WriteControls` 铺到控件上，仍要点「保存」才落盘。
   读文件有两条路，别混：`Load` 是给常驻进程兜底的，坏文件静默回默认值；
   `TryLoadFrom` 给导入用，读不到、JSON 坏了、或者压根不是这份配置都返回 false，界面才说得出「这个文件不对」。
-  认身份靠文本里出现几个只有我们才写的属性名之一（`startupMode`、`windowRules`……），
+  认身份靠文本里出现几个只有我们才写的属性名之一（`startupMode`、`windowRules`、`passThroughWindows`……），
   因为随便一份 json 都能反序列化成「全是默认值的那一份」；手改的精简文件只留几项也算过。
 - 启动输入档和启动标点档只在 `Program` 起 `ApplyStartupMode` 时读一次，改了要重启才见效；
   其余几项保存后当场接上——`ImeController.Settings` 整个换掉，下一次按键就走新键位。
@@ -522,13 +531,14 @@
   给 `CandidateForm` 这类 Form 派生类新增 public 属性要加
   `[DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]`，否则 WinForms 源生成器报
   **error WFO1000**，构建直接失败。
-- 「按程序定档」是一张表格（程序名、档位下拉、整窗放行勾选）：「添加一行」插入空白行，
-  「填成一条规则」取打开设置之前那个前台程序的文件名（读不到就置灰），删行走「删除一行」按钮
-  （跟着 `CurrentRow` 走，点按钮时焦点已经离开表格也不要紧），选中一行按 Del 是同一件事。
-  勾选整窗放行后，同一行的档位格置为只读并改灰字，避免出现自相矛盾的组合。
-  勾选格走 `CurrentCellDirtyStateChanged` 当场提交，值才立刻落到行上；程序化填表不触发
-  `CellValueChanged`，因此 `AppendRule` 与 `WriteRules` 各自补刷一次灰度。
-  换档的判定见「按程序定档」。表读回的是 `Clone()` 里另起的列表，界面里删一条不会当场改掉正在生效的那份。
+- 「按程序定档」和「整窗放行」分成两页、各用一张独立表格和一份独立名单（`WindowRules` / `PassThroughWindows`），
+  不再混成同一张表的三列：前者两列（程序名、默认档位下拉），后者只有一列程序名。两页都配说明文字，写明各自管什么、区别在哪。
+  「添加一行」插入空白行，「填成一条规则」（放行页写作「填入放行名单」）取打开设置之前那个前台程序的文件名
+  （读不到就置灰），删行走「删除一行」按钮（跟着 `CurrentRow` 走，点按钮时焦点已经离开表格也不要紧），
+  选中一行按 Del 是同一件事。保存时分别拦两张表内部的重复项，以及同一个程序同时出现在两页的跨页撞车
+  （整窗放行完全不处理按键，和自动定档不能并存）；拦截在 `ReadDraft()` 归一化之前做，免得重复项被悄悄丢掉。
+  旧配置里带 `+pass` 的条目在 `Normalized` 迁到放行名单，`WriteControls` / `WriteRules` 兜底拆开，不会再显示在定档表里。
+  换档、放行的运行时判定见「按程序定档」。两张表读回的都是 `Clone()` 里另起的列表，界面里删一条不会当场改掉正在生效的那份。
 - 「五笔词序」「拼音词序」两块各是一个 `WordOrderPanel`：规则一览（编码 + 词序两列，只读）、「编码」录入框、
   候选次序列表（上移 / 下移 / 清除规则）。两块只差一个 `CandidateSource`，各查各的码表、各存各的规则；
   编码框改动重列候选，选一览里的一行把它的编码填进框里。草稿分别攒在两个面板里，
@@ -883,8 +893,8 @@ src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe         
   左上角弹出输入框，无法在本页面输入」。被控端（本机）没坏：这段时间的日志里注入键照常进钩子、Qoder CN 焦点判定
   「放行（带 TextPattern）」、06:24:23 还在「单敲切档 → 中文」。坏的是控制端那台的 BobIme：RustDesk 查看窗
   （Flutter）被语义闸门放行成组码，字母在控制端就被吃了（机理和日志证据见「按程序定档」的「远程控制查看窗口自动
-  整窗放行」）。修法即那条自动整窗放行；1.1.30 上临时绕过：在控制端 BobIme 的规则表里加一行 `rustdesk.exe`
-  并勾「整窗放行」。
+  整窗放行」）。修法即那条自动整窗放行；1.1.30 上临时绕过：在控制端 BobIme 的「整窗放行」页登记 `rustdesk.exe`
+  （当时旧界面是在规则表里加一行 `rustdesk.exe` 并勾「整窗放行」）。
 - 低级钩子被系统静默摘掉的风险仍在（回调超 `LowLevelHooksTimeout` 就摘，应用收不到通知，
   托盘还亮着中文却只能打英文）：跨进程 UIA 光标查询已挪出 UI 线程并加 80 ms 超时（见「候选窗定位」），
   UI 线程上新加的同步跨进程调用同样得守住这个预算，否则还会复发。

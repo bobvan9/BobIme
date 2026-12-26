@@ -438,13 +438,19 @@ public sealed class AppSettings
     public bool TrayDoubleClickOpensSymbols { get; set; }
 
     /// <summary>
-    /// 「按程序定档」规则表：程序获得焦点时先切到哪一档，空表等于没这个功能。
+    /// 「按程序定档」规则表（中英文默认窗口）：程序获得焦点时先切到哪一档，空表等于没这个功能。
     /// 中文档只把中文模式打开，码表档仍旧用当前那一档。
-    /// 勾了整窗放行的那一条不切档：那个程序在前台时键盘钩子一个键都不碰，留给占用切换快捷键的游戏。
-    /// 存成 <c>"wow.exe:english"</c> 这种短记号，放行再缀一个 <c>+pass</c>；
+    /// 存成 <c>"wow.exe:english"</c> 这种短记号；旧版混在里面的 <c>+pass</c> 项在 <see cref="Normalized"/> 里迁到 <see cref="PassThroughWindows"/>。
     /// 比对范围和条数上限见 <see cref="WindowRule.Normalize"/>。
     /// </summary>
     public List<WindowRule> WindowRules { get; set; } = [];
+
+    /// <summary>
+    /// 「整窗放行」名单：这些程序在前台时 Bob 五笔一个键都不碰，不组码、不弹候选、不响应快捷键，按键原样交给程序。
+    /// 和 <see cref="WindowRules"/> 是两回事：那边只自动切档，这边完全不处理按键，所以拆成两页、分开存。
+    /// 程序名只认文件名，大小写无所谓；条数上限和去重见 <see cref="WindowPassThrough.Normalize"/>。
+    /// </summary>
+    public List<string> PassThroughWindows { get; set; } = [];
 
     /// <summary>
     /// 五笔那一套词序规则：某个编码的候选按这里给的次序先出，没列出的照词库原本的次序排在后面，
@@ -484,6 +490,7 @@ public sealed class AppSettings
         TrayDoubleClickOpensSymbols = TrayDoubleClickOpensSymbols,
         // 名单要是共享同一个列表，设置界面里删一条就会当场改掉正在生效的那份。
         WindowRules = [.. WindowRules],
+        PassThroughWindows = [.. PassThroughWindows],
         WordOrders = [.. WordOrders],
         PinyinWordOrders = [.. PinyinWordOrders],
     };
@@ -536,7 +543,7 @@ public sealed class AppSettings
 
         // 随便一份 json 都能反序列化成「全是默认值的那一份」，先认一个只有我们才写的属性名。
         // 手改的精简文件只会留几项，所以任意一项对上就算这份配置。
-        string[] markers = ["startupMode", "chinesePunctuation", "englishToggle", "windowRules", "wordOrders"];
+        string[] markers = ["startupMode", "chinesePunctuation", "englishToggle", "windowRules", "passThroughWindows", "wordOrders"];
         if (!markers.Any(marker => text.Contains(marker, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
@@ -588,7 +595,11 @@ public sealed class AppSettings
             ? DefaultVoiceResourceId
             : VoiceResourceId.Trim();
 
-        WindowRules = [.. WindowRule.Normalize(WindowRules)];
+        // 旧版把整窗放行混在规则表里（带 +pass 后缀），读到就迁到独立名单，规则表只留定档条目。
+        var rules = WindowRule.Normalize(WindowRules);
+        PassThroughWindows = WindowPassThrough.Normalize(
+            (PassThroughWindows ?? []).Concat(rules.Where(rule => rule.PassThrough).Select(rule => rule.Name)));
+        WindowRules = [.. rules.Where(rule => !rule.PassThrough)];
         WordOrders = [.. WordOrder.Normalize(WordOrders)];
         PinyinWordOrders = [.. WordOrder.Normalize(PinyinWordOrders)];
         return this;
