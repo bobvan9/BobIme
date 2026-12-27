@@ -126,6 +126,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
     private nint _lastUserForeground;
     private SymbolForm? _symbols;
+    private int _symbolHideSerial;
     private SettingsForm? _settingsForm;
     private readonly Icon _iconChinese;
     private readonly Icon _iconEnglish;
@@ -217,7 +218,13 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 启动档要在菜单和托盘都建好之后再挑，SyncStatus 才有东西可以点亮。
         ApplyStartupMode(_settings.StartupMode);
 
-        _hook = new LowLevelKeyboardHook { OnKeyDown = OnKeyDown, OnKeyUp = OnKeyUp, OnTap = OnTapKey };
+        _hook = new LowLevelKeyboardHook
+        {
+            OnKeyDown = OnKeyDown,
+            OnKeyUp = OnKeyUp,
+            OnTap = OnTapKey,
+            OnMouseDown = OnGlobalMouseDown,
+        };
         _hook.TapKey = TapKeyOf(_settings.EnglishToggle);
         _hook.DeferAlt = ShouldDeferAlt;
         _hook.DeferAltWithShift = ShouldDeferAltWithShift;
@@ -1141,8 +1148,27 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private void ShowSymbols()
     {
         _candidates.HideComposition();
+        _symbolHideSerial++;
         _symbols ??= new SymbolForm();
         _symbols.ShowAt(_settings.SymbolPanelPlacement);
+    }
+
+    /// <summary>点符号面板外（包括桌面空白处）就收起；面板不激活，没有失活事件可等。</summary>
+    private void OnGlobalMouseDown(int x, int y)
+    {
+        if (_symbols is not { Visible: true } symbols || symbols.Bounds.Contains(x, y))
+        {
+            return;
+        }
+
+        var serial = ++_symbolHideSerial;
+        Post(() =>
+        {
+            if (serial == _symbolHideSerial && _symbols is { Visible: true })
+            {
+                _symbols.Hide();
+            }
+        });
     }
 
     /// <summary>

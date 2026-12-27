@@ -76,6 +76,12 @@ internal sealed class LowLevelKeyboardHook : IDisposable
     public Action? OnTap { get; init; }
 
     /// <summary>
+    /// 全局鼠标按键按下回调（左/右/中/X1/X2），参数是屏幕坐标。
+    /// 回调跑在钩子线程，只做轻量判断，要动窗口就自己投递回消息循环。
+    /// </summary>
+    public Action<int, int>? OnMouseDown { get; init; }
+
+    /// <summary>
     /// 抬起回调，给语音的「按住说话」判松手。吞过 keydown 的键也照样回调（放在吞 keyup 的早退之前），
     /// 否则一个被我们吃掉的触发键抬起时，按住说话就等不到结束信号了。
     /// </summary>
@@ -323,21 +329,40 @@ internal sealed class LowLevelKeyboardHook : IDisposable
 
     internal nint MouseProc(int nCode, nint wParam, nint lParam)
     {
-        if (nCode >= 0
-            && _altState is AltDeferState.Pending or AltDeferState.Claimed
-            && IsMouseReplayTrigger((int)wParam)
-            && !Capturing())
+        if (nCode >= 0)
         {
-            // Alt 还扣着时点了鼠标：Alt+点击/滚轮要照常生效，先把 Alt 补到鼠标事件前面。
-            ReleaseDeferredAlt();
+            var message = (int)wParam;
+            if (_altState is AltDeferState.Pending or AltDeferState.Claimed
+                && IsMouseReplayTrigger(message)
+                && !Capturing())
+            {
+                // Alt 还扣着时点了鼠标：Alt+点击/滚轮要照常生效，先把 Alt 补到鼠标事件前面。
+                ReleaseDeferredAlt();
+            }
+
+            if (IsMouseButtonDown(message) && OnMouseDown is { } onMouseDown && lParam != 0)
+            {
+                try
+                {
+                    var info = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
+                    onMouseDown(info.pt.X, info.pt.Y);
+                }
+                catch
+                {
+                    // 钩子回调不能把异常抛给系统；一次解析失败不该拦住后面的鼠标事件。
+                }
+            }
         }
 
         return Native.CallNextHookEx(_mouseHandle, nCode, wParam, lParam);
     }
 
+    private static bool IsMouseButtonDown(int message) =>
+        message is Native.WM_LBUTTONDOWN or Native.WM_RBUTTONDOWN
+            or Native.WM_MBUTTONDOWN or Native.WM_XBUTTONDOWN;
+
     private static bool IsMouseReplayTrigger(int message) =>
-        message is Native.WM_LBUTTONDOWN or Native.WM_RBUTTONDOWN or Native.WM_MBUTTONDOWN
-            or Native.WM_XBUTTONDOWN or Native.WM_MOUSEWHEEL or Native.WM_MOUSEHWHEEL;
+        IsMouseButtonDown(message) || message is Native.WM_MOUSEWHEEL or Native.WM_MOUSEHWHEEL;
 
     private bool HandleAltKeyUp(uint vk, bool deliverBare)
     {

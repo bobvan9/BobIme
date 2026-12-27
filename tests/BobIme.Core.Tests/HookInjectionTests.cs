@@ -36,6 +36,22 @@ public class HookInjectionTests
         Fire(hook, vk, 0, flags: 0,
             message: up ? Native.WM_KEYUP : Native.WM_KEYDOWN, scan: scan);
 
+    private static nint Mouse(
+        LowLevelKeyboardHook hook, int message, int x = 0, int y = 0)
+    {
+        var raw = new Native.MSLLHOOKSTRUCT { pt = new Native.POINT { X = x, Y = y } };
+        var memory = Marshal.AllocHGlobal(Marshal.SizeOf<Native.MSLLHOOKSTRUCT>());
+        try
+        {
+            Marshal.StructureToPtr(raw, memory, false);
+            return hook.MouseProc(0, message, memory);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(memory);
+        }
+    }
+
     [Fact]
     public void Own_text_insertion_events_carry_the_self_tag_and_keep_unicode_flags()
     {
@@ -327,6 +343,25 @@ public class HookInjectionTests
         Assert.Equal([(LAlt, 0x38u, true)], replay);
         Assert.Equal(0, Physical(hook, LAlt, 0x38, up: true));
         Assert.Single(replay);
+    }
+
+    [Fact]
+    public void Mouse_button_down_reports_screen_position_but_wheel_and_missing_payload_do_not()
+    {
+        var clicks = new List<(int X, int Y)>();
+        var hook = new LowLevelKeyboardHook
+        {
+            OnKeyDown = _ => false,
+            OnMouseDown = (x, y) => clicks.Add((x, y)),
+        };
+
+        Assert.Equal(0, Mouse(hook, Native.WM_LBUTTONDOWN, 120, 80));
+        Assert.Equal(0, Mouse(hook, Native.WM_RBUTTONDOWN, -20, 40));
+        Assert.Equal(0, Mouse(hook, Native.WM_XBUTTONDOWN, 5, 6));
+        Assert.Equal(0, Mouse(hook, Native.WM_MOUSEWHEEL, 300, 300));
+        Assert.Equal(0, hook.MouseProc(0, Native.WM_LBUTTONDOWN, 0));
+
+        Assert.Equal([(120, 80), (-20, 40), (5, 6)], clicks);
     }
 
     [Fact]
