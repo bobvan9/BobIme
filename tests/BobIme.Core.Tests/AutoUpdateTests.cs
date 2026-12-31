@@ -117,6 +117,50 @@ public class AutoUpdateTests
         Assert.Contains("<Date>2026-12-25T01:30:00</Date>", xml);
     }
 
+    [Fact]
+    public void ChooseResult_TakesTheSourceThatBringsAnInstaller()
+    {
+        // 国内更新点读到新版但没给可校验的安装包时，自动更新用不了；这时候要看 GitHub 有没有。
+        var bare = Newer(installer: null);
+        var usable = Newer(installer: new ReleaseAsset(
+            "BobIme-Setup-1.1.37.exe", UpdateChecker.GitHubDownloadPrefix + "v1.1.37/BobIme-Setup-1.1.37.exe", AbcSha256, 100));
+
+        Assert.Same(usable, UpdateChecker.ChooseResult(bare, usable, "1.1.36", "", ""));
+        Assert.Same(usable, UpdateChecker.ChooseResult(null, usable, "1.1.36", "国内更新点回了 404。", ""));
+    }
+
+    [Fact]
+    public void ChooseResult_StillReportsANewerVersionNothingCanInstall()
+    {
+        // 两边都只给得出版本号：照实说「有新版」，别退化成「查更新失败」。
+        var mirror = Newer(installer: null);
+        var github = Newer(installer: null);
+
+        Assert.Same(mirror, UpdateChecker.ChooseResult(mirror, github, "1.1.36", "", ""));
+        Assert.Same(github, UpdateChecker.ChooseResult(null, github, "1.1.36", "", ""));
+    }
+
+    [Fact]
+    public void ChooseResult_UpToDateNeedsNoInstaller()
+    {
+        var upToDate = new UpdateChecker.Result(UpdateState.UpToDate, "1.1.36", "1.1.36", "https://app.bkerp.cn/bobime/", "");
+
+        Assert.Same(upToDate, UpdateChecker.ChooseResult(upToDate, null, "1.1.36", "", ""));
+    }
+
+    [Fact]
+    public void ChooseResult_NothingFromAnywhere_FailsWithBothReasons()
+    {
+        var result = UpdateChecker.ChooseResult(null, null, "1.1.36", "国内更新点回了 503。", "GitHub请求失败：超时。");
+
+        Assert.Equal(UpdateState.Failed, result.State);
+        Assert.Contains("国内更新点回了 503。", result.Detail);
+        Assert.Contains("GitHub请求失败：超时。", result.Detail);
+    }
+
+    private static UpdateChecker.Result Newer(ReleaseAsset? installer) =>
+        new(UpdateState.Newer, "1.1.36", "1.1.37", "https://app.bkerp.cn/bobime/", "") { Installer = installer };
+
     private static string TempDir()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"bobime-update-{Guid.NewGuid():N}");

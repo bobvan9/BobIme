@@ -114,6 +114,8 @@
 
 - **只跳过自家注入事件**：上屏走 `TextInserter.SendText`（`SendInput` 的 Unicode 事件），
   每个事件的 `dwExtraInfo` 打着 `Native.SelfInjectedTag`（`0x424F4249`，ASCII `BOBI`）。
+  `SendInput` 的返回值是系统真正收下的事件数，少于要送的条数就写一行 `上屏被拦` 进 `input.log`
+  （被 UIPI 或注入防护挡住时只收走一部分，以前不看返回值，用户看到的就是「字没了也没有解释」）。
   钩子回调里 `raw.dwExtraInfo == SelfInjectedTag` 的事件原样放行、不过 `OnKeyDown` / `OnKeyUp`，
   否则自己送出的字会被钩子当按键再吃一遍。
 - **不能见 `LLKHF_INJECTED` 就跳**：RustDesk 这类远程控制软件转发的键盘、辅助工具注入的按键全带注入位。
@@ -353,7 +355,8 @@
   席位和 `khlg` 的席位搅在一起，谁也说不清结果。
 - 混输时两张表各查各的，`ImeEngine.Query` 把两串合成一页流之后，`OrderAcrossSources` 再对合并结果各走一次 `Apply`：
   每次只认自己那一侧来的候选（`Source` 相同、编码相同才动），所以拼音置顶的词才会排到五笔那一串前面，五笔的规则也碰不到拼音的候选。
-  没挂规则时这一步整个跳过，合流的配额照旧。
+  没挂规则时这一步整个跳过，合流的配额照旧；只有一套码表（单档）时也整个跳过——
+  码表自己查的时候已经按本表规则排过，合流之后还是同一条流，再排一遍是纯重复劳动。
 - 规则按来源两套并行：`ImeEngine.WubiWordOrders` 只下发给五笔码表，`PinyinWordOrders` 只下发给拼音码表，
   `ImeController` 透传，`Program.ApplySettings` 保存后两边各推一次，所以改完不用重启，词库文件也不动。
   `ImeEngine.Peek(code, source)` 是给设置界面用的只读查询，不碰组码缓冲，也只查 `source` 那一侧的码表和码长上限，
@@ -478,6 +481,11 @@
 
 - 界面拿到的是 `Clone()` 出来的副本：「保存」才回写并落盘，「取消」或直接关窗口就丢掉；
   「恢复默认」只是把控件填成 `new AppSettings()`，还得再点一次保存。
+  `Clone` 走 `MemberwiseClone` 再另起四个列表，不逐项手抄：手抄那份每加一个设置项都要记得补一行，
+  漏掉的表现是「设置页改了不生效」而且没有任何测试会红。现在由 `Clone_CopiesEverySettablePropertyAndNobodyElseSharesAList`
+  用反射把每个可写属性都比一遍，新增属性忘了带过就会红。
+- 落盘是**先写 `settings.json.tmp` 再 `File.Move` 覆盖**，不是直接往正式文件里写：写到一半断电或磁盘满就只剩半截 JSON，
+  `Load` 读到坏文件静默退回默认值，用户看到的是「所有设置突然全丢了」而原文件已经被覆盖。换不上去时正式文件仍是上一份完整配置。
 - 界面分八页（`TabControl`：常规 / 候选 / 词序 / 按程序定档 / 整窗放行 / 语音 / 说明 / 关于）。`BeginPage(标题)` 开一页、挂一个
   `TabPage` 并换上一张新的两列表 `_outer`；`BeginBlock(折行宽度, 标题)` 开一块（块内仍旧是左标签、右控件两列），
   `Flush()` 把攒下的块并排摆成一行，只攒了一块就跨两列。各页并排的是常规页的「启动档位 | 快捷键」「符号面板 | 配置文件」、
@@ -514,7 +522,8 @@
 - 两个功能绑到同一个键时 `FindToggleConflict()` 拦下保存：中英切换、标点切换、停用热键和启用中的语音触发键撞车，一个键就同时做两件事。
   语音没启用时它名下的键不参与查重。
 - 「语音」页的「语音输入」「豆包语音识别」两块：开关、触发键、触发方式（按住 / 按一下）、出字方式（整句 / 边说边出）、语义顺滑、「麦克风」行的测试麦克风、API Key、资源 ID。
-  「启用语音输入」受 `VoiceAvailability.BlockReason(hasMicrophone, apiKey)` 管：本机没有麦克风（`MicrophoneCapture.HasDevice` = `waveInGetNumDevs() > 0`）或 API Key 空着，
+  「启用语音输入」受 `VoiceAvailability.BlockReason(hasMicrophone, apiKey)` 管：本机没有麦克风（`MicrophoneCapture.HasDevice` = `waveInGetNumDevs() > 0`，结果缓存 3 秒——
+  每按一个键刷状态都要问一遍，插拔麦克风差这几秒看不出来）或 API Key 空着，
   `RefreshVoiceGate` 就把勾去掉、勾选框置灰，下面 `_voiceGateHint` 红字写明缺什么（两种都缺时两句并一句）；`_voiceApiKey.TextChanged` 边填边判，填上马上能勾。
   构造末尾先把 `_voiceApiKey.Text` 填上再 `WriteControls`（`WriteControls` 末尾也调 `RefreshVoiceGate`），
   免得先铺勾选状态时 Key 还没进框、被误判成没填。保存时不再单查语音 Key（勾不上就带不出 true）。
@@ -609,7 +618,7 @@
 挡着时把已经打开的 `VoiceEnabled` 收回、调 `_voice.Configure` 并写回配置，插上麦克风或重新填好 Key 后恢复可选；
 `VoiceInputManager.Configure` 里 `_enabled = VoiceEnabled && CanEnable(MicrophoneCapture.HasDevice, _apiKey)` 再兜一道，
 配置里带着 true 也不算启用（触发键不接管、`BeginSession` 里原来那段没 Key 弹浮层提示成了死代码，已删）。
-`MicrophoneCapture.HasDevice` = `waveInGetNumDevs() > 0`。
+`MicrophoneCapture.HasDevice` = `waveInGetNumDevs() > 0`，结果带 3 秒缓存（同一句属性每次按键刷状态都会问一遍）。
 触发键、触发方式、出字方式、语义顺滑全由用户在设置里自己定（`AppSettings`）：
 `VoiceTrigger`（`KeyBinding`，任意单键或组合键、单敲修饰键也行，默认单敲左 Ctrl）、
 `VoiceTriggerMode`（`Hold` 按住说话 / `Toggle` 按一下开始，默认 Hold）、
@@ -822,6 +831,9 @@ src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe         
   不把堆栈甩给用户。当前版本号取 `AssemblyInformationalVersion` 的 '+' 之前那段，跟设置「关于」页显示的是同一个来源。
   `CheckAsync` 先查国内更新点 `https://app.bkerp.cn/bobime/latest.json`，网络失败、非 2xx、JSON 读不出、标签/页面地址/附件校验不过都算这一次不可用，
   自动回退到 GitHub Releases API（`https://api.github.com/repos/bobvan9/BobIme/releases/latest`）；两边都失败才把两边的原因拼进 `Detail`。
+  **读到新版却没有可校验的安装包也算不可用**：国内更新点只给版本号、`digest` 对不上时，`CheckAsync` 会再去问一次 GitHub，
+  由 `ChooseResult` 挑「能自动装的那条」——两边都给不出安装包才退回「只有版本号」的那条（让用户至少知道有新版），
+  一条都读不到才是 `Failed`。1.1.33 那种「每天提示有新版、从不动手」的卡死就是这一档没兜住。
   `Result.Installer` 再验一遍：文件名与标签匹配、`NormalizeSha256` 是 64 位十六进制、下载地址是
   `https://github.com/bobvan9/BobIme/releases/download/` 或国内更新点 `https://app.bkerp.cn/bobime/`（后者还要求路径正好是该版本的 `BobIme-Setup-{版本}.exe`），
   且解析后的路径没有 `..`、空段；页面地址（给浏览器用）只认本仓库 GitHub Releases 页或 `https://app.bkerp.cn/bobime/`。不合格的安装包不报错，只是 `Installer` 为 null。

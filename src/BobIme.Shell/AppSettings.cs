@@ -468,32 +468,21 @@ public sealed class AppSettings
     public static string FilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BobIme", "settings.json");
 
-    /// <summary>设置界面改的是副本，取消就丢掉，保存才拿这份覆盖回来。</summary>
-    public AppSettings Clone() => new()
+    /// <summary>
+    /// 设置界面改的是副本，取消就丢掉，保存才拿这份覆盖回来。
+    /// 走 <see cref="object.MemberwiseClone"/> 而不是逐项手抄：以后加设置项不用记得在这里补一行，
+    /// 漏抄一次的表现是「设置页改了不生效」，最难查。四个列表换成独立副本——
+    /// 共享同一个列表的话，设置界面里删一条就会当场改掉正在生效的那份。
+    /// </summary>
+    public AppSettings Clone()
     {
-        StartupMode = StartupMode,
-        ChinesePunctuation = ChinesePunctuation,
-        EnglishToggleCommitsCode = EnglishToggleCommitsCode,
-        EnglishToggle = EnglishToggle,
-        PunctuationToggle = PunctuationToggle,
-        EnabledToggle = EnabledToggle,
-        VoiceEnabled = VoiceEnabled,
-        VoiceTrigger = VoiceTrigger,
-        VoiceTriggerMode = VoiceTriggerMode,
-        VoiceOutputMode = VoiceOutputMode,
-        VoiceSmooth = VoiceSmooth,
-        VoiceResourceId = VoiceResourceId,
-        PageSize = PageSize,
-        PageKeys = PageKeys,
-        CandidatePlacement = CandidatePlacement,
-        SymbolPanelPlacement = SymbolPanelPlacement,
-        TrayDoubleClickOpensSymbols = TrayDoubleClickOpensSymbols,
-        // 名单要是共享同一个列表，设置界面里删一条就会当场改掉正在生效的那份。
-        WindowRules = [.. WindowRules],
-        PassThroughWindows = [.. PassThroughWindows],
-        WordOrders = [.. WordOrders],
-        PinyinWordOrders = [.. PinyinWordOrders],
-    };
+        var copy = (AppSettings)MemberwiseClone();
+        copy.WindowRules = [.. WindowRules];
+        copy.PassThroughWindows = [.. PassThroughWindows];
+        copy.WordOrders = [.. WordOrders];
+        copy.PinyinWordOrders = [.. PinyinWordOrders];
+        return copy;
+    }
 
     public static AppSettings Load(string? path = null)
     {
@@ -521,7 +510,31 @@ public sealed class AppSettings
         Normalized();
         path ??= FilePath;
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(this, JsonOptions));
+
+        // 先写同目录的临时文件，再一次性换上去。直接往正式文件里写的话，
+        // 写到一半断电或者磁盘满了就留下半截 JSON，Load 读到坏文件静默退回默认值——
+        // 用户看到的症状是「所有设置莫名其妙全丢了」，而且原文件已经被覆盖，救不回来。
+        var temp = path + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(this, JsonOptions));
+            File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            // 中途抛错时把临时文件清掉，别在配置目录里留下看不懂的残留。
+            try
+            {
+                if (File.Exists(temp))
+                {
+                    File.Delete(temp);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 删不掉也无害：下次保存会再覆盖它。
+            }
+        }
     }
 
     /// <summary>
@@ -633,7 +646,9 @@ public sealed class AppSettings
         return null;
     }
 
-    private static JsonSerializerOptions JsonOptions => new()
+    // 只建一次：这个是表达式属性的话，每读一次配置就新造一套选项（连带三个转换器和内部的反射缓存），
+    // 而 JsonSerializerOptions 建好之后还可以安全地反复用。
+    private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
         ReadCommentHandling = JsonCommentHandling.Skip,

@@ -31,7 +31,15 @@ internal static class TextInserter
             i += units;
         }
 
-        return Native.SendInput((uint)inputs.Count, [.. inputs], Native.INPUT.Size);
+        var sent = Native.SendInput((uint)inputs.Count, [.. inputs], Native.INPUT.Size);
+        if (sent != (uint)inputs.Count)
+        {
+            // 目标程序比我们权限高（UIPI）或者带注入防护时，系统只收走一部分事件，回来的是收走的条数。
+            // 以前不看返回值，用户看到的就是「字没了，也没有任何解释」，日志里连一句都查不到。
+            InputLog.Write($"上屏被拦：要送 {inputs.Count} 个按键事件，系统只收下 {sent} 个。");
+        }
+
+        return sent;
     }
 
     /// <summary>发一组带自发标记的 Ctrl+V，让远程控制查看窗把剪贴板里的文字粘到被控端。</summary>

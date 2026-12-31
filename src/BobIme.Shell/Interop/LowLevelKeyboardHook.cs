@@ -542,15 +542,16 @@ internal sealed class LowLevelKeyboardHook : IDisposable
         return CaptureOwner != 0 && foreground == CaptureOwner;
     }
 
-    private static readonly uint[] CtrlVks = [Native.VK_CONTROL, 0xA2, 0xA3];
-    private static readonly uint[] ShiftVks = [Native.VK_SHIFT, 0xA0, 0xA1];
-    private static readonly uint[] AltVks = [Native.VK_MENU, 0xA4, 0xA5];
+    // 钩子回调里每按一下都要问这三个，所以写成直接查集合：Any(_downModifiers.Contains) 每问一次
+    // 都要现造一个委托加一个枚举器，按键一密集就是白白往上堆垃圾。
+    private bool CtrlDown =>
+        _downModifiers.Contains(Native.VK_CONTROL) || _downModifiers.Contains(0xA2) || _downModifiers.Contains(0xA3);
 
-    private bool CtrlDown => CtrlVks.Any(_downModifiers.Contains);
+    private bool AltDown =>
+        _downModifiers.Contains(Native.VK_MENU) || _downModifiers.Contains(0xA4) || _downModifiers.Contains(0xA5);
 
-    private bool AltDown => AltVks.Any(_downModifiers.Contains);
-
-    private bool ShiftDown => ShiftVks.Any(_downModifiers.Contains);
+    private bool ShiftDown =>
+        _downModifiers.Contains(Native.VK_SHIFT) || _downModifiers.Contains(0xA0) || _downModifiers.Contains(0xA1);
 
     // 最低位是 Caps Lock 的切换状态，现读现用。
     private static bool CapsLockOn => (Native.GetKeyState((int)Native.VK_CAPITAL) & 1) != 0;

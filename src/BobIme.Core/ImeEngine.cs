@@ -295,7 +295,9 @@ public sealed class ImeEngine
             }
         }
 
-        return OrderAcrossSources(result, prefix);
+        // 只有一套码表时不重排：码表自己在 Query 里已经按本表规则排过一遍，合流之后还是同一条流，
+        // 再来一遍是纯粹重复劳动（而且每次查询都要过一遍全部缓存候选）。
+        return tables.Length == 1 ? result : OrderAcrossSources(result, prefix);
     }
 
     /// <summary>

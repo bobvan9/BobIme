@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Text.Json;
 using BobIme.Core;
 using BobIme.Shell;
 using BobIme.Shell.Interop;
@@ -207,6 +209,114 @@ public class SettingsTests
         Assert.Equal(VoiceOutputMode.Live, draft.VoiceOutputMode);
         Assert.True(draft.VoiceEnabled);
     }
+
+    [Fact]
+    public void Clone_CopiesEverySettablePropertyAndNobodyElseSharesAList()
+    {
+        // 逐项手抄的 Clone 漏掉新加的设置项时，症状是「设置页改了不生效」，而且没有任何测试会红。
+        // 这里把每个可写属性都填成非默认值再比一遍：以后加设置项，只要 Clone 忘了带上，这条就红。
+        var live = new AppSettings
+        {
+            StartupMode = InputMode.Pinyin,
+            ChinesePunctuation = false,
+            EnglishToggleCommitsCode = false,
+            EnglishToggle = KeyBinding.Combo(Backtick, ctrl: true, alt: true),
+            PunctuationToggle = KeyBinding.None,
+            EnabledToggle = KeyBinding.Combo(F12, shift: true),
+            VoiceEnabled = true,
+            VoiceTrigger = KeyBinding.Combo(0x4B),
+            VoiceTriggerMode = VoiceTriggerMode.Toggle,
+            VoiceOutputMode = VoiceOutputMode.Live,
+            VoiceSmooth = true,
+            VoiceResourceId = "volc.bigasr.sauc.duration",
+            PageSize = 5,
+            PageKeys = PageKeySet.LeftRight,
+            CandidatePlacement = CandidatePlacement.BottomRight,
+            SymbolPanelPlacement = PanelPlacement.Caret,
+            TrayDoubleClickOpensSymbols = true,
+            WindowRules = [new("chrome.exe", WindowMode.English)],
+            PassThroughWindows = ["Wow.exe"],
+            WordOrders = [new WordOrder("qqqq", ["金", "狗狗"])],
+            PinyinWordOrders = [new WordOrder("gui", ["贵", "鬼"])],
+        };
+
+        var draft = live.Clone();
+
+        var writable = typeof(AppSettings)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(property => property.CanWrite && property.CanRead)
+            .ToList();
+        Assert.NotEmpty(writable);
+        foreach (var property in writable)
+        {
+            Assert.Equal(Describe(property.GetValue(live)), Describe(property.GetValue(draft)));
+        }
+
+        // 列表必须是独立副本：共享同一个列表的话，设置界面里删一条就当场改掉了正在生效的那份。
+        foreach (var property in writable.Where(property => property.PropertyType == typeof(List<WindowRule>)
+                     || property.PropertyType == typeof(List<string>)
+                     || property.PropertyType == typeof(List<WordOrder>)))
+        {
+            Assert.NotSame(property.GetValue(live), property.GetValue(draft));
+        }
+    }
+
+    [Fact]
+    public void Save_LeavesNoTempFileAndAReplacedFileStaysReadable()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bobime-settings-{Guid.NewGuid():N}.json");
+        try
+        {
+            new AppSettings { StartupMode = InputMode.English }.Save(path);
+            var second = AppSettings.Load(path);
+            second.StartupMode = InputMode.Pinyin;
+            second.Save(path);
+
+            Assert.Equal(InputMode.Pinyin, AppSettings.Load(path).StartupMode);
+            Assert.False(File.Exists(path + ".tmp"));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Save_KeepsTheOldFileWhenTheReplaceFails()
+    {
+        // 先写临时文件再换上去的意义就在这里：换不上去时正式文件还是上一份完整配置，
+        // 而不是被写成半截 JSON 之后 Load 静默退回默认值（用户看到的是「设置全丢了」）。
+        var path = Path.Combine(Path.GetTempPath(), $"bobime-settings-{Guid.NewGuid():N}.json");
+        try
+        {
+            new AppSettings { StartupMode = InputMode.English }.Save(path);
+
+            using (new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                var draft = AppSettings.Load(path);
+                draft.StartupMode = InputMode.Pinyin;
+                Assert.ThrowsAny<IOException>(() => draft.Save(path));
+            }
+
+            Assert.Equal(InputMode.English, AppSettings.Load(path).StartupMode);
+        }
+        finally
+        {
+            File.Delete(path);
+            if (File.Exists(path + ".tmp"))
+            {
+                File.Delete(path + ".tmp");
+            }
+        }
+    }
+
+    private static string Describe(object? value) => value switch
+    {
+        null => "null",
+        string text => text,
+        System.Collections.IEnumerable items => JsonSerializer.Serialize(items, items.GetType()),
+        _ => value.ToString() ?? "",
+    };
 
     [Fact]
     public void Settings_SurviveAFileRoundTrip()

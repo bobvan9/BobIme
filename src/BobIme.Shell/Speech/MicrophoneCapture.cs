@@ -41,8 +41,31 @@ internal sealed class MicrophoneCapture : IDisposable
     /// <summary>每 50 ms 左右回调一次，参数是复用的同一块缓冲区，订阅方要马上拷走。</summary>
     public Action<byte[], int>? Data { get; init; }
 
-    /// <summary>本机有没有录音输入设备；没有的话 <see cref="MicrophoneCapture"/> 构造必然失败，语音输入也不能启用。</summary>
-    public static bool HasDevice => WaveInGetNumDevs() > 0;
+    /// <summary>
+    /// 本机有没有录音输入设备；没有的话 <see cref="MicrophoneCapture"/> 构造必然失败，语音输入也不能启用。
+    /// 每按一个键刷状态都会问一遍，所以结果缓存几秒：插拔麦克风本来就是人手上的动作，
+    /// 差这几秒看不出来，省掉的是一天下来几万次设备枚举。
+    /// </summary>
+    public static bool HasDevice
+    {
+        get
+        {
+            var now = Environment.TickCount64;
+            if (now - _deviceCheckedAt > DeviceCacheMs)
+            {
+                _deviceSeen = WaveInGetNumDevs() > 0;
+                _deviceCheckedAt = now;
+            }
+
+            return _deviceSeen;
+        }
+    }
+
+    private const long DeviceCacheMs = 3000;
+
+    // 初值故意摆在「很久以前」：第一次问必须真去枚举，不能因为开机不久就答「没有麦克风」。
+    private static long _deviceCheckedAt = -DeviceCacheMs - 1;
+    private static bool _deviceSeen;
 
     public MicrophoneCapture()
     {

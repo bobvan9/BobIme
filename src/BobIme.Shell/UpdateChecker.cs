@@ -176,19 +176,37 @@ internal static class UpdateChecker
     {
         var current = CurrentVersion();
         var mirror = await TryCheckAsync(MirrorLatestUrl, current, mirror: true, "application/json").ConfigureAwait(false);
-        if (mirror.Result is { } result)
+        if (HasInstaller(mirror.Result))
         {
-            return result;
+            return mirror.Result!;
         }
 
+        // 国内更新点读到了版本号却没给可校验的安装包时不能就这么定案：
+        // 那条结果只能拿来说「有新版」，自动更新会用不了（1.1.33 卡在「每天提示有新版、从不动手」就是这么来的）。
+        // 再问一次 GitHub，谁能给出可校验的安装包就用谁；两边都没有才退回「只有版本号」的那条。
         var github = await TryCheckAsync(GitHubLatestUrl, current, mirror: false, "application/vnd.github+json").ConfigureAwait(false);
-        if (github.Result is { } fallback)
+        return ChooseResult(mirror.Result, github.Result, current, mirror.Error, github.Error);
+    }
+
+    /// <summary>多个更新源汇到一处时的取舍：先要能自动装的那条，都没有才报「知道有新版但装不了」。</summary>
+    internal static Result ChooseResult(Result? mirror, Result? github, string current, string mirrorError, string githubError)
+    {
+        if (HasInstaller(mirror))
         {
-            return fallback;
+            return mirror!;
         }
 
-        return Fail(current, $"国内更新点：{mirror.Error}；GitHub：{github.Error}");
+        if (HasInstaller(github))
+        {
+            return github!;
+        }
+
+        return mirror ?? github ?? Fail(current, $"国内更新点：{mirrorError}；GitHub：{githubError}");
     }
+
+    /// <summary>这条结果能不能拿来自动更新：不是新版当然算（不用装），是新版就得带上验过摘要的安装包。</summary>
+    private static bool HasInstaller(Result? result) =>
+        result is { } found && (found.State != UpdateState.Newer || found.Installer is not null);
 
     private static async Task<(Result? Result, string Error)> TryCheckAsync(
         string url, string current, bool mirror, string accept)
