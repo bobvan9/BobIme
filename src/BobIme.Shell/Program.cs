@@ -340,6 +340,26 @@ internal sealed class ImeApplicationContext : ApplicationContext
             return;
         }
 
+        var exeName = WindowInfo.ExeName(hwnd);
+        var rule = WindowRule.Find(_settings.WindowRules, exeName);
+
+        // 远程控制软件的查看窗口自动整窗放行：键原样交给远程会话，由被控端的输入法组码。
+        // 不挡的话，RustDesk 的 Flutter 查看窗在 UIA 里只报一个 Pane、语义闸门会放行，
+        // 控制端就在这儿组码吞键，字母根本到不了远程页面（2026-12-20）。定档规则表里单独写过
+        // 这个程序的规则时以规则表为准：那是用户点名要在这儿打字的窗口。
+        // 这一条要排在「看不见」判定**之前**：BkRemote/RustDesk 的会话窗自报「最小化 / 不可见」
+        // （看得见的是它容器里的子窗，顶层拿到的那个停在 -32000），照普通窗口判就成了隐藏前台——
+        // 用户在远程窗口里打字、按语音全都落空（2026-12-31 语音识别完、文字进不了远端就是这个）。
+        if (rule is null && RemoteViewer.IsViewer(exeName))
+        {
+            _lastUserForeground = hwnd;
+            _candidates.RequestRelocate();
+            EnterBlocked(ForegroundGate.PassThrough, remotePassThrough: true);
+            _gateArmed = false;
+            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：远程控制窗口自动放行，闸={GateName(_foregroundGate)}");
+            return;
+        }
+
         // 系统会把停在屏幕外或藏起来的窗口（WPF 辅助窗、最小化的程序）点成前台：
         // 键发进去没人接，光标也找不到。这时组码只会白白吞键，候选窗还会按鼠标位弹到屏幕角上。
         if (WindowInfo.IsUnseen(hwnd, out var unseenWhy))
@@ -352,7 +372,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         _lastUserForeground = hwnd;
         _candidates.RequestRelocate();
-        var exeName = WindowInfo.ExeName(hwnd);
 
         // 放行名单里的窗口：键一个不碰，档位也不替他顶，手上那半截编码先丢掉，
         // 免得切出去之后某个键把它顶上屏。
@@ -361,20 +380,6 @@ internal sealed class ImeApplicationContext : ApplicationContext
             EnterBlocked(ForegroundGate.PassThrough, remotePassThrough: RemoteViewer.IsViewer(exeName));
             _gateArmed = false;
             InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：放行名单整窗放行，闸={GateName(_foregroundGate)}");
-            return;
-        }
-
-        var rule = WindowRule.Find(_settings.WindowRules, exeName);
-
-        // 远程控制软件的查看窗口自动整窗放行：键原样交给远程会话，由被控端的输入法组码。
-        // 不挡的话，RustDesk 的 Flutter 查看窗在 UIA 里只报一个 Pane、语义闸门会放行，
-        // 控制端就在这儿组码吞键，字母根本到不了远程页面（2026-12-20）。定档规则表里单独写过
-        // 这个程序的规则时以规则表为准：那是用户点名要在这儿打字的窗口。
-        if (rule is null && RemoteViewer.IsViewer(exeName))
-        {
-            EnterBlocked(ForegroundGate.PassThrough, remotePassThrough: true);
-            _gateArmed = false;
-            InputLog.Write($"前台换成 {WindowInfo.Describe(hwnd)}：远程控制窗口自动放行，闸={GateName(_foregroundGate)}");
             return;
         }
 
@@ -1093,7 +1098,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
     private void CommitVoiceText(string text)
     {
-        if (_foregroundGate == ForegroundGate.PassThrough && _remotePassThrough)
+        if (ShouldPasteOnRemote())
         {
             VoiceLog.Write("远程控制窗口：改用剪贴板粘贴上屏。");
             _clipboardPaster.Paste(text);
@@ -1102,6 +1107,12 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
         TextInserter.SendText(text);
     }
+
+    /// <summary>见 <see cref="Program.PrefersClipboardForVoice"/>：闸门快照 + 此刻前台的程序名一起判。</summary>
+    private bool ShouldPasteOnRemote() =>
+        Program.PrefersClipboardForVoice(
+            _foregroundGate == ForegroundGate.PassThrough && _remotePassThrough,
+            WindowInfo.ExeName(Native.GetForegroundWindow()));
 
     private void Apply(KeyDecision decision)
     {
@@ -1318,6 +1329,15 @@ internal sealed class ImeApplicationContext : ApplicationContext
 
 internal static class Program
 {
+    /// <summary>
+    /// 这段语音文字要不要走剪贴板粘贴：看的是「此刻前台是不是远程控制软件的查看窗口」，
+    /// 而不是闸门快照。闸门是换前台那一刻判的，查看端窗口自报最小化/不可见时会判成隐藏前台、
+    /// 顺手把 remotePassThrough 清掉，语音说完就没法用快照决定了。
+    /// 现取前台再认一次程序名，认得出来就按查看端处理。
+    /// </summary>
+    internal static bool PrefersClipboardForVoice(bool gateIsRemotePassThrough, string? foregroundExe) =>
+        gateIsRemotePassThrough || RemoteViewer.IsViewer(foregroundExe);
+
     [STAThread]
     private static int Main(string[] args)
     {

@@ -190,10 +190,16 @@
   档位不做替换：用户进入之前是什么档，出来还是什么档。
   这项针对自行占用 `Ctrl+Space`、单敲 Shift 的程序；与「英文档」的区别是英文档仍旧会吞掉这两个键。
   保存设置后用 `GetForegroundWindow()` 重算一次（`ApplySettings`），改表不必等下一次切窗口。
-- **远程控制查看窗口自动整窗放行**（`RemoteViewer.IsViewer`，2026-12-20）：`ApplyForeground` 在放行名单整窗放行之后、
-  语义闸门之前多问一句——`rule is null && RemoteViewer.IsViewer(exeName)` 就 `EnterBlocked(PassThrough, remotePassThrough: true)`、
+- **远程控制查看窗口自动整窗放行**（`RemoteViewer.IsViewer`，2026-12-20）：`ApplyForeground` 认完程序名就判，位置在
+  **「看不见」判定之前**（2026-12-31 挪的，见下），`rule is null && RemoteViewer.IsViewer(exeName)` 就 `EnterBlocked(PassThrough, remotePassThrough: true)`、
   `_gateArmed = false`，日志「远程控制窗口自动放行，闸=整窗放行」。放行名单命中时若程序名也是 RemoteViewer，同样置 `_remotePassThrough = true`。名单（`WindowRule.Key` 折算过的程序名）：
   rustdesk、bkremote、todesk、anydesk、sunloginclient（向日葵）、teamviewer、vncviewer、tvnviewer、moonlight、parsecd。
+  **为什么必须排在「看不见」判定前面**：BkRemote/RustDesk 的会话窗自报「最小化 / 不可见」——顶层那个 `RustdeskMultiWindow`
+  停在 `-32000`（160×28）、`IsWindowVisible` 为假、`IsIconic` 为真，用户真正看着的是它里面的子窗；`GetForegroundWindow()`
+  给回来的却是这个顶层窗。照普通窗口判就成了「看不见（最小化），闸=隐藏前台」，`_remotePassThrough` 一并清掉，
+  门槛判据全落空：2026-12-31 在 BOBPC 上实测，18:20:02 同一个 `hwnd=0x10688` 判成「远程控制窗口自动放行」，
+  18:21:14 又判成「看不见（最小化）」，18:22:14 那段语音识别完 106 字「上屏」却全丢——走的是 `SendInput` 分支。
+  程序名认得出来就一律按查看窗处理，不管它自报看得见与否。
   `bkremote` 是 BkCad 内置的远程协助客户端：BkCad 用的是改名后的 RustDesk 1.5.5（`BkRemote.exe`），
   由 `BkCad.App/Remote/RemoteSessionHost` 拉起独立顶层会话窗（主窗类 `FLUTTER_RUNNER_WIN32_WINDOW`、标题带 `BkRemote`，会话窗类 `RustdeskMultiWindow`），
   并不嵌进 `BkCad.exe`；所以 BobIme 看到的前台进程是 `BkRemote.exe` 而不是 `rustdesk.exe`／`BkCad.exe`。
@@ -214,6 +220,9 @@
   而是由 `Speech/ClipboardPaster.cs` 分步上屏：界面线程备份原剪贴板 → 写入 `UnicodeText` → 等 250 ms 让查看端同步剪贴板 →
   用带 `SelfInjectedTag` 的 `Ctrl+V` 虚拟键 `SendInput`（`TextInserter.SendPaste`，发前确认前台仍是原窗口且修饰键已松开）→
   等 400 ms 后恢复原剪贴板；连续定稿排队依次粘贴，前台变了或写剪贴板失败就放弃这次粘贴并记日志。
+  「要不要走剪贴板」由 `Program.PrefersClipboardForVoice` 判：闸门快照为真**或**此刻前台窗口的程序名认得出是查看端。
+  只信闸门快照不够——闸门是换前台那一刻采的样，查看窗自报不可见时快照已经变成「隐藏前台」，
+  定稿那一刻再取一次前台程序名才拦得住（同一条 2026-12-31 的现场）。
   `mstsc.exe` / `msrdc.exe` 故意不在名单：RDP 客户端自己转发本地输入法的组码上屏，放行反而在没装中文输入法的机器上打不了中文。
   相关单测见 `SettingsTests` 的 `RemoteControlViewers_AreRecognised` / `OtherPrograms_AreNotRemoteViewers`。
 - 目标档在 `ModeOnTarget`：查表拿到那一条的档位，英文档给 `InputMode.English`，中文档给「中文模式开着、

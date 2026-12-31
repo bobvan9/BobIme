@@ -926,6 +926,16 @@ public class SettingsTests
     public void OtherPrograms_AreNotRemoteViewers(string? name) => Assert.False(RemoteViewer.IsViewer(name));
 
     [Theory]
+    [InlineData(true, "explorer.exe", true)]  // 闸门还认着查看窗，就照旧走剪贴板
+    [InlineData(true, null, true)]
+    [InlineData(false, "BkRemote.exe", true)] // 闸门被查看窗的「最小化/不可见」自报判掉了，前台还是查看窗
+    [InlineData(false, "ToDesk.exe", true)]
+    [InlineData(false, "explorer.exe", false)]
+    [InlineData(false, null, false)]
+    public void RemoteVoicePrefersClipboardPaste(bool gateIsRemotePassThrough, string? foregroundExe, bool expected) =>
+        Assert.Equal(expected, Program.PrefersClipboardForVoice(gateIsRemotePassThrough, foregroundExe));
+
+    [Theory]
     [InlineData("")]
     [InlineData("   ")]
     [InlineData(":english")]
