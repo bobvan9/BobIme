@@ -83,7 +83,7 @@ internal static class UpdateTask
         }
     }
 
-    /// <summary>请任务计划程序立刻跑一次自动更新任务；任务不存在或没权限时返回 false，调用方退回气泡提示。</summary>
+    /// <summary>请任务计划程序立刻跑一次自动更新任务；任务不存在或没权限时返回 false，由调用方自己起一个 --auto-update 子进程。</summary>
     public static bool TryRun()
     {
         try

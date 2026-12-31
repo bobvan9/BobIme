@@ -6,7 +6,7 @@
 ## 目录
 
 - `src/BobIme.Core` 码表加载、前缀查询、组码状态机、词序规则（`WordOrder`）。不碰窗口也不碰键盘，可以单测。
-- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、自动更新（`ReleaseInfo` / `UpdateChecker` 查并解析 GitHub Release 与安装包摘要，`AutoUpdater` 下载校验并静默启动安装程序，`UpdateTask` 登记和触发每天凌晨 3 点的计划任务，`UpdateNotice` 启动触发与兜底气泡提示，`UpdateFlow` 是设置「关于」页里那条链接的动作）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、远程窗口剪贴板粘贴 `ClipboardPaster`、浮层，见「语音输入」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、启用语音输入、标点档二选一、输入档四选一、设置…、退出）。
+- `src/BobIme.Shell` 钩子、候选窗、符号面板、设置界面、配置读写（`AppSettings`）、光标定位、前台窗口事件（`FocusWatcher`）、退出请求（`QuitWatcher`，见「退出这条路上谁在问」）、SendInput 注入、自动更新（`ReleaseInfo` / `UpdateChecker` 查并解析 GitHub Release 与安装包摘要，`AutoUpdater` 下载校验并静默启动安装程序，`UpdateTask` 登记和触发每天凌晨 3 点的计划任务，`StartupUpdate` 启动时就触发一次并带 `--auto-update` 兜底，`UpdateFlow` 是设置「关于」页里那条链接的动作）、语音输入（`Speech/`：触发键状态机、麦克风采集、豆包实时/一句话识别、远程窗口剪贴板粘贴 `ClipboardPaster`、浮层，见「语音输入」）、设置「说明」「关于」两页的文本与排版（`InfoPages`）、托盘常驻（右键菜单：符号输入、启用输入法、启用语音输入、标点档二选一、输入档四选一、设置…、退出）。
 - `tests/BobIme.Core.Tests` 单测。它同时引用 Core 和 Shell，两边都不走接口，所以被单测摸到的逻辑一律得是 `public`。
 - `tools/BobIme.Probe` 命令行敲码工具，调编码、看候选顺序用。
 - `tools/BobIme.Icons` 从源图生成 `assets\*.ico`，带水印裁剪和徽章包围盒测量。
@@ -823,8 +823,9 @@ src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe         
 ## 检查更新
 
 打字过程一个网络调用都没有。常驻程序相关的固定联网只有自动更新（见下），另一处是默认关闭的可选语音输入（见「语音输入」一节）。
-自动更新：安装程序登记每天凌晨 3 点的计划任务（`UpdateTask`），托盘程序启动 30 秒后也会请它立刻跑一次；
-任务不存在或触发失败时退回每 12 小时一次的气泡提示（`UpdateNotice`）。设置「关于」页里版本号后面的「检查更新」随时可手动查（`UpdateFlow`）。
+自动更新只在这三处发生：①每次启动——托盘起来 10 秒后请安装时登记的计划任务立刻跑一次，任务不在就自己起一个隐藏的 `--auto-update` 子进程（`StartupUpdate`）；
+②每天凌晨 3 点的计划任务（`UpdateTask`）；③设置「关于」页里版本号后面手动点「检查更新」（`UpdateFlow`），查到新版问一句就当场装。
+没有托盘气泡提示，也没有每 12 小时轮询——2026-12-31 用户明确要求删掉那一套。
 
 - 解析和比法在 `BobIme.Core.ReleaseInfo`：`FromJson` 取 `tag_name`、`html_url`，并从 `assets` 数组里挑出与标签版本号对应的安装包
   （名称必须正好是 `BobIme-Setup-{NormalizeTag(tag)}.exe`，还要带合规的 `digest`——`sha256:` 加 64 位十六进制，归一成小写十六进制——
@@ -879,20 +880,21 @@ src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe         
   执行时限 30 分钟。动作是 `BobIme.Shell.exe --auto-update`。XML 写成 UTF-16LE 临时文件，用隐藏的
   `schtasks.exe /Create /TN BobImeAutoUpdate /XML <临时文件> /F` 登记（登记需要管理员权限，只在安装程序里跑），随后删掉临时文件；
   `TryRun` 用 `schtasks.exe /Run /TN BobImeAutoUpdate` 请它立刻执行一次，结果都记进 `update-*.log`。
-- 启动入口 `UpdateNotice` 仍由 `ImeApplicationContext` 建好托盘后 new 出来，WinForms `Timer` 先等 `FirstDelayMs`（30 秒）。
-  第一次 tick 在后台线程调 `UpdateTask.TryRun()`：成功就停掉定时器，之后由计划任务负责启动检查和每晚 3 点更新；
-  失败（任务未登记、无权限等）才退回原来的逻辑——每 `IntervalMs`（12 小时）调一次 `UpdateChecker.CheckAsync()`，
-  查到 `Newer` 且比 `update-notified.txt` 里提示过的版本新（`ShouldNotify`）时先记账再 `NotifyIcon.ShowBalloonTip`，
-  点气泡（`BalloonTipClicked`）用 `UpdateFlow.OpenInBrowser` 开下载页。提示过的标签存在 `%APPDATA%\BobIme\update-notified.txt`
-  （纯文本一行，跟 `settings.json` 分开，不进导出/导入），同一版只弹一次；自动路径里的异常一律吞掉，不能带崩常驻进程。
-  系统把通知关了或开着勿扰时气泡不弹，只能靠手动检查或等计划任务；设置「说明」页的联网范围里写明了这一点。
+- 启动入口 `StartupUpdate`（1.1.39 起；原名 `UpdateNotice`，2026-12-31 按用户要求把气泡提示整个删了）
+  仍由 `ImeApplicationContext` 建好托盘后 new 出来，WinForms `Timer` 先等 `DelayMs`（10 秒）。
+  到点后在后台线程调 `UpdateTask.TryRun()`：成功即由计划任务以最高权限跑 `--auto-update`（静默下载安装），本进程不再管；
+  失败（任务未登记、被删、无权限）就直接以隐藏子进程起一次 `--auto-update`——代价是安装那步弹一次 UAC，
+  总比一直停在旧版本强。**没有托盘气泡、没有 12 小时轮询、没有 `update-notified.txt` 了**：
+  老的「查不到任务就每 12 小时查一次 + 弹气泡 + 点气泡开下载页」那一整套按用户要求删除，
+  触发更新的地方只剩三个——每次启动（含手动从托盘退出再启动、电脑重启后自启）、每天凌晨 3 点的计划任务、设置「关于」页里的手动检查。
+  自动路径里的异常一律只记日志，不能带崩常驻进程。
 - 国内更新点在 `https://app.bkerp.cn/bobime/`，页面源码放在仓库 `site/index.html`，用相对路径拉 `latest.json` 显示版本、安装包、大小和更新说明（Markdown 子集只在 DOM 里拼，不注入 HTML），
   与 BkCad 的 `/bkcad/` 下载页同一套视觉。镜像 `latest.json` 与 GitHub Releases 响应同形，`html_url` 指向镜像下载页，附件带 `size`、`digest: "sha256:<64 位十六进制>"` 和 `browser_download_url`；
   `site/publish.py` 在服务器上按版本号核对安装包名、算 SHA-256、清理旧安装包并原子替换 `latest.json`。
   客户端国内更新点下载和 GitHub 回退共用同一份 SHA-256，任一来源校验一致才会安装。
 - 自动更新是后来按用户要求加的，早先「只提示、不下载、不自动装」的刻意策略到此为止。安全边界没有放宽：
   **只认本仓库 Release 或国内更新点里与标签同名、带公布 SHA-256 的安装包**，不完整或校验不过就绝不启动安装程序；
-  任务只由安装程序提权登记、卸载时删掉，不开放任何远程触发；手动检查仍只打开下载页，不会自己装。
+  任务只由安装程序提权登记、卸载时删掉，不开放任何远程触发。
 - 说明和关于原来是托盘里两个独立的 `TextDialog` 窗口（`TrayDialogs.cs`，已删），现在挪成设置的最后几页（现为「说明」「关于」两页），排版和链接代码搬进了 `InfoPages`（`NewBox` / `Fill`）：
   .NET 的 `RichTextBox` 只有 `LinkClicked` 事件和 `DetectUrls`，托管的
   `Links` / `LinkColor` 没有、改字符属性的 `SetCharFormat` 是私有的（2026-11-22 反射核过成员表），所以下划线只能把那一小段

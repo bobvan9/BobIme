@@ -34,7 +34,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem[] _modeItems;
     private readonly ToolStripMenuItem _enabledItem;
     private readonly ToolStripMenuItem _voiceItem;
-    private readonly UpdateNotice _updateNotice;
+    private readonly StartupUpdate _startupUpdate;
     private readonly ImeController _controller;
     private readonly VoiceInputManager _voice;
     private readonly ClipboardPaster _clipboardPaster;
@@ -206,8 +206,8 @@ internal sealed class ImeApplicationContext : ApplicationContext
         // 安装程序和注销关机都会请我们退出，得有人答这一声；不走托盘菜单那条路，退不干净。
         _quit = new QuitWatcher(() => Post(ExitThread));
 
-        // 自动更新：启动一会儿后请计划任务立刻跑一次；任务不可用时退回旧的气泡提示。
-        _updateNotice = new UpdateNotice(_tray, _candidates);
+        // 启动更新：起来一会儿就请计划任务立刻跑一次（查不到任务就自己跑 --auto-update），不再弹气泡。
+        _startupUpdate = new StartupUpdate();
 
         // 语音输入：API Key 单独存一个文件，不跟配置一起导出；没麦克风或没填 Key 时不能启用（见 RefreshVoiceGate）。
         _voiceKey = VoiceCredential.Load();
@@ -1309,7 +1309,7 @@ internal sealed class ImeApplicationContext : ApplicationContext
     {
         if (disposing)
         {
-            _updateNotice.Dispose();
+            _startupUpdate.Dispose();
             _tapPollTimer.Stop();
             _tapPollTimer.Dispose();
             _hook.Dispose();
