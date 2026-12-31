@@ -848,8 +848,15 @@ src/BobIme.Shell/bin/Debug/net10.0-windows10.0.19041.0/BobIme.Shell.exe         
   且解析后的路径没有 `..`、空段；页面地址（给浏览器用）只认本仓库 GitHub Releases 页或 `https://app.bkerp.cn/bobime/`。不合格的安装包不报错，只是 `Installer` 为 null。
   `DownloadSources` 把当前 feed 给的安装包地址放第一位，再补上同一版本在 GitHub Releases 和国内更新点的地址（去重、只留可信地址），供 `AutoUpdater` 顺序回退；
   `SourceLabel` 只用于日志里标注来源，不写完整 URL。
-- 手动「检查更新」在 `UpdateFlow`：查到 `Newer` 先问一句要不要打开下载页，链接用 `Process.Start(UseShellExecute = true)` 开系统浏览器；
-  失败时把地址留在提示框里。这条路径不下载也不静默安装，`_running` 布尔挡重入，检查期间挂沙漏、结果回来先收沙漏再弹框。
+- 手动「检查更新」在 `UpdateFlow`：查到 `Newer` 且 `Result.Installer` 有值时，先问「要现在下载并安装吗」——
+  同意就**当场装**：复用 `AutoUpdater.InstallNowAsync`（同一套下载、SHA-256 校验、静默安装参数、旧包清理），
+  载过程中挂一个无按钮的进度小窗（`DownloadProgressForm`，`IProgress<long>` 报已下载字节，`asset.Size` 已知就走
+  0–100% 的连续条，大小未知就走跑马灯），装成后 `Application.Exit()` 主动退——安装程序要替换正在用的 exe/dll，
+  它的 `PrepareToInstall` 本来也会来收；不同意则再问一句「要打开下载页吗」。
+  `CanInstallNow` 就是这条判据（`Newer` 且安装包非 null），没安装包时退回原来的「只开下载页」提示。
+  失败时提示去开下载页，原因写在 `update-*.log` 里。开浏览器用 `Process.Start(UseShellExecute = true)`；
+  `_running` 布尔挡重入，检查期间挂沙漏、结果回来先收沙漏再弹框。
+  1.1.37 之前这里只开下载页，用户点「检查更新」以为会升级、实际只跳浏览器，这是补上的那一档。
   「关于」页构造时把 `SettingsForm.OnAboutLink` 指给 `InfoPages.Fill` 的 `onLink`，按链接文字分发——`UpdateFlow.CheckLabel`
   走手动检查，「打开主页」直接走 `UpdateFlow.OpenInBrowser`，「打开日志目录」由 `SettingsForm.OpenLogsDirectory` 用资源管理器打开
   `%APPDATA%\BobIme`（不存在先创建，打不开弹框留路径），都不发消息也不挂沙漏。`MessageBox` 都拿设置窗口当 owner，

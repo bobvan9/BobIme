@@ -158,6 +158,21 @@ public class AutoUpdateTests
         Assert.Contains("GitHub请求失败：超时。", result.Detail);
     }
 
+    [Fact]
+    public void CanInstallNow_NeedsANewerVersionAndAVerifiedInstaller()
+    {
+        var installer = new ReleaseAsset(
+            "BobIme-Setup-1.1.37.exe", UpdateChecker.GitHubDownloadPrefix + "v1.1.37/BobIme-Setup-1.1.37.exe", AbcSha256, 100);
+
+        // 「关于」页里点检查更新：有新版又有可校验的安装包才当场装。
+        Assert.True(UpdateFlow.CanInstallNow(Newer(installer)));
+        Assert.False(UpdateFlow.CanInstallNow(Newer(installer: null)));
+        Assert.False(UpdateFlow.CanInstallNow(
+            new UpdateChecker.Result(UpdateState.UpToDate, "1.1.37", "1.1.37", "https://app.bkerp.cn/bobime/", "") { Installer = installer }));
+        Assert.False(UpdateFlow.CanInstallNow(
+            new UpdateChecker.Result(UpdateState.Failed, "1.1.36", "", "", "超时") { Installer = installer }));
+    }
+
     private static UpdateChecker.Result Newer(ReleaseAsset? installer) =>
         new(UpdateState.Newer, "1.1.36", "1.1.37", "https://app.bkerp.cn/bobime/", "") { Installer = installer };
 

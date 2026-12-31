@@ -15,7 +15,8 @@ public enum UpdateState
 /// 查更新的网络动作都走它，自动更新（<see cref="AutoUpdater"/> / 兜底提示 <see cref="UpdateNotice"/>）和「关于」页里的手动查（<see cref="UpdateFlow"/>）：
 /// 先读国内更新点的 latest.json，访问不到或内容不合法时再回退到 GitHub Releases，
 /// 跟本机这份的版本号比一下，并挑出可验证的安装包附件。
-/// 只查、只给出经过校验的下载地址；下载、校验和静默安装由 <see cref="AutoUpdater"/> 负责，手动查仍旧只开下载页。
+/// 只查、只给出经过校验的下载地址；下载、校验和静默安装由 <see cref="AutoUpdater"/> 负责，
+/// 手动查（<see cref="UpdateFlow"/>）和自动更新走的是同一个安装执行体，区别只在手动那次带进度、由用户点头。
 /// </summary>
 internal static class UpdateChecker
 {

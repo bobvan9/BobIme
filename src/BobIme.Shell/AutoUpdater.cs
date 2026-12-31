@@ -30,6 +30,7 @@ internal static class UpdateLog
 /// 先试 feed 给的地址，失败再回退到另一个来源；下载到 <c>%LOCALAPPDATA%\BobIme\update\</c>，
 /// 校验 SHA-256，再静默启动安装程序后立刻退出，
 /// 好让安装程序收掉旧进程并替换正在使用的 exe/dll。安装程序收到 <c>/RELAUNCH=1</c> 时会以普通权限重新拉起程序。
+/// 「关于」页里手动点「检查更新」查到新版时走的是同一个执行体的 <see cref="InstallNowAsync"/>，只多一个下载进度回调。
 /// </summary>
 internal static class AutoUpdater
 {
@@ -212,7 +213,66 @@ internal static class AutoUpdater
         return Convert.ToHexStringLower(hash);
     }
 
-    private static async Task<bool> DownloadFromSourcesAsync(ReleaseAsset asset, string tag, string target)
+    /// <summary>
+    /// 「关于」页里点「检查更新」查到新版、用户当场同意装的时候走这条：复用自动更新那套
+    /// 下载、SHA-256 校验、静默安装参数和旧包清理，只是把下载进度报给界面，装完由安装程序重新拉起。
+    /// 返回 false 表示这次没装成（网络、校验、超上限、起不来安装程序），原因已经写进 update 日志。
+    /// </summary>
+    internal static async Task<bool> InstallNowAsync(ReleaseAsset asset, string latest, IProgress<long>? progress = null)
+    {
+        if (asset.Size > MaxInstallerBytes)
+        {
+            UpdateLog.Write($"手动更新：新版 {latest} 的安装包大小 {asset.Size} 字节超过上限 {MaxInstallerBytes} 字节，不装。");
+            return false;
+        }
+
+        var directory = UpdateDirectory();
+        var target = Path.Combine(directory, ReleaseInfo.InstallerName(latest));
+        UpdateLog.Write($"手动更新：发现新版 {latest}，安装包 {asset.Name}，开始准备下载。");
+
+        try
+        {
+            if (await IsExistingInstallerValidAsync(target, asset.Sha256).ConfigureAwait(false))
+            {
+                UpdateLog.Write("手动更新：本地已有同一安装包且 SHA-256 一致，直接复用。");
+            }
+            else if (!await DownloadFromSourcesAsync(asset, latest, target, progress).ConfigureAwait(false))
+            {
+                UpdateLog.Write("手动更新下载/校验失败：所有下载来源都不可用。");
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidOperationException
+            or TaskCanceledException or UnauthorizedAccessException)
+        {
+            UpdateLog.Write($"手动更新下载/校验失败：{FileLog.Clip(ex.Message, 200)}");
+            return false;
+        }
+
+        try
+        {
+            var relaunch = OtherShellIsRunning();
+            var arguments = InstallerArguments(relaunch);
+            UpdateLog.Write($"手动更新：启动安装程序 {asset.Name} {arguments}");
+            Process.Start(new ProcessStartInfo(target)
+            {
+                UseShellExecute = true,
+                Arguments = arguments,
+            });
+        }
+        catch (Exception ex)
+        {
+            UpdateLog.Write($"手动更新启动安装程序失败：{FileLog.Clip(ex.Message, 200)}");
+            return false;
+        }
+
+        UpdateLog.Write("手动更新：已交给安装程序。");
+        CleanOldInstallers(directory, Path.GetFileName(target));
+        return true;
+    }
+
+    private static async Task<bool> DownloadFromSourcesAsync(
+        ReleaseAsset asset, string tag, string target, IProgress<long>? progress = null)
     {
         var urls = UpdateChecker.DownloadSources(asset, tag);
         if (urls.Count == 0)
@@ -226,7 +286,7 @@ internal static class AutoUpdater
             var label = UpdateChecker.SourceLabel(url);
             try
             {
-                await DownloadAsync(asset, url, target).ConfigureAwait(false);
+                await DownloadAsync(asset, url, target, progress).ConfigureAwait(false);
                 UpdateLog.Write($"从{label}下载安装包完成，SHA-256 校验通过。");
                 return true;
             }
@@ -240,7 +300,7 @@ internal static class AutoUpdater
         return false;
     }
 
-    private static async Task DownloadAsync(ReleaseAsset asset, string url, string target)
+    private static async Task DownloadAsync(ReleaseAsset asset, string url, string target, IProgress<long>? progress = null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         var temp = target + ".download";
@@ -277,6 +337,7 @@ internal static class AutoUpdater
                     }
 
                     await output.WriteAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
+                    progress?.Report(total);
                 }
             }
 
